@@ -1,0 +1,70 @@
+README.md
+  h_e33e178e7fff6d 236-241,271-273,316-341
+doc/nuntio.txt
+  h_e33e178e7fff6d 22-24,176-181,214-216,474-525
+lua/nuntio/config.lua
+  h_e33e178e7fff6d 49-51,83-88,102,285-287,312-317
+lua/nuntio/health.lua
+  h_e33e178e7fff6d 71-81
+lua/nuntio/init.lua
+  h_e33e178e7fff6d 474-505
+lua/nuntio/lsp/completion.lua
+  h_e33e178e7fff6d 3-4,243,245,247-249,258,261,264-265,269-281,285-343,347-408,410-428,430-438
+lua/nuntio/lsp/diagnostics.lua
+  h_e33e178e7fff6d 2,7-8,186-199,300-327
+lua/nuntio/lsp/hover.lua
+  h_e33e178e7fff6d 5-6,224-225,227-243,271-313
+lua/nuntio/lsp/server.lua
+  h_e33e178e7fff6d 36,40
+lua/nuntio/lsp/sources.lua
+  h_e33e178e7fff6d 301-306
+lua/nuntio/openapi/init.lua
+  h_e33e178e7fff6d 1-404
+lua/nuntio/openapi/spec.lua
+  h_e33e178e7fff6d 1-1198
+lua/nuntio/openapi/yaml.lua
+  h_e33e178e7fff6d 1-461
+lua/nuntio/parser/json_cursor.lua
+  h_e33e178e7fff6d 1-597
+lua/nuntio/source_edit.lua
+  h_e33e178e7fff6d 1-330
+lua/nuntio/test_gen.lua
+  h_e33e178e7fff6d 1-405
+lua/nuntio/ui/endpoints.lua
+  h_e33e178e7fff6d 1-597
+lua/nuntio/ui/help.lua
+  h_e33e178e7fff6d 107-108,161-164
+lua/nuntio/ui/highlights.lua
+  h_e33e178e7fff6d 165,172-179
+lua/nuntio/ui/json_explorer.lua
+  h_e33e178e7fff6d 1-712
+lua/nuntio/ui/keymaps.lua
+  h_e33e178e7fff6d 79-96
+lua/nuntio/ui/test_gen_view.lua
+  h_e33e178e7fff6d 1-307
+lua/nuntio/ui/view.lua
+  h_e33e178e7fff6d 24-29,1031,1033,1035,1039,1043-1056,1077-1112,1164-1170,1177-1180,1372-1380,1560-1586
+plugin/nuntio.lua
+  h_e33e178e7fff6d 25-30,108-109
+tests/run_tests.lua
+  h_e33e178e7fff6d 77-79
+tests/spec/integration_spec.lua
+  h_e33e178e7fff6d 15-34,470-488
+tests/spec/json_explorer_spec.lua
+  h_e33e178e7fff6d 1-213
+tests/spec/openapi_spec.lua
+  h_e33e178e7fff6d 1-348
+tests/spec/test_gen_spec.lua
+  h_e33e178e7fff6d 1-149
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5e204fd67f1969aae0965ad4bef72095629920af",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
