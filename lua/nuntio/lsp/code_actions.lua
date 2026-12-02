@@ -16,7 +16,7 @@ function M.get_code_actions(bufnr, lnum)
   if block and not block.is_shared then
     local target_name = block.name or (block.metadata and block.metadata.name) or block.method .. " " .. block.url
     table.insert(actions, {
-      title = "▶ Nuntio: Run " .. target_name,
+      title = "Nuntio: Run " .. target_name,
       kind = "quickfix",
       command = {
         title = "Run Request",
@@ -24,7 +24,7 @@ function M.get_code_actions(bufnr, lnum)
       },
     })
     table.insert(actions, {
-      title = "📋 Nuntio: Copy as cURL",
+      title = "Nuntio: Copy as cURL",
       kind = "refactor",
       command = {
         title = "Copy cURL",
@@ -32,7 +32,15 @@ function M.get_code_actions(bufnr, lnum)
       },
     })
     table.insert(actions, {
-      title = "🔍 Nuntio: Inspect resolved request",
+      title = "Nuntio: View request response",
+      kind = "quickfix",
+      command = {
+        title = "View Request Response",
+        command = "nuntio.response",
+      },
+    })
+    table.insert(actions, {
+      title = "Nuntio: Inspect resolved request",
       kind = "refactor",
       command = {
         title = "Inspect Request",
@@ -42,7 +50,7 @@ function M.get_code_actions(bufnr, lnum)
   end
 
   table.insert(actions, {
-    title = "▶ Nuntio: Run all requests",
+    title = "Nuntio: Run all requests",
     kind = "source",
     command = {
       title = "Run All",
@@ -50,7 +58,7 @@ function M.get_code_actions(bufnr, lnum)
     },
   })
   table.insert(actions, {
-    title = "🌐 Nuntio: Switch environment",
+    title = "Nuntio: Switch environment",
     kind = "source",
     command = {
       title = "Select Environment",
@@ -58,7 +66,7 @@ function M.get_code_actions(bufnr, lnum)
     },
   })
   table.insert(actions, {
-    title = "🍪 Nuntio: Open cookie jar",
+    title = "Nuntio: Open cookie jar",
     kind = "source",
     command = {
       title = "Open Cookies",
@@ -66,7 +74,7 @@ function M.get_code_actions(bufnr, lnum)
     },
   })
   table.insert(actions, {
-    title = "📜 Nuntio: Response history",
+    title = "Nuntio: Response history",
     kind = "source",
     command = {
       title = "Response History",
@@ -88,6 +96,8 @@ function M.execute_command(cmd)
     require("nuntio").copy_as_curl()
   elseif cmd == "nuntio.inspect" then
     require("nuntio").inspect()
+  elseif cmd == "nuntio.response" then
+    require("nuntio").response()
   elseif cmd == "nuntio.select_env" then
     require("nuntio").select_env()
   elseif cmd == "nuntio.cookies" then

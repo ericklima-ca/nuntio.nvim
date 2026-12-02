@@ -1,169 +1,78 @@
 local Config = require("nuntio.config")
+local Document = require("nuntio.parser.document")
+local Format = require("nuntio.ui.format")
 local Highlights = require("nuntio.ui.highlights")
-local Utils = require("nuntio.utils")
+local Inlay = require("nuntio.ui.inlay")
+local RequestId = require("nuntio.request_id")
+local Session = require("nuntio.ui.session")
 
 local M = {}
 
 local ns_id = vim.api.nvim_create_namespace("nuntio_dividers")
 local header_ns_id = vim.api.nvim_create_namespace("nuntio_shared_headers")
+local section_ns_id = vim.api.nvim_create_namespace("nuntio_sections")
+local active_ns_id = vim.api.nvim_create_namespace("nuntio_active_request")
+local displayed_ns_id = vim.api.nvim_create_namespace("nuntio_displayed_request")
 
---- Render visible divider decorations on all `###` request lines
----@param bufnr? integer
-function M.render(bufnr)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
-  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
-    return
-  end
+--- Per-buffer cache of last cursor-active block start line to prevent redundant redraws
+---@type table<integer, integer|nil>
+local last_active_line_by_buf = {}
 
-  local cfg = Config.get().dividers or { enabled = true, icon = "󰖟", shared_icon = "󰒘", hint = true, style = "above" }
-  if cfg.enabled == false then
-    vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
-    vim.api.nvim_buf_clear_namespace(bufnr, header_ns_id, 0, -1)
-    return
-  end
-
-  Highlights.setup()
-  vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
+--- Render syntax-fix extmarks (shared block headers, multipart bodies, file includes, variables).
+--- Always runs on .http buffers regardless of visual separator preferences.
+---@param bufnr integer
+---@param lines string[]
+local function render_syntax_extmarks(bufnr, lines)
   vim.api.nvim_buf_clear_namespace(bufnr, header_ns_id, 0, -1)
 
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local icon = cfg.icon or "󰖟"
-  local shared_icon = cfg.shared_icon or "󰒘"
-  local style = cfg.style or "above"
-  local show_hint = cfg.hint ~= false
-
+  -- 1. Fix Tree-sitter URL misclassification for headers in ### Shared blocks
   for lnum = 0, #lines - 1 do
     local text = lines[lnum + 1]
-    if text:match("^%s*###") then
-      local is_shared = text:match("^%s*###%s*[Ss]hared") ~= nil
-      local virt_lines = nil
-      local virt_text = nil
-      local virt_text_pos = "right_align"
-
-      -- 1. Virtual line above (for "above" and "both" styles)
-      if style == "above" or style == "both" then
-        local line_chunks = {}
-        if is_shared then
-          table.insert(line_chunks, { "── ", "NuntioDivider" })
-          table.insert(line_chunks, { shared_icon .. " SHARED DEFAULTS ", "NuntioSharedKeyword" })
-          table.insert(line_chunks, { string.rep("─", 56), "NuntioDivider" })
-        else
-          table.insert(line_chunks, { "── ", "NuntioDivider" })
-          if icon and icon ~= "" then
-            table.insert(line_chunks, { icon .. " ", "NuntioDividerIcon" })
-          end
-          table.insert(line_chunks, { string.rep("─", 74), "NuntioDivider" })
+    if text:match("^%s*###%s*[Ss]hared") then
+      local cur = lnum + 1
+      while cur < #lines do
+        local cur_line = lines[cur + 1]
+        if cur_line:match("^%s*###") then
+          break
         end
-        virt_lines = { line_chunks }
-      end
-
-      -- 2. Virtual text on the `###` line
-      if is_shared then
-        local badge_text = " [" .. shared_icon .. " Auto-injected into all requests]"
-        if style == "above" then
-          virt_text = {
-            { badge_text, "NuntioSharedBadge" },
-          }
-          virt_text_pos = "right_align"
-        elseif style == "eol" or style == "both" then
-          local title_width = vim.fn.strdisplaywidth(text)
-          local remaining = math.max(4, 45 - title_width)
-          local eol_rule = " " .. string.rep("─", remaining)
-          virt_text = {
-            { eol_rule, "NuntioDivider" },
-            { badge_text, "NuntioSharedBadge" },
-          }
-          virt_text_pos = "eol"
-        end
-      else
-        if style == "above" then
-          if show_hint then
-            virt_text = {
-              { " [", "NuntioRunHint" },
-              { "▶", "NuntioStatus2xx" },
-              { " <CR>]", "NuntioRunHint" },
-            }
-            virt_text_pos = "right_align"
-          end
-        elseif style == "eol" or style == "both" then
-          local title_width = vim.fn.strdisplaywidth(text)
-          local remaining = math.max(4, 70 - title_width)
-          local eol_rule = " " .. string.rep("─", remaining)
-
-          virt_text = {
-            { eol_rule, "NuntioDivider" },
-          }
-          if show_hint then
-            table.insert(virt_text, { " [", "NuntioRunHint" })
-            table.insert(virt_text, { "▶", "NuntioStatus2xx" })
-            table.insert(virt_text, { " <CR>]", "NuntioRunHint" })
-          end
-          virt_text_pos = "eol"
-        end
-      end
-
-      local extmark_opts = {
-        hl_mode = "combine",
-      }
-      if virt_lines then
-        extmark_opts.virt_lines_above = true
-        extmark_opts.virt_lines = virt_lines
-      end
-      if virt_text then
-        extmark_opts.virt_text = virt_text
-        extmark_opts.virt_text_pos = virt_text_pos
-      end
-
-      pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, lnum, 0, extmark_opts)
-
-      -- Fix Tree-sitter URL misclassification for headers in ### Shared blocks
-      if is_shared then
-        local cur = lnum + 1
-        while cur < #lines do
-          local cur_line = lines[cur + 1]
-          if cur_line:match("^%s*###") then
-            break
-          end
-          if not cur_line:match("^%s*[@#%/]") then
-            local h_key, h_val = cur_line:match("^([A-Za-z0-9_%-]+)%s*:(.*)$")
-            if h_key then
-              local key_len = #h_key
-              pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, 0, {
-                end_col = key_len,
-                hl_group = "NuntioHeaderKey",
+        if not cur_line:match("^%s*[@#%/]") then
+          local h_key = cur_line:match("^([A-Za-z0-9_%-]+)%s*:")
+          if h_key then
+            pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, 0, {
+              end_col = #h_key,
+              hl_group = "NuntioHeaderKey",
+              priority = 130,
+            })
+            local colon_pos = cur_line:find(":")
+            if colon_pos then
+              pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, colon_pos - 1, {
+                end_col = colon_pos,
+                hl_group = "NuntioHeaderDelim",
                 priority = 130,
               })
-              local colon_pos = cur_line:find(":")
-              if colon_pos then
-                pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, colon_pos - 1, {
-                  end_col = colon_pos,
-                  hl_group = "NuntioHeaderDelim",
+              if #cur_line > colon_pos then
+                pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, colon_pos, {
+                  end_col = #cur_line,
+                  hl_group = "NuntioHeaderVal",
                   priority = 130,
-                })
-                if #cur_line > colon_pos then
-                  pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, colon_pos, {
-                    end_col = #cur_line,
-                    hl_group = "NuntioHeaderVal",
-                    priority = 130,
-                  })
-                end
-              end
-              for v_start, v_end in cur_line:gmatch("(){{%s*[%w_%-$.]+%s*}}()") do
-                pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, v_start - 1, {
-                  end_col = v_end - 1,
-                  hl_group = "NuntioVariable",
-                  priority = 135,
                 })
               end
             end
+            for v_start, v_end in cur_line:gmatch("(){{%s*[%w_%-$.]+%s*}}()") do
+              pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, v_start - 1, {
+                end_col = v_end - 1,
+                hl_group = "NuntioVariable",
+                priority = 135,
+              })
+            end
           end
-          cur = cur + 1
         end
+        cur = cur + 1
       end
     end
   end
 
-  -- Decorate body syntax (multipart forms, MIME boundaries, sub-headers, file includes, variables)
+  -- 2. Decorate body syntax (multipart forms, MIME boundaries, sub-headers, file includes, variables)
   local in_body = false
   for lnum = 0, #lines - 1 do
     local line = lines[lnum + 1]
@@ -172,14 +81,12 @@ function M.render(bufnr)
     elseif not in_body and line:match("^%s*$") then
       in_body = true
     elseif in_body then
-      -- 1. MIME Boundary
       if line:match("^%s*%-%-%S+") then
         pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, 0, {
           end_col = #line,
           hl_group = "NuntioBannerDoubleDivider",
           priority = 130,
         })
-      -- 2. Embedded Multipart Header
       elseif line:match("^%s*[A-Za-z0-9_%-]+%s*:") and not line:match("^%s*[@#%/]") then
         local key = line:match("^%s*([A-Za-z0-9_%-]+)%s*:")
         local colon_idx = line:find(":")
@@ -199,7 +106,7 @@ function M.render(bufnr)
             hl_group = "NuntioHeaderVal",
             priority = 125,
           })
-          for p_start, p_key, p_end in line:gmatch("()([A-Za-z0-9_%-]+)=()") do
+          for p_start, _, p_end in line:gmatch("()([A-Za-z0-9_%-]+)=()") do
             if p_start > colon_idx then
               pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, p_start - 1, {
                 end_col = p_end - 1,
@@ -208,7 +115,7 @@ function M.render(bufnr)
               })
             end
           end
-          for q_start, q_val, q_end in line:gmatch("()(\"[^\"]*\")()") do
+          for q_start, _, q_end in line:gmatch("()(\"[^\"]*\")()") do
             if q_start > colon_idx then
               pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, q_start - 1, {
                 end_col = q_end - 1,
@@ -218,7 +125,6 @@ function M.render(bufnr)
             end
           end
         end
-      -- 3. Simplified form-data (field = value or file = < ...)
       elseif line:match("^%s*([A-Za-z0-9_%-]+)%s*=(.*)$") and not line:match("^%s*@") then
         local key = line:match("^%s*([A-Za-z0-9_%-]+)%s*=")
         local eq_idx = line:find("=")
@@ -272,7 +178,6 @@ function M.render(bufnr)
             })
           end
         end
-      -- 4. Standalone file inclusion: < ./file
       elseif line:match("^%s*<[@%s]") then
         local path = line:match("^%s*<[@%s]%s*(%S+)")
         if path then
@@ -290,7 +195,6 @@ function M.render(bufnr)
         end
       end
 
-      -- Always highlight {{variables}} in body
       for v_start, v_end in line:gmatch("(){{%s*[%w_%-$.]+%s*}}()") do
         pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, v_start - 1, {
           end_col = v_end - 1,
@@ -302,24 +206,354 @@ function M.render(bufnr)
   end
 end
 
---- Clear divider extmarks
+--- Render optional separator rules on `###` boundaries.
+--- Disabled by default (`ui.document.separators = false`) for a restrained document interface.
+---@param bufnr integer
+---@param lines string[]
+local function render_separators(bufnr, lines)
+  vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
+
+  local cfg = Config.get()
+  local doc_cfg = (cfg.ui and cfg.ui.document) or {}
+  local legacy = cfg.dividers or {}
+
+  if not doc_cfg.separators then
+    return
+  end
+
+  local is_legacy_explicit = legacy._explicit == true
+  local style = legacy.style or "above"
+  local rule_ch = Format.icons_enabled() and "─" or "-"
+
+  -- Estimate window width for clean rule sizing
+  local win_w = 72
+  local winid = vim.fn.bufwinid(bufnr)
+  if winid and winid ~= -1 and vim.api.nvim_win_is_valid(winid) then
+    win_w = math.max(24, math.min(84, vim.api.nvim_win_get_width(winid) - 6))
+  end
+
+  for lnum = 0, #lines - 1 do
+    local text = lines[lnum + 1]
+    if text:match("^%s*###") then
+      local is_shared = text:match("^%s*###%s*[Ss]hared") ~= nil
+      local virt_lines = nil
+      local virt_text = nil
+      local virt_text_pos = "right_align"
+
+      if is_legacy_explicit then
+        -- Backward-compatible rendering when user explicitly configured legacy `dividers = { ... }`
+        local icon = legacy.icon or ""
+        local shared_icon = legacy.shared_icon or ""
+        local show_hint = doc_cfg.run_hint == "all"
+
+        if style == "above" or style == "both" then
+          local line_chunks = {}
+          if is_shared then
+            table.insert(line_chunks, { "── ", "NuntioDivider" })
+            local label = (shared_icon ~= "" and (shared_icon .. " ") or "") .. "SHARED DEFAULTS "
+            table.insert(line_chunks, { label, "NuntioSharedKeyword" })
+            table.insert(line_chunks, { string.rep(rule_ch, math.max(8, win_w - vim.fn.strdisplaywidth(label) - 3)), "NuntioDivider" })
+          else
+            table.insert(line_chunks, { "── ", "NuntioDivider" })
+            if icon ~= "" and Format.icons_enabled() then
+              table.insert(line_chunks, { icon .. " ", "NuntioDividerIcon" })
+            end
+            table.insert(line_chunks, { string.rep(rule_ch, math.max(8, win_w - 5)), "NuntioDivider" })
+          end
+          virt_lines = { line_chunks }
+        end
+
+        if is_shared then
+          local badge = " [" .. (shared_icon ~= "" and (shared_icon .. " ") or "") .. "Auto-injected into all requests]"
+          if style == "above" then
+            virt_text = { { badge, "NuntioSharedBadge" } }
+            virt_text_pos = "right_align"
+          else
+            local remaining = math.max(4, 45 - vim.fn.strdisplaywidth(text))
+            virt_text = {
+              { " " .. string.rep(rule_ch, remaining), "NuntioDivider" },
+              { badge, "NuntioSharedBadge" },
+            }
+            virt_text_pos = "eol"
+          end
+        else
+          if style == "above" then
+            if show_hint then
+              virt_text = {
+                { " [", "NuntioRunHint" },
+                { "▶", "NuntioStatus2xx" },
+                { " <CR>]", "NuntioRunHint" },
+              }
+              virt_text_pos = "right_align"
+            end
+          elseif style == "eol" or style == "both" then
+            local remaining = math.max(4, 70 - vim.fn.strdisplaywidth(text))
+            virt_text = { { " " .. string.rep(rule_ch, remaining), "NuntioDivider" } }
+            if show_hint then
+              table.insert(virt_text, { " [", "NuntioRunHint" })
+              table.insert(virt_text, { "▶", "NuntioStatus2xx" })
+              table.insert(virt_text, { " <CR>]", "NuntioRunHint" })
+            end
+            virt_text_pos = "eol"
+          end
+        end
+      else
+        -- Restrained modern separator style (used in `detailed` preset or `ui.document.separators = true`)
+        virt_lines = { { { string.rep(rule_ch, win_w), "NuntioDivider" } } }
+        if is_shared then
+          virt_text = { { " shared defaults", "NuntioSharedBadge" } }
+          virt_text_pos = "right_align"
+        end
+      end
+
+      local extmark_opts = { hl_mode = "combine" }
+      if virt_lines then
+        extmark_opts.virt_lines_above = true
+        extmark_opts.virt_lines = virt_lines
+      end
+      if virt_text then
+        extmark_opts.virt_text = virt_text
+        extmark_opts.virt_text_pos = virt_text_pos
+      end
+
+      pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, lnum, 0, extmark_opts)
+    end
+  end
+end
+
+--- Render subtle cursor-active request indicator (distinct from displayed-response indicator).
+--- Only redraws when the cursor moves into a different request block.
+---@param bufnr? integer
+---@param force? boolean
+function M.render_active(bufnr, force)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+
+  local cfg = Config.get()
+  local doc_cfg = (cfg.ui and cfg.ui.document) or {}
+  local show_active_hl = doc_cfg.highlight_active_request ~= false
+  local show_active_hint = doc_cfg.run_hint == "active"
+
+  if not show_active_hl and not show_active_hint then
+    vim.api.nvim_buf_clear_namespace(bufnr, active_ns_id, 0, -1)
+    last_active_line_by_buf[bufnr] = nil
+    return
+  end
+
+  -- Only highlight active request in the buffer currently focused in a window
+  local cur_buf = vim.api.nvim_get_current_buf()
+  if cur_buf ~= bufnr then
+    vim.api.nvim_buf_clear_namespace(bufnr, active_ns_id, 0, -1)
+    last_active_line_by_buf[bufnr] = nil
+    return
+  end
+
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local blocks = Document.parse_document(lines)
+  local runnable = {}
+  for _, b in ipairs(blocks) do
+    if not b.is_shared then
+      table.insert(runnable, b)
+    end
+  end
+
+  local cursor_line = vim.api.nvim_win_get_cursor(0)[1]
+  local active_block = nil
+  for _, b in ipairs(runnable) do
+    if cursor_line >= b.start_line and cursor_line <= b.end_line then
+      active_block = b
+      break
+    end
+  end
+
+  local target_row = active_block and (active_block.start_line - 1) or nil
+  if not force and last_active_line_by_buf[bufnr] == target_row then
+    return
+  end
+  last_active_line_by_buf[bufnr] = target_row
+
+  vim.api.nvim_buf_clear_namespace(bufnr, active_ns_id, 0, -1)
+  if not target_row then
+    return
+  end
+
+  local opts = { hl_mode = "combine", priority = 50 }
+  if show_active_hl then
+    opts.sign_text = Format.symbol("active")
+    opts.sign_hl_group = "NuntioActiveRequest"
+  end
+
+  -- Show subtle run hint only on the active request and only if no status badge is already there
+  if show_active_hint and not Inlay.has_status_on_line(bufnr, target_row) then
+    opts.virt_text = { { " :Nuntio run", "NuntioRunHint" } }
+    opts.virt_text_pos = "right_align"
+  end
+
+  pcall(vim.api.nvim_buf_set_extmark, bufnr, active_ns_id, target_row, 0, opts)
+end
+
+--- Render subtle marker indicating which request produced the currently displayed response.
+--- Explicitly distinct from the cursor-active request highlight.
+---@param bufnr integer
+function M.render_displayed(bufnr)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  vim.api.nvim_buf_clear_namespace(bufnr, displayed_ns_id, 0, -1)
+
+  local cfg = Config.get()
+  local doc_cfg = (cfg.ui and cfg.ui.document) or {}
+  if doc_cfg.highlight_active_request == false then
+    return
+  end
+
+  if not Session.is_showing_response(false) then
+    return
+  end
+
+  local resp = Session.get_selected()
+  if not resp or not resp.request_ref then
+    return
+  end
+
+  local buf_source_key = RequestId.source_for_buffer(bufnr)
+  if not RequestId.same_source({ source_key = buf_source_key, bufnr = bufnr }, resp.request_ref) then
+    return
+  end
+
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local blocks = Document.parse_document(lines)
+  local runnable = {}
+  for _, b in ipairs(blocks) do
+    if not b.is_shared then
+      table.insert(runnable, b)
+    end
+  end
+
+  -- Locate the block matching the displayed response's request_ref
+  local matched_block = nil
+  for _, b in ipairs(runnable) do
+    local ref = RequestId.from_block(b, bufnr, runnable)
+    if ref.fingerprint == resp.request_ref.fingerprint and (ref.same_fp_index or 1) == (resp.request_ref.same_fp_index or 1) then
+      matched_block = b
+      break
+    end
+  end
+  if not matched_block and resp.request_ref.explicit_name then
+    for _, b in ipairs(runnable) do
+      if b.explicit_name == resp.request_ref.explicit_name then
+        matched_block = b
+        break
+      end
+    end
+  end
+
+  if not matched_block then
+    return
+  end
+
+  local row = matched_block.start_line - 1
+  if row >= 0 and row < #lines then
+    pcall(vim.api.nvim_buf_set_extmark, bufnr, displayed_ns_id, row, 0, {
+      sign_text = Format.symbol("displayed"),
+      sign_hl_group = "NuntioDisplayedRequest",
+      priority = 45,
+    })
+  end
+end
+
+--- Refresh displayed-response markers across all loaded HTTP buffers
+function M.refresh_displayed()
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
+      local ft = vim.bo[bufnr].filetype
+      if ft == "http" or ft == "rest" then
+        M.render_displayed(bufnr)
+      end
+    end
+  end
+end
+
+--- Highlight `###` request section headings with priority above Tree-sitter `@comment`
+--- so request boundaries stand out clearly from regular `#` comments in all colorschemes.
+---@param bufnr integer
+---@param lines string[]
+local function render_section_headings(bufnr, lines)
+  vim.api.nvim_buf_clear_namespace(bufnr, section_ns_id, 0, -1)
+
+  for lnum = 0, #lines - 1 do
+    local text = lines[lnum + 1]
+    local hash_start, hash_end = text:find("^%s*###")
+    if hash_start then
+      local is_shared = text:match("^%s*###%s+[Ss]hared") ~= nil
+
+      -- Subtle full-line section highlight across the heading row
+      pcall(vim.api.nvim_buf_set_extmark, bufnr, section_ns_id, lnum, 0, {
+        line_hl_group = "NuntioSectionLine",
+        priority = 115,
+      })
+
+      -- Distinct `###` marker highlight (overrides tree-sitter @comment priority 100)
+      pcall(vim.api.nvim_buf_set_extmark, bufnr, section_ns_id, lnum, hash_start - 1, {
+        end_col = hash_end,
+        hl_group = is_shared and "NuntioSharedDelimiter" or "NuntioDividerIcon",
+        priority = 130,
+      })
+
+      -- Distinct request heading title highlight
+      if #text > hash_end then
+        pcall(vim.api.nvim_buf_set_extmark, bufnr, section_ns_id, lnum, hash_end, {
+          end_col = #text,
+          hl_group = is_shared and "NuntioSharedKeyword" or "NuntioDividerText",
+          priority = 130,
+        })
+      end
+    end
+  end
+end
+
+--- Render document extmarks (section headings, syntax fixes, optional separators, active & displayed indicators)
+---@param bufnr? integer
+function M.render(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+
+  Highlights.setup()
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  render_section_headings(bufnr, lines)
+  render_syntax_extmarks(bufnr, lines)
+  render_separators(bufnr, lines)
+  M.render_active(bufnr, true)
+  M.render_displayed(bufnr)
+end
+
+--- Clear all divider and decoration extmarks on a buffer
 ---@param bufnr? integer
 function M.clear(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
     vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
     vim.api.nvim_buf_clear_namespace(bufnr, header_ns_id, 0, -1)
+    vim.api.nvim_buf_clear_namespace(bufnr, section_ns_id, 0, -1)
+    vim.api.nvim_buf_clear_namespace(bufnr, active_ns_id, 0, -1)
+    vim.api.nvim_buf_clear_namespace(bufnr, displayed_ns_id, 0, -1)
+    last_active_line_by_buf[bufnr] = nil
   end
 end
 
---- Setup autocmds to auto-render dividers on .http buffers
+--- Setup autocmds to keep HTTP document decorations in sync
 function M.setup()
   local group = vim.api.nvim_create_augroup("nuntio_dividers", { clear = true })
 
   vim.api.nvim_create_autocmd({ "FileType", "BufEnter", "BufWinEnter", "TextChanged", "TextChangedI" }, {
     group = group,
     callback = function(args)
-      if vim.bo[args.buf].filetype == "http" then
+      local ft = vim.bo[args.buf].filetype
+      if ft == "http" or ft == "rest" then
         vim.schedule(function()
           if vim.api.nvim_buf_is_valid(args.buf) then
             M.render(args.buf)
@@ -328,6 +562,33 @@ function M.setup()
       end
     end,
   })
+
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    group = group,
+    callback = function(args)
+      local ft = vim.bo[args.buf].filetype
+      if ft == "http" or ft == "rest" then
+        M.render_active(args.buf, false)
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = group,
+    callback = function(args)
+      last_active_line_by_buf[args.buf] = nil
+    end,
+  })
+
+  -- Refresh any currently open HTTP buffers
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
+      local ft = vim.bo[bufnr].filetype
+      if ft == "http" or ft == "rest" then
+        M.render(bufnr)
+      end
+    end
+  end
 end
 
 return M

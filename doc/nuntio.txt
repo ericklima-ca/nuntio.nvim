@@ -5,114 +5,229 @@ CONTENTS                                                     *nuntio-contents*
 
   1. Overview ............................................... |nuntio-overview|
   2. Setup & Configuration .................................. |nuntio-setup|
-  3. Commands & Keymaps ..................................... |nuntio-commands|
-  4. Environments & Private Secrets ......................... |nuntio-environments|
-  5. .http Syntax & Features ................................ |nuntio-syntax|
-  6. Request Chaining & Dependencies ........................ |nuntio-chaining|
-  7. Body Files, Multipart & Cookies ........................ |nuntio-files|
-  8. In-Process Language Server (LSP) ....................... |nuntio-lsp|
-  9. Document Formatter ..................................... |nuntio-formatter|
-  10. Live Response Filter (JQ / JSONPath) .................. |nuntio-filter|
-  11. Advanced Fuzzy Request Picker ......................... |nuntio-picker|
-  12. Health Check .......................................... |nuntio-health|
-  13. Response Assertions ................................... |nuntio-assertions|
-  14. Load Testing .......................................... |nuntio-load|
+  3. Response Lifecycle & History ........................... |nuntio-lifecycle|
+  4. Commands & Keymaps ..................................... |nuntio-commands|
+  5. Colorscheme & Highlights ............................... |nuntio-highlights|
+  6. Environments & Private Secrets ......................... |nuntio-environments|
+  7. .http Syntax & Features ................................ |nuntio-syntax|
+  8. Request Chaining & Dependencies ........................ |nuntio-chaining|
+  9. Body Files, Multipart & Cookies ........................ |nuntio-files|
+  10. In-Process Language Server (LSP) ...................... |nuntio-lsp|
+  11. Document Formatter .................................... |nuntio-formatter|
+  12. Live Response Filter (JQ / JSONPath) .................. |nuntio-filter|
+  13. Advanced Fuzzy Request Picker ......................... |nuntio-picker|
+  14. Health Check .......................................... |nuntio-health|
+  15. Response Assertions ................................... |nuntio-assertions|
+  16. Load Testing .......................................... |nuntio-load|
 
 ==============================================================================
 1. OVERVIEW                                                  *nuntio-overview*
 
-nuntio.nvim is a fast, pure Lua HTTP client for Neovim built for daily
-developer workflows. It requires only standard `curl` and Neovim >= 0.10.
-There are no external proprietary binaries or license tokens.
+nuntio.nvim is a fast, keyboard-first, pure Lua HTTP client for Neovim built
+for daily developer workflows. It requires only standard `curl` and Neovim >=
+0.10, with no external daemons or mandatory plugin dependencies.
 
 ==============================================================================
 2. SETUP & CONFIGURATION                                       *nuntio-setup*
 
-Configure nuntio in your init.lua or lazy.nvim specification:
+`require("nuntio").setup({})` provides a restrained default interface using
+the `"minimal"` preset. Explicit user options always override preset defaults.
 >lua
     require("nuntio").setup({
       default_env = "dev",
-      environment_scope = "b",      -- "b" (per-buffer) or "g" (global)
-      auto_run_dependencies = true, -- Automatically execute prerequisites
-      dividers = {
-        enabled = true,
-        icon = "󰖟",
-        shared_icon = "󰒘",
-        hint = true,                -- Show [▶ <CR>] run badge
-        style = "above",            -- "above", "eol", or "both"
+      environment_scope = "b",        -- "b" (per-buffer) or "g" (global)
+      auto_run_dependencies = true,
+      curl_path = "curl",
+      timeout = 60000,
+      ui = {
+        preset = "minimal",           -- "minimal" | "compact" | "detailed"
+        icons = true,                 -- true | "minimal" | "emoji" | "nerd" | false
+        response = {
+          layout = "split",           -- "split" | "float"
+          position = "right",         -- "right" | "below" | "left" | "above"
+          width = 0.45,
+          height = 0.45,
+          auto_open = true,
+          focus_on_open = false,
+          focus_on_run = false,
+          remember_view = true,
+          default_view = "body",      -- "body"|"headers"|"all"|"stats"|"raw"
+          max_size = 1048576,         -- 1 MB display truncation limit
+          show_header = true,
+        },
+        winbar = {
+          enabled = true,
+          responsive = true,
+          show_request_name = true,
+          show_status = true,
+          show_duration = true,
+          show_size = true,
+          show_env = false,
+          show_history_position = false,
+          compact = false,
+        },
+        document = {
+          separators = false,
+          run_hint = "active",        -- "active" | "all" | "none" | false
+          execution_status = true,
+          highlight_active_request = true,
+        },
+        keymaps = {
+          enabled = true,
+          close = "q",
+          help = "?",
+          next_view = "<Tab>",
+          prev_view = "<S-Tab>",
+          select_view = "gV",
+          next_history = "]r",
+          prev_history = "[r",
+          filter = "gF",
+          filter_clear = "gX",
+          history = "gH",
+          diff = "gD",
+          copy_body = "gy",
+          copy_headers = "gh",
+          copy_curl = "gY",
+          replay = "gR",
+        },
+        picker = "auto",
+        find_scope = "buffer",
       },
       lsp = {
-        enable = true,              -- Enable in-process LSP client (vim.lsp.start)
-        diagnostics = true,         -- Flag missing files (< ./file) and undefined variables
-        completion = true,          -- Auto-complete headers, MIME types, env vars, methods
-        hover = true,               -- Inspect variable values, sources, and RFC header docs
-        document_symbols = true,    -- Outline request blocks in Telescope, Snacks, and aerial
-      },
-      ui = {
-        display_mode = "split",     -- "split" or "float"
-        split_direction = "right",  -- "right" or "below"
-        width = 0.45,
-        height = 0.45,
-        default_view = "body",      -- "body", "headers", "chain", "stats"
-        winbar = true,
-        picker = "auto",            -- "auto", "telescope", "snacks", "fzf_lua", "builtin", "ui_select"
-        find_scope = "buffer",      -- Default search scope: "buffer" or "workspace"
+        enable = true,
+        diagnostics = true,
+        completion = true,
+        hover = true,
+        document_symbols = true,
       },
     })
 <
+PRESETS                                                      *nuntio-presets*
+
+  minimal    Restrained defaults: no horizontal divider clutter, active-only
+             run hint, responsive winbar, and clean request header.
+  compact    Optimized for narrow splits: compact winbar, hides request header
+             and payload size, disables active run hint.
+  detailed   Adds environment and history index metadata and enables subtle
+             horizontal separators in .http documents.
+
+DEPRECATED ALIASES                                         *nuntio-migration*
+
+Legacy v1.0 options remain supported and migrate automatically:
+  ui.display_mode       -> ui.response.layout
+  ui.split_direction    -> ui.response.position
+  ui.width / ui.height  -> ui.response.width / ui.response.height
+  ui.default_view       -> ui.response.default_view
+  ui.max_response_size  -> ui.response.max_size
+  ui.winbar = boolean   -> ui.winbar.enabled
+  inlay_icons           -> ui.document.execution_status
+  dividers              -> ui.document
+  :Nuntio toggle_view   -> :Nuntio toggle (visibility) / :Nuntio view (tabs)
+
+METRIC UNITS                                                 *nuntio-metrics*
+
+Durations format consistently as `42ms`, `850ms`, `1.24s`, `1m 12s`.
+Byte sizes use decimal SI units (1 KB = 1,000 B, 1 MB = 1,000 KB):
+`36 B`, `1.2 KB`, `245 KB`, `1.4 MB`.
 
 ==============================================================================
-3. COMMANDS & KEYMAPS                                        *nuntio-commands*
+3. RESPONSE LIFECYCLE & HISTORY                             *nuntio-lifecycle*
+
+Executing a request and inspecting a response are independent operations.
+None of `:Nuntio open`, `close`, `toggle`, `focus`, `response`, `last`,
+`view`, `history`, `diff`, or `filter` will ever trigger an HTTP request.
+
+- Closing a response window preserves the selected response, active tab, and
+  per-response filters.
+- If you close the response window while an async request is still in flight,
+  Nuntio respects your choice and keeps the panel closed when the response
+  arrives; `:Nuntio open` or `:Nuntio toggle` shows it on demand.
+- `:Nuntio response` retrieves the latest response associated with the request
+  under the cursor using source identity, content fingerprint (method, URL
+  template, headers, body), explicit `# @name`, and position. Ambiguous
+  matches (such as duplicate names after edits) prompt you to choose rather
+  than silently displaying the wrong response.
+- Selecting an older response from `:Nuntio history` locks every view tab,
+  filter, copy action, and diff to that historical execution.
+
+==============================================================================
+4. COMMANDS & KEYMAPS                                        *nuntio-commands*
 
 COMMANDS                                                *nuntio-commands-list*
 
-:Nuntio run            Execute request at cursor or visual selection
-:Nuntio run_all        Execute all requests in current buffer
-:Nuntio replay         Replay last executed request
-:Nuntio inspect        Preview resolved request and curl command
-:Nuntio curl           Copy request at cursor as cURL command to clipboard
-:Nuntio from_curl      Convert clipboard or pasted curl command to .http
-:Nuntio env            Open environment switcher (vim.ui.select)
-:Nuntio find [scope]   Fuzzy-search requests (scope: "buffer" or "workspace")
-:Nuntio format         Format current .http document (headers, JSON, spacing)
-:NuntioFormat          Convenience command to format current .http document
-:Nuntio filter         Open interactive live response filter prompt (JQ / JSONPath)
-:Nuntio filter_clear   Clear active response filter and restore full response body
-:Nuntio next           Jump to next request block
-:Nuntio prev           Jump to previous request block
-:Nuntio scratchpad     Open scratchpad buffer with sample HTTP requests
-:Nuntio cookies        Inspect or manage active session cookie jar
-:Nuntio history        Open interactive response history picker
-:Nuntio diff           Open side-by-side diff comparing last two responses
-:Nuntio close          Close response view window
-:Nuntio clear_history  Clear stored response history
-:Nuntio lsp_restart    Restart in-process language server sessions
-:Nuntio load [opts]    Load test request at cursor (see |nuntio-load|)
-:Nuntio cancel         Cancel a running load test, keeping partial results
+:Nuntio run              Execute request at cursor or visual selection
+:Nuntio run_all          Execute all requests in current buffer
+:Nuntio replay           Re-execute the latest request
+:Nuntio open             Open the selected response (no HTTP execution)
+:Nuntio close            Close the response window (preserves state)
+:Nuntio toggle           Toggle response window visibility
+:Nuntio focus            Focus response window (opens if closed)
+:Nuntio response         Show latest response for request under cursor
+:Nuntio last             Show latest executed response
+:Nuntio view [name]      Switch view (body, headers, all, stats, raw, chain,
+                         tests) or open view picker when omitted
+:Nuntio history [scope]  Browse response history ("all" or "request")
+:Nuntio diff             Compare selected response against previous
+:Nuntio filter           Open interactive live response filter (JQ/JSONPath)
+:Nuntio filter_clear     Clear active filter on selected response
+:Nuntio help             Open contextual help for current buffer
+:Nuntio inspect          Preview resolved request and curl command
+:Nuntio curl             Copy request at cursor as cURL command
+:Nuntio from_curl        Convert clipboard or pasted curl command to .http
+:Nuntio env              Open environment switcher
+:Nuntio find [scope]     Fuzzy-search requests ("buffer" or "workspace")
+:Nuntio format           Format current .http document
+:NuntioFormat            Alias for :Nuntio format
+:Nuntio next             Jump to next request block
+:Nuntio prev             Jump to previous request block
+:Nuntio scratchpad       Open scratchpad buffer with sample HTTP requests
+:Nuntio cookies          Inspect or manage active session cookie jar
+:Nuntio clear_history    Clear stored response history
+:Nuntio lsp_restart      Restart in-process language server sessions
+:Nuntio load [opts]      Load test request or scenario (see |nuntio-load|)
+:Nuntio cancel           Cancel running load test or in-flight requests
+:Nuntio toggle_view      (Deprecated) Legacy visibility/body-headers toggle
 
 RESPONSE WINDOW KEYMAPS                                      *nuntio-keymaps*
 
-Inside the response view buffer:
-  ] / [        Next / Previous view tab
-  <Tab>        Cycle forward through available view tabs
-  <S-Tab>      Cycle backward through available view tabs
-  b / B        Switch to Body (pure line 1 view)
-  h / H        Switch to Headers
-  a / A        Switch to All (Headers + Body)
-  c / C        Switch to Chain (execution timeline & variable flow)
-  t            Switch to Tests (`# @assert` results)
-  s / S        Switch to Stats (detailed latency & size breakdown)
-  v / V        Switch to Raw cURL trace
-  F / f        Open interactive Live Filter (JQ / JSONPath)
-  X            Clear active response filter
-  H            Open interactive History Picker
-  D            Open side-by-side vimdiff with previous response
-  r            Replay current request
-  y            Yank response body to clipboard
-  q / <Esc>    Close response view window
+Inside `nuntio://response`, standard Vim motions (h/j/k/l, w/b/e, {/}, v/V,
+y, /, f/F, folds, gx, <Esc>) are preserved. All mappings are configurable or
+individually disableable under `ui.keymaps`:
+
+  <Tab> / <S-Tab>   Switch to next / previous response view
+  gV                Select response view interactively
+  [r / ]r           Browse previous / next historical response
+  gF                Open live response filter (JQ / JSONPath)
+  gX                Clear response filter
+  gy                Copy response body (filtered if a filter is active)
+  gh                Copy response headers
+  gY                Copy originating request as cURL
+  gH                Open response history picker
+  gD                Compare selected response against previous
+  gR                Replay latest request
+  ?                 Show contextual help
+  q                 Close response window
 
 ==============================================================================
-4. ENVIRONMENTS & PRIVATE SECRETS                         *nuntio-environments*
+5. COLORSCHEME & HIGHLIGHTS                                *nuntio-highlights*
+
+All Nuntio highlight groups use `default = true` semantic links to native
+Neovim highlight groups and automatically re-link on `ColorScheme` events
+without clobbering user overrides:
+
+  NuntioStatus1xx .. NuntioStatus5xx   HTTP status code classes
+  NuntioStatusError                    Transport / execution failures
+  NuntioAssertPass / NuntioAssertFail  Assertion outcomes (distinct from HTTP)
+  NuntioMethodGet .. NuntioMethodOptions
+  NuntioWinbarActive / NuntioWinbarInactive / NuntioWinbarMeta
+  NuntioWinbarFilter / NuntioResponseTitle / NuntioResponseEndpoint
+  NuntioSectionLine / NuntioDividerIcon / NuntioDividerText
+  NuntioActiveRequest / NuntioDisplayedRequest / NuntioDivider
+
+Set `ui.icons = false` for plain-text fallback without Nerd Fonts.
+
+==============================================================================
+6. ENVIRONMENTS & PRIVATE SECRETS                         *nuntio-environments*
 
 nuntio.nvim searches parent directories up to workspace root and merges
 environment files. Multiple public and private formats are supported:
@@ -143,7 +258,7 @@ PERSISTENCE:                                             *nuntio-persistence*
   so they survive restarts. Use `# @secret` for anything sensitive.
 
 ==============================================================================
-5. .HTTP SYNTAX & FEATURES                                    *nuntio-syntax*
+7. .HTTP SYNTAX & FEATURES                                     *nuntio-syntax*
 
 GLOBAL DEFAULTS BLOCK:
 Headers and variables under `### Shared` are automatically merged into every
@@ -165,7 +280,7 @@ GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, CONNECT, TRACE.
 <
 
 ==============================================================================
-6. REQUEST CHAINING & DEPENDENCIES                            *nuntio-chaining*
+8. REQUEST CHAINING & DEPENDENCIES                            *nuntio-chaining*
 
 Chaining can be established in two ways:
 
@@ -199,7 +314,7 @@ Extract variables directly from response JSON or headers:
 <
 
 ==============================================================================
-7. BODY FILES, MULTIPART & COOKIES                             *nuntio-files*
+9. BODY FILES, MULTIPART & COOKIES                              *nuntio-files*
 
 SIMPLIFIED MULTIPART FORM-DATA:
 No manual MIME boundaries or CRLF hyphens needed:
@@ -225,104 +340,54 @@ disable cookie persistence for specific requests. Open the active cookie jar
 using `:Nuntio cookies`.
 
 ==============================================================================
-8. IN-PROCESS LANGUAGE SERVER (LSP)                            *nuntio-lsp*
+10. IN-PROCESS LANGUAGE SERVER (LSP)                              *nuntio-lsp*
 
 nuntio.nvim provides a built-in, zero-binary language server powered by
 Neovim's `vim.lsp.start` API. It activates automatically on *.http and *.rest
 buffers:
 
-AUTOCOMPLETION:
-- HTTP Methods: GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS
-- RFC Standard Headers: Content-Type, Authorization, Accept, Cache-Control, etc.
-- MIME Media Types: application/json, multipart/form-data, etc.
-- Template Variables: dynamic `$uuid`, `$timestamp`, in-file `@var` declarations,
-  active environment variables from `http-client.env.json`, and chained response
-  paths (`{{login.response.body.$.token}}`).
-- Metadata & Directives: `# @name`, `# @prompt`, `# @secret`, `# @curl-*`.
-
-HOVER INSPECTION:
-Hovering over a variable (`{{var}}`) reveals its current evaluated value and
-originating source file layer. Hovering over headers or methods displays
-official RFC documentation.
-
-REAL-TIME DIAGNOSTICS:
-- Flags missing external payload files (`< ./missing.json`).
-- Warns on undefined variables (`{{unknown}}`).
-- Flags missing target URLs on HTTP method lines.
-
-DOCUMENT SYMBOLS:
-Exports structured symbol trees for every request and variable definition,
-enabling rich outline browsing via Telescope, Snacks, or aerial.
-
-CODE ACTIONS:
-Provides contextual code actions to run requests, copy as cURL, switch
-environments, and inspect cookie jars.
+- Autocompletion: HTTP methods, RFC headers, MIME types, dynamic `$vars`,
+  document/environment variables, directives, and chained response paths.
+- Hover inspection: live variable values, source files, and RFC header docs.
+- Diagnostics: missing body files, undefined variables, empty URLs, malformed
+  assertions, and invalid load directives.
+- Document symbols: structured request/variable outlines.
+- Code actions: run request, view request response, copy cURL, inspect, switch
+  environments, cookies, and history.
 
 ==============================================================================
-9. DOCUMENT FORMATTER                                     *nuntio-formatter*
+11. DOCUMENT FORMATTER                                     *nuntio-formatter*
 
-nuntio.nvim includes a built-in LSP document formatter conforming to
-`textDocument/formatting`. It can be triggered via standard Neovim formatting:
-- Press `gq` or run `:lua vim.lsp.buf.format()`
-- Run `:Nuntio format` or `:NuntioFormat`
-
-The formatter automatically:
-- Uppercases HTTP methods (`get` -> `GET`, `post` -> `POST`).
-- Formats HTTP header colons with consistent spacing (`Name: Value`).
-- Formats and indents JSON request bodies (2-space indentation).
-- Safely preserves embedded template variables (`{{variable}}`) inside JSON
-  without breaking or escaping them.
-- Standardizes empty line padding between `###` request boundary sections.
+Conforms to `textDocument/formatting`. Trigger with `gq`, `vim.lsp.buf.format()`,
+`:Nuntio format`, or `:NuntioFormat`. Uppercases HTTP methods, normalizes
+header spacing, indents JSON bodies (2 spaces), and safely preserves embedded
+`{{variables}}`.
 
 ==============================================================================
-10. LIVE RESPONSE FILTER (JQ / JSONPATH)                     *nuntio-filter*
+12. LIVE RESPONSE FILTER (JQ / JSONPATH)                      *nuntio-filter*
 
-When inspecting large JSON responses in the response window:
-- Press `F` or `f` (or execute `:Nuntio filter`).
-- A floating input bar opens, allowing live filtering via JSONPath
-  (e.g., `$.items[0].id` or `.users[]`) or standard JQ syntax.
-- Real-time updates: As you type, the response buffer instantly evaluates
-  and displays the matching data.
-- Copy path: Press `<C-y>` to yank the current filter expression into your
-  clipboard, making request chaining syntax effortless.
-- The active winbar displays a `[󰈲 query]` filter badge.
-- Press `X` or execute `:Nuntio filter_clear` to clear the filter and restore
-  the full original response body.
+Press `gF` in the response window (or run `:Nuntio filter`) to live-filter
+JSON bodies using JSONPath (`$.items[0].id`) or JQ (`.users[] | .name`).
+Press `<CR>` to apply, `<C-y>` to copy the query for chaining, `<Esc>` to
+cancel, and `gX` (or `:Nuntio filter_clear`) to clear. Filters are scoped per
+response so switching history never leaks filters across responses.
 
 ==============================================================================
-11. ADVANCED FUZZY REQUEST PICKER                            *nuntio-picker*
+13. ADVANCED FUZZY REQUEST PICKER                             *nuntio-picker*
 
-Find, preview, and execute HTTP requests across your project:
-- Trigger via `:Nuntio find` (or `:Nuntio find workspace` / `:Nuntio find buffer`).
-- Keymap: `<leader>rf` or `<leader>Rf`.
-
-KEY CAPABILITIES:
-- Multi-Scope Discovery:
-  - Buffer Scope: Searches all requests in the active buffer.
-  - Workspace Scope: Scans all `*.http` and `*.rest` files in the workspace,
-    automatically ignoring `.git`, `node_modules`, `.venv`, and build caches.
-  - Press `<Tab>` inside the picker to toggle dynamically between buffer and
-    workspace scope.
-- Integration Adapters:
-  - Telescope: Rich method badges, `#name` labels, and live buffer preview.
-  - Snacks.picker: Native chunk highlights, fast position jumping, and live preview.
-  - FZF-Lua: Fast terminal fuzzy-search with parsed locations.
-  - Built-in Dual-Pane Floating Picker: Zero external dependencies required.
-    Displays a left list pane with method badges and a right pane with live
-    `.http` preview.
-  - vim.ui.select: Clean modal fallback for standard selectors.
-- Key Actions:
-  - `<CR>`: Jump to the request definition and center view (`zz`).
-  - `<C-r>` / `<C-e>`: Execute request immediately from the picker without jumping.
+Trigger via `:Nuntio find [buffer|workspace]`. Integrates with Telescope,
+Snacks.picker, FZF-Lua, `vim.ui.select`, or the built-in dual-pane floating
+picker. Press `<Tab>` to toggle scope, `<CR>` to jump, and `<C-r>` / `<C-e>`
+to execute directly.
 
 ==============================================================================
-12. HEALTH CHECK                                              *nuntio-health*
+14. HEALTH CHECK                                              *nuntio-health*
 
-Run `:checkhealth nuntio` to verify system requirements (curl, jq, and
-tree-sitter http grammar).
+Run `:checkhealth nuntio` to verify Neovim version, curl, jq, Tree-sitter
+`http` grammar, load backend tools, and the in-process LSP server.
 
 ==============================================================================
-13. RESPONSE ASSERTIONS                                   *nuntio-assertions*
+15. RESPONSE ASSERTIONS                                   *nuntio-assertions*
 
 Declare checks with `# @assert` above the request line:
 >http
@@ -349,101 +414,49 @@ OPERATORS:
   matches             Lua pattern match
   exists !exists      Presence check (a JSON `null` field exists)
 
-VALUES are typed: `42`, `true`, `false`, `null`, `"quoted text"`, or bare
-text. `{{variables}}` are interpolated before evaluation.
-
 RESULTS:
-- Inline on the request line: `✔ 201 (45ms) · 5/5 passed`.
-- The Tests tab (`t`) lists each assertion with expected and actual values.
+- Inline on request headers: `201 · 45ms · ✔ 5/5` (HTTP status and assertion
+  status use distinct semantic highlights).
+- The Tests view (`:Nuntio view tests` or `<Tab>`) lists each assertion with
+  expected and actual values.
 - `:Nuntio run_all` reports `assertions: N/M passed` in its summary.
 
-NOTES:
-- Assertions under `### Shared` apply to every request in the file.
-- When a request has assertions, they decide pass/fail instead of the
-  status code, so `# @assert status == 404` makes a 404 a passing test.
-- Assertions run on the original response, before `# @jq` transforms it.
-- The LSP reports malformed assertions as diagnostics.
-
 ==============================================================================
-14. LOAD TESTING                                                *nuntio-load*
+16. LOAD TESTING                                                *nuntio-load*
 
 `:Nuntio load [requests=N] [concurrency=C] [duration=30s] [timeout=ms]`
-sends the request at cursor many times with C requests in flight at once.
-Settings can also live on the request; arguments override them:
->http
-    ### Search under load
-    # @load requests=500 concurrency=20
-    # @data ./products.csv mode=random
-    # @assert status == 200
-    GET {{baseUrl}}/products/{{data.sku}}?i={{$iteration}}&vu={{$vu}}
-<
+sends the request or scenario at cursor with C requests in flight at once.
+
 OPTIONS:
-  requests (n)      Total requests (default 100 when no duration is set)
+  requests (n/i)    Total requests or scenario iterations (default 100)
   concurrency (c)   Requests in flight at once (default 10)
   duration (d)      Run time: `30s`, `2m`, `500ms` (plain numbers = seconds)
   timeout           Per-request timeout in ms (or `5s`)
-When both requests and duration are set, the first limit reached stops it.
 
 PER-ITERATION VALUES:
-The request is resolved again for every iteration, so dynamic variables
-change each time. Extra variables during load tests:
   {{$iteration}}     Global iteration number (1..N)
   {{$vu}}            Virtual user id (1..concurrency)
-  {{$vuIteration}}   Requests sent so far by this virtual user (1..)
+  {{$vuIteration}}   Requests sent so far by this virtual user
 
 DATA FILES:                                                *nuntio-load-data*
-`# @data <file> [mode=...]` feeds one row per iteration from a CSV file
-(header row) or a JSON array of objects. Columns: `{{data.<column>}}`.
-  circular     In order, wrapping around (default)
-  sequential   In order; the test stops when rows run out
-  random       Random rows, with repeats
-  unique       Random order, each row once; stops when rows run out
-
-SUCCESS:
-A request succeeds when all its `# @assert` lines pass, or, without
-assertions, when the status is 2xx/3xx.
-
-REPORT:
-A live report opens in the response window: throughput, success rate,
-status counts, latency percentiles (from curl's timings), a histogram,
-grouped errors and failed assertions. The request line shows progress,
-then a summary. Keys in the report: `<C-c>` cancel, `R` rerun, `q` close.
-Load runs never touch response history, chained variables or cookies.
+`# @data <file> [mode=...]` feeds one row per iteration from CSV or JSON
+(`circular`, `sequential`, `random`, `unique`) exposed as `{{data.<column>}}`.
 
 SCENARIOS:                                            *nuntio-load-scenarios*
-A scenario is a block without a request line that chains named requests.
-Run `:Nuntio load` with the cursor on it:
->http
-    ### Scenario: buyer
-    # @scenario buyer weight=30
-    # @steps login -> add_to_cart -> checkout
-    # @think 200..800ms
-    # @load iterations=100 concurrency=10
-<
-  @scenario <name> [weight=N]   Declares the scenario (weight for mixes)
-  @steps a -> b -> c            Named requests (`# @name`) sent in order
+  @scenario <name> [weight=N]   Declares a multi-step scenario
+  @steps a -> b -> c            Named requests sent sequentially per VU
   @think 500ms | 200..800ms     Random pause between steps
-  @load-mix <name> <name> ...   On its own block: run scenarios together,
-                                each iteration picking one by weight
+  @load-mix <name> <name> ...   Run multiple scenarios weighted by weight
 
-Each iteration runs the whole flow for one virtual user:
-- Chained values (`{{login.response.body.$.token}}`) resolve from that
-  iteration's own responses, never from response history.
-- Each iteration starts with a fresh cookie jar for its virtual user.
-- One `# @data` row per iteration, shared by its steps.
-- A failed step ends the iteration.
-`iterations=` is an alias of `requests=`. The request limit counts
-iterations × steps. The report adds per-scenario and per-step tables.
+REPORT:
+Live report opens in the shared panel without overwriting response history or
+selected response state. Keys: `<C-c>` cancel, `R` rerun, `?` help, `q` close.
 
 LIMITS:                                                  *nuntio-load-limits*
-Each request spawns one curl process, which caps throughput at a few hundred
-requests per second. Runs above these limits are refused:
   load.curl.max_concurrency   50
   load.curl.max_requests      5000
   load.curl.max_duration      300 (seconds)
-When more than `load.client_bound_threshold` (30%) of request time is local
-overhead, the report warns that the run is client-bound: throughput then
-measures your machine, not the server. Use a dedicated tool such as oha,
-vegeta or k6 for high load.
+Client-bound overhead (>30% local time) is flagged on completion; use oha,
+vegeta, or k6 for multi-thousand req/s throughput.
 
 vim:tw=78:ts=8:ft=help:norl:

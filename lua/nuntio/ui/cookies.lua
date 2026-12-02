@@ -101,31 +101,31 @@ function M.open()
     vim.api.nvim_set_option_value("modifiable", false, { buf = bufnr })
   end
 
-  local function map(lhs, fn)
-    vim.keymap.set("n", lhs, fn, { buffer = bufnr, silent = true, nowait = true })
+  local function map(lhs, fn, desc)
+    vim.keymap.set("n", lhs, fn, { buffer = bufnr, silent = true, nowait = true, desc = desc })
   end
 
   map("q", function()
     if vim.api.nvim_win_is_valid(winid) then vim.api.nvim_win_close(winid, true) end
-  end)
+  end, "Nuntio: Close cookies")
   map("<Esc>", function()
     if vim.api.nvim_win_is_valid(winid) then vim.api.nvim_win_close(winid, true) end
-  end)
-  map("r", reload)
+  end, "Nuntio: Close cookies")
+  map("r", reload, "Nuntio: Reload cookies")
   map("d", function()
     Utils.write_file(jar_path, "")
     reload()
-    vim.notify("nuntio: cookie jar cleared", vim.log.levels.INFO)
-  end)
+    vim.notify("Nuntio: cookie jar cleared.", vim.log.levels.INFO)
+  end, "Nuntio: Clear cookie jar")
   map("x", function()
     Utils.write_file(jar_path, "")
     reload()
-    vim.notify("nuntio: cookie jar cleared", vim.log.levels.INFO)
-  end)
+    vim.notify("Nuntio: cookie jar cleared.", vim.log.levels.INFO)
+  end, "Nuntio: Clear cookie jar")
   map("e", function()
     if vim.api.nvim_win_is_valid(winid) then vim.api.nvim_win_close(winid, true) end
     vim.cmd("edit " .. vim.fn.fnameescape(jar_path))
-  end)
+  end, "Nuntio: Edit raw cookie file")
 end
 
 return M

@@ -1,5 +1,6 @@
 local Document = require("nuntio.parser.document")
 local Env = require("nuntio.env")
+local Format = require("nuntio.ui.format")
 local Highlights = require("nuntio.ui.highlights")
 
 local M = {}
@@ -569,7 +570,7 @@ function M.pick_builtin(initial_items, opts)
     width = left_w,
     height = 1,
     border = "rounded",
-    title = string.format(" 󰈲 Nuntio Requests [%s] ", scope),
+    title = string.format(" Nuntio Requests [%s] ", scope),
     title_pos = "left",
     footer = " <Tab> Scope ",
     footer_pos = "right",
@@ -640,10 +641,11 @@ function M.pick_builtin(initial_items, opts)
     vim.bo[list_buf].modifiable = true
     vim.api.nvim_buf_clear_namespace(list_buf, ns, 0, -1)
 
+    local sel_prefix = Format.icons_enabled() and "▸ " or "> "
     local display_lines = {}
     for idx, it in ipairs(filtered_items) do
       local is_sel = (idx == selected_idx)
-      local prefix = is_sel and "❯ " or "  "
+      local prefix = is_sel and sel_prefix or "  "
       local name_part = it.name and ("#" .. it.name .. " ") or ""
       local line_text = string.format("%s[%-6s] %s%s", prefix, it.method, name_part, it.url ~= "" and it.url or "(no url)")
       if scope == "workspace" and it.rel_path then
@@ -662,17 +664,19 @@ function M.pick_builtin(initial_items, opts)
     for idx, it in ipairs(filtered_items) do
       local line_idx = idx - 1
       local is_sel = (idx == selected_idx)
+      local prefix = is_sel and sel_prefix or "  "
+      local m_start = #prefix
       local method_hl = Highlights.get_method_hl(it.method)
 
-      pcall(vim.api.nvim_buf_set_extmark, list_buf, ns, line_idx, 2, {
-        end_col = 10,
+      pcall(vim.api.nvim_buf_set_extmark, list_buf, ns, line_idx, m_start, {
+        end_col = m_start + 8,
         hl_group = method_hl,
       })
 
       if is_sel then
         pcall(vim.api.nvim_buf_set_extmark, list_buf, ns, line_idx, 0, {
-          end_col = 2,
-          hl_group = "NuntioBadgeAmber",
+          end_col = #prefix,
+          hl_group = "NuntioPickerSelected",
         })
         pcall(vim.api.nvim_buf_set_extmark, list_buf, ns, line_idx, 0, {
           end_row = line_idx + 1,
@@ -757,7 +761,7 @@ function M.pick_builtin(initial_items, opts)
     all_items = M.collect_requests(scope, bufnr)
     if vim.api.nvim_win_is_valid(prompt_win) then
       pcall(vim.api.nvim_win_set_config, prompt_win, {
-        title = string.format(" 󰈲 Nuntio Requests [%s] ", scope),
+        title = string.format(" Nuntio Requests [%s] ", scope),
       })
     end
     apply_filter(query)

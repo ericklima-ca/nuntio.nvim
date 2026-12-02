@@ -11,6 +11,8 @@ local M = {}
 ---@field end_line integer
 ---@field icon_line integer
 ---@field name? string
+---@field heading? string Text after `###` separator if present
+---@field explicit_name? string Name set via `# @name` directive if present
 ---@field method string
 ---@field url string
 ---@field http_version? string
@@ -56,6 +58,8 @@ local function new_block(start_line)
     end_line = start_line,
     icon_line = start_line,
     name = nil,
+    heading = nil,
+    explicit_name = nil,
     method = "GET",
     url = "",
     http_version = nil,
@@ -157,6 +161,7 @@ function M.parse_document(lines)
 
       local sep_name = trimmed:match("^###%s*(.-)%s*$")
       if sep_name and sep_name ~= "" then
+        current.heading = sep_name
         current.name = sep_name
         if sep_name:lower() == "shared" then
           current.is_shared = true
@@ -174,6 +179,7 @@ function M.parse_document(lines)
       if meta_key then
         meta_val = Utils.trim(meta_val or "")
         if meta_key == "name" and meta_val ~= "" then
+          current.explicit_name = meta_val
           current.name = meta_val
         else
           current.metadata[meta_key] = current.metadata[meta_key] or {}

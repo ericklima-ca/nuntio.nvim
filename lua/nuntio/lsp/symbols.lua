@@ -98,7 +98,7 @@ function M.get_symbols(bufnr)
     local detail = block.url or ""
 
     if block.is_shared then
-      title = "󰒘 Shared Defaults"
+      title = "Shared Defaults"
       detail = "Applied to all requests"
     else
       local req_name = block.name or (block.metadata and block.metadata.name)
