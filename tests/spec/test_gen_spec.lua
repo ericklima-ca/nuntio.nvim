@@ -10,21 +10,22 @@ local Utils = require("nuntio.utils")
 
 describe("Assertion Generator: Smart # @assert Generation & Selector UI", function()
   it("distinguishes stable fields from volatile/sensitive values and keeps duration opt-in", function()
-    local body = vim.json.encode({
-      ok = true,
-      request_id = "550e8400-e29b-41d4-a716-446655440000",
-      created_at = "2026-12-02T17:00:00Z",
-      access_token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234567890",
-      api_secret = "super-secret-value-never-embed",
-      items = {
+    -- Put volatile timestamps/tokens BEFORE stable fields to prove stable fields are prioritized!
+    local body = [[{
+      "request_id": "550e8400-e29b-41d4-a716-446655440000",
+      "created_at": "2026-12-02T17:00:00Z",
+      "access_token": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig1234567890",
+      "api_secret": "super-secret-value-never-embed",
+      "ok": true,
+      "items": [
         {
-          id_material = "SKU-9001",
-          name = "Espresso",
-          price = 42.5,
-          updated_at = "2026-12-02T16:59:00Z",
-        },
-      },
-    })
+          "updated_at": "2026-12-02T16:59:00Z",
+          "id_material": "SKU-9001",
+          "name": "Espresso",
+          "price": 42.5
+        }
+      ]
+    }]]
 
     local resp = {
       id = "tg_1",

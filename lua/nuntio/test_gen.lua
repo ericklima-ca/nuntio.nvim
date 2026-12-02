@@ -312,6 +312,26 @@ function M.generate(resp, opts)
         end
       end
 
+      --- Partition scalar child nodes so stable fields come before volatile/sensitive ones (preserving relative order).
+      local function order_fields_stable_first(children)
+        local stable, volatile = {}, {}
+        for _, ch in ipairs(children or {}) do
+          if ch.kind ~= "object" and ch.kind ~= "array" then
+            local k = ch.key or ""
+            local is_vol = M.is_volatile_key(k) or M.classify_value_volatility(ch)
+            if is_vol then
+              table.insert(volatile, ch)
+            else
+              table.insert(stable, ch)
+            end
+          end
+        end
+        for _, v in ipairs(volatile) do
+          table.insert(stable, v)
+        end
+        return stable
+      end
+
       if tree.kind == "object" then
         -- First pass: stable top-level keys, then representative array items, then nested objects (1 level)
         local arrays = {}
@@ -327,23 +347,22 @@ function M.generate(resp, opts)
             if not child.path:find("%s") then
               add(string.format("body %s exists", child.path), "structure", true, "nested object")
             end
-          else
-            consider_leaf_or_field(child, structural_added < 5)
           end
         end
+        for _, child in ipairs(order_fields_stable_first(tree.children)) do
+          consider_leaf_or_field(child, structural_added < 5)
+        end
 
-        -- Inspect first element of top-level arrays (e.g. `$.items[0].id_material exists`)
+        -- Inspect first element of top-level arrays (e.g. `$.items[0].id_material exists`), stable fields first
         for _, arr in ipairs(arrays) do
           local first = arr.children[1]
           if first then
             if first.kind == "object" then
               local count = 0
-              for _, item_field in ipairs(first.children) do
+              for _, item_field in ipairs(order_fields_stable_first(first.children)) do
                 if count >= 4 then break end
-                if item_field.kind ~= "object" and item_field.kind ~= "array" then
-                  consider_leaf_or_field(item_field, count < 3)
-                  count = count + 1
-                end
+                consider_leaf_or_field(item_field, count < 3)
+                count = count + 1
               end
             elseif not first.path:find("%s") then
               add(string.format("body %s exists", first.path), "structure", true, "non-empty array")
@@ -357,15 +376,17 @@ function M.generate(resp, opts)
           for _, sub in ipairs(obj.children) do
             if count >= 3 then break end
             if sub.kind == "array" and sub.children[1] and sub.children[1].kind == "object" then
-              local item_f = sub.children[1].children[1]
-              if item_f then
-                consider_leaf_or_field(item_f, true)
+              local ordered = order_fields_stable_first(sub.children[1].children)
+              if ordered[1] then
+                consider_leaf_or_field(ordered[1], true)
                 count = count + 1
               end
-            elseif sub.kind ~= "object" and sub.kind ~= "array" then
-              consider_leaf_or_field(sub, count < 2)
-              count = count + 1
             end
+          end
+          for _, sub in ipairs(order_fields_stable_first(obj.children)) do
+            if count >= 3 then break end
+            consider_leaf_or_field(sub, count < 2)
+            count = count + 1
           end
         end
       elseif tree.kind == "array" then
@@ -373,12 +394,10 @@ function M.generate(resp, opts)
         if first then
           if first.kind == "object" then
             local count = 0
-            for _, item_field in ipairs(first.children) do
+            for _, item_field in ipairs(order_fields_stable_first(first.children)) do
               if count >= 5 then break end
-              if item_field.kind ~= "object" and item_field.kind ~= "array" then
-                consider_leaf_or_field(item_field, count < 3)
-                count = count + 1
-              end
+              consider_leaf_or_field(item_field, count < 3)
+              count = count + 1
             end
           else
             add("body $[0] exists", "structure", true, "non-empty array")
