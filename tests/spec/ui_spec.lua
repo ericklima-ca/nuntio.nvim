@@ -18,16 +18,16 @@ describe("Modern UI and Chain View", function()
     assert_eq(Highlights.get_status_hl(500), "NuntioStatus5xx")
   end)
 
-  it("renders modern winbar with glyphs and mouse handlers", function()
-    local bar = Winbar.render("body")
-    assert_true(bar:match("󰖟") ~= nil, "contains body icon")
+  it("renders modern winbar with tabs, metrics, and mouse handlers", function()
+    local bar = Winbar.render("body", nil, 100)
+    assert_true(bar:match("Body") ~= nil, "contains body label")
     assert_true(bar:match("NuntioWinbarActive") ~= nil, "has active tab highlight")
     assert_true(bar:match("NuntioWinbarClick_body") ~= nil, "has click callback")
 
     -- Test winbar with chain indicator and response metrics
     local fake_chain_resp = { status = 200, time = 100, chain = { step = 2, total = 2 } }
-    local bar_chain = Winbar.render("chain", fake_chain_resp)
-    assert_true(bar_chain:match("󰌷") ~= nil, "contains chain icon")
+    local bar_chain = Winbar.render("chain", fake_chain_resp, 100)
+    assert_true(bar_chain:match("Chain") ~= nil, "contains chain tab")
     assert_true(bar_chain:match("2%/2") ~= nil, "contains chain count")
     assert_true(bar_chain:match("200") ~= nil, "contains status 200")
   end)
@@ -452,10 +452,10 @@ describe("Modern UI and Chain View", function()
     local l_filtered = vim.api.nvim_buf_get_lines(View.bufnr, 0, 1, false)[1]
     assert_eq(l_filtered, "nuntio_user", "body view displays filtered value")
 
-    -- Verify winbar shows active filter badge
-    local wb_str = Winbar.render("body", fake_resp)
-    assert_true(wb_str:find("󰈲 %$%.profile%.username") ~= nil, "winbar contains filter badge")
-    assert_true(wb_str:find("F:Filter") ~= nil, "winbar contains F:Filter help hint")
+    -- Verify winbar shows active filter indicator without shortcut clutter
+    local wb_str = Winbar.render("body", fake_resp, 100)
+    assert_true(wb_str:find("filter: %$%.profile%.username") ~= nil, "winbar contains filter indicator")
+    assert_true(wb_str:find("F:Filter") == nil, "winbar does not contain legacy shortcut clutter")
 
     -- Clear filter
     Filter.clear()

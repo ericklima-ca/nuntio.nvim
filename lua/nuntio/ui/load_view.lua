@@ -1,3 +1,5 @@
+local Format = require("nuntio.ui.format")
+local Keymaps = require("nuntio.ui.keymaps")
 local Load = require("nuntio.load")
 
 local M = {}
@@ -7,7 +9,15 @@ M.bufnr = nil
 
 local hl_ns = vim.api.nvim_create_namespace("nuntio_load_report")
 
-local WINBAR = "%#NuntioWinbarActive# 󰓅 Load test %*%=%#Comment#[q close  <C-c> cancel  R rerun] %*"
+--- Build a restrained, plain-text-safe winbar for the load report buffer
+---@return string
+local function build_winbar()
+  local sep = Format.symbol("sep")
+  local close_k = Keymaps.get_key("close") or "q"
+  local help_k = Keymaps.get_key("help") or "?"
+  local hints = string.format("%s Close%s<C-c> Cancel%sR Rerun%s%s Help", close_k, sep, sep, sep, help_k)
+  return " %#NuntioWinbarActive#Load Test%*%=%#NuntioWinbarMeta#" .. Format.escape_statusline(hints) .. "%* "
+end
 
 --- Create the report buffer once
 ---@return integer
@@ -21,12 +31,7 @@ local function ensure_buffer()
   vim.api.nvim_set_option_value("swapfile", false, { buf = buf })
   pcall(vim.api.nvim_buf_set_name, buf, "nuntio://load")
 
-  local function map(key, fn)
-    vim.keymap.set("n", key, fn, { buffer = buf, nowait = true, silent = true })
-  end
-  map("q", function() require("nuntio.ui.view").close() end)
-  map("<C-c>", function() require("nuntio").cancel() end)
-  map("R", function() M.rerun() end)
+  Keymaps.apply_load_keymaps(buf)
 
   M.bufnr = buf
   return buf
@@ -38,9 +43,9 @@ end
 local function apply_highlights(buf, lines)
   vim.api.nvim_buf_clear_namespace(buf, hl_ns, 0, -1)
   local marks = {
-    { "✔", "DiagnosticOk" },
-    { "✘", "DiagnosticError" },
-    { "⏳", "DiagnosticInfo" },
+    { "✔", "NuntioAssertPass" },
+    { "✘", "NuntioAssertFail" },
+    { "…", "DiagnosticInfo" },
     { "⚠", "DiagnosticWarn" },
     { "█+", "DiagnosticInfo" },
   }
@@ -65,7 +70,7 @@ function M.render(state)
   apply_highlights(buf, lines)
 end
 
---- Start a load test and show its live report
+--- Start a load test and show its live report without disturbing response selection
 ---@param ctx NuntioLoadContext
 ---@return table|nil state
 function M.start(ctx)
@@ -76,7 +81,7 @@ function M.start(ctx)
     return nil
   end
   M.render(state)
-  require("nuntio.ui.view").show_buffer(ensure_buffer(), WINBAR)
+  require("nuntio.ui.view").show_buffer(ensure_buffer(), build_winbar())
   return state
 end
 
@@ -84,7 +89,7 @@ end
 function M.rerun()
   local last = Load.last
   if not last then
-    vim.notify("nuntio: no previous load test to rerun", vim.log.levels.WARN)
+    vim.notify("Nuntio: no previous load test to rerun.", vim.log.levels.WARN)
     return
   end
   M.start({

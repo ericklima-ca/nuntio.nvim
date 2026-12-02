@@ -1,3 +1,4 @@
+local RequestId = require("nuntio.request_id")
 local Utils = require("nuntio.utils")
 
 local M = {}
@@ -19,7 +20,15 @@ local M = {}
 ---@field stats? table Timing statistics
 ---@field verbose? string Curl verbose output
 ---@field timestamp number Unix timestamp
+---@field env? string Active environment at execution time
 ---@field assertions? NuntioAssertionSummary Results of `# @assert` checks
+---@field chain? table Chain execution metadata
+---@field exported_vars? table Dynamic session exports
+---@field request_ref? NuntioRequestRef Originating request identity metadata
+---@field request_snapshot? { method: string, url: string, headers: table<string, string>, body: string } Sent request snapshot
+
+--- Monotonic counter guaranteeing unique response IDs within a session
+local id_seq = 0
 
 --- In-memory store
 ---@type NuntioStoredResponse[]
@@ -53,6 +62,13 @@ M.selected_env = {}
 ---@type table|nil
 M.last_request = nil
 
+--- Generate a unique response ID
+---@return string
+function M.next_id()
+  id_seq = id_seq + 1
+  return string.format("resp_%d_%d", os.time(), id_seq)
+end
+
 local function get_globals_file()
   local data_dir = vim.fn.stdpath("data")
   return vim.fs.joinpath(data_dir, "nuntio_globals.json")
@@ -80,6 +96,19 @@ end
 ---@param response NuntioStoredResponse
 ---@param request_details? table
 function M.add_response(response, request_details)
+  if not response.id or response.id == "" then
+    response.id = M.next_id()
+  end
+
+  if request_details and not response.request_snapshot then
+    response.request_snapshot = {
+      method = request_details.method or response.method,
+      url = request_details.url or response.url,
+      headers = vim.deepcopy(request_details.headers or {}),
+      body = request_details.body or "",
+    }
+  end
+
   table.insert(M.history, response)
   -- Cap history at 50
   if #M.history > 50 then
@@ -94,10 +123,55 @@ function M.add_response(response, request_details)
   end
 end
 
---- Get last response
+--- Get last executed response
 ---@return NuntioStoredResponse|nil
 function M.get_last_response()
   return M.history[#M.history]
+end
+
+--- Look up a stored response by its unique ID
+---@param id? string
+---@return NuntioStoredResponse|nil resp, integer|nil idx
+function M.get_by_id(id)
+  if not id then return nil, nil end
+  for i = #M.history, 1, -1 do
+    if M.history[i].id == id then
+      return M.history[i], i
+    end
+  end
+  return nil, nil
+end
+
+--- Find the 1-based history index for a response object or ID
+---@param resp_or_id? NuntioStoredResponse|string
+---@return integer|nil
+function M.index_of(resp_or_id)
+  if not resp_or_id then return nil end
+  local target_id = type(resp_or_id) == "table" and resp_or_id.id or resp_or_id
+  for i = #M.history, 1, -1 do
+    if (type(resp_or_id) == "table" and M.history[i] == resp_or_id)
+      or (target_id and M.history[i].id == target_id)
+    then
+      return i
+    end
+  end
+  return nil
+end
+
+--- Find the latest response associated with a specific request ref (never executes HTTP)
+---@param req_ref NuntioRequestRef
+---@param all_blocks? NuntioBlock[]
+---@return NuntioStoredResponse|nil resp
+---@return { status: "matched"|"none"|"ambiguous", tier?: string, candidates?: NuntioStoredResponse[], reason?: string } meta
+function M.find_response_for_request(req_ref, all_blocks)
+  return RequestId.match_history(req_ref, M.history, all_blocks)
+end
+
+--- List historical responses associated with a specific request ref (newest first)
+---@param req_ref NuntioRequestRef
+---@return NuntioStoredResponse[]
+function M.get_history_for_request(req_ref)
+  return RequestId.filter_history(req_ref, M.history)
 end
 
 --- Get response by name
@@ -119,6 +193,10 @@ function M.clear_history()
   M.history = {}
   M.by_name = {}
   M.sent_requests = {}
+  local session = package.loaded["nuntio.ui.session"]
+  if session and session.reset then
+    session.reset()
+  end
 end
 
 --- Global variable getter

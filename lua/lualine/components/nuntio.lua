@@ -15,7 +15,7 @@ end
 local Component = lualine_require.require("lualine.component"):extend()
 
 local default_options = {
-  icon = "󱂛",
+  icon = "http",
 }
 
 function Component:init(options)

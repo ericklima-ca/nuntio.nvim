@@ -70,18 +70,18 @@ function M.get_hover(bufnr, lnum, col)
         end
         local val_str = type(val) == "table" and vim.json.encode(val) or tostring(val or "nil")
         local doc = table.concat({
-          "### 󰌷 Request Chain Variable",
+          "### Request Chain Variable",
           "- **Producer Request**: `" .. req_name .. "` (" .. (resp.method or "HTTP") .. " " .. (resp.url or "") .. ")",
-          "- **Execution Status**: `✔ " .. tostring(resp.status or 200) .. " OK`",
+          "- **Execution Status**: `" .. tostring(resp.status or 200) .. " OK`",
           "- **Path**: `" .. (json_path or "body") .. "`",
           "- **Current Value**: `" .. val_str .. "`",
         }, "\n")
         return { contents = { kind = "markdown", value = doc } }
       else
         local doc = table.concat({
-          "### 󰌷 Request Chain Variable",
+          "### Request Chain Variable",
           "- **Producer Request**: `" .. req_name .. "`",
-          "- **Status**: ⏳ *Pending execution (will automatically run when request is sent)*",
+          "- **Status**: *Pending execution (will automatically run when request is sent)*",
           "- **Target Path**: `" .. (json_path or "body") .. "`",
         }, "\n")
         return { contents = { kind = "markdown", value = doc } }
@@ -92,7 +92,7 @@ function M.get_hover(bufnr, lnum, col)
     local _, doc_vars = Document.parse_document(lines)
     if doc_vars and doc_vars[var_name] ~= nil then
       local doc = table.concat({
-        "### 󰖟 Document Variable: `" .. var_name .. "`",
+        "### Document Variable: `" .. var_name .. "`",
         "- **Value**: `" .. tostring(doc_vars[var_name]) .. "`",
         "- **Source**: In-file declaration (`@" .. var_name .. "` at top of file)",
       }, "\n")
@@ -104,7 +104,7 @@ function M.get_hover(bufnr, lnum, col)
     local env_vars = Env.resolve(buf_dir, bufnr)
     if env_vars and env_vars[var_name] ~= nil then
       local doc = table.concat({
-        "### 󰖟 Environment Variable: `" .. var_name .. "`",
+        "### Environment Variable: `" .. var_name .. "`",
         "- **Value**: `" .. tostring(env_vars[var_name]) .. "`",
         "- **Active Environment**: `" .. cur_env .. "`",
         "- **Priority Hierarchy**: Merged from `http-client.env.json` / `http-client.private.env.json` / `.env`",
@@ -122,7 +122,7 @@ function M.get_hover(bufnr, lnum, col)
             if vn == var_name then
               local req_title = b.name or (b.metadata and b.metadata.name) or b.method .. " " .. b.url
               local doc = table.concat({
-                "### 󰖟 Dynamic Environment Variable: `" .. var_name .. "`",
+                "### Dynamic Environment Variable: `" .. var_name .. "`",
                 "- **Declared By**: `# @env-json-key " .. item .. "`",
                 "- **Producer Request**: `" .. req_title .. "`",
                 "- **Path**: `" .. path .. "`",
@@ -138,7 +138,7 @@ function M.get_hover(bufnr, lnum, col)
             if vn == var_name then
               local req_title = b.name or (b.metadata and b.metadata.name) or b.method .. " " .. b.url
               local doc = table.concat({
-                "### 󰖟 Dynamic Header Variable: `" .. var_name .. "`",
+                "### Dynamic Header Variable: `" .. var_name .. "`",
                 "- **Declared By**: `# @env-header-key " .. item .. "`",
                 "- **Producer Request**: `" .. req_title .. "`",
                 "- **Header**: `" .. header .. "`",
@@ -153,7 +153,7 @@ function M.get_hover(bufnr, lnum, col)
             local vn, prompt_text = item:match("^([%w_%-]+)%s*(.*)$")
             if vn == var_name then
               local doc = table.concat({
-                "### 󰖟 Interactive Prompt Variable: `" .. var_name .. "`",
+                "### Interactive Prompt Variable: `" .. var_name .. "`",
                 "- **Prompt Message**: `" .. (prompt_text ~= "" and prompt_text or var_name) .. "`",
                 "- **Behavior**: Prompts interactively in Neovim before request execution",
               }, "\n")
@@ -166,7 +166,7 @@ function M.get_hover(bufnr, lnum, col)
             local vn, prompt_text = item:match("^([%w_%-]+)%s*(.*)$")
             if vn == var_name then
               local doc = table.concat({
-                "### 󰖟 Interactive Secret Variable: `" .. var_name .. "`",
+                "### Interactive Secret Variable: `" .. var_name .. "`",
                 "- **Prompt Message**: `" .. (prompt_text ~= "" and prompt_text or var_name) .. "`",
                 "- **Behavior**: Prompts with masked password input before request execution (never stored on disk)",
               }, "\n")
@@ -179,7 +179,7 @@ function M.get_hover(bufnr, lnum, col)
 
     -- Undefined variable
     local doc = table.concat({
-      "### ⚠️ Undefined Variable: `" .. var_name .. "`",
+      "### Undefined Variable: `" .. var_name .. "`",
       "No matching variable found in active environment `" .. cur_env .. "` or in-file `@` declarations.",
       "",
       "To resolve, define it in:",
@@ -193,7 +193,7 @@ function M.get_hover(bufnr, lnum, col)
   -- 2. Check for ### Shared block
   if line:match("^###%s*Shared") then
     local doc = table.concat({
-      "### 󰒘 Shared Configuration Block",
+      "### Shared Configuration Block",
       "Headers and variables declared under `### Shared` are automatically merged into every request executed in this file.",
       "",
       "- **Headers**: Injected into all requests unless overridden on the individual request.",

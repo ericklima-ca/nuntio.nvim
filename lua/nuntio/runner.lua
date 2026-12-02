@@ -1,16 +1,33 @@
 local Config = require("nuntio.config")
 local Curl = require("nuntio.transport.curl")
-local Document = require("nuntio.parser.document")
 local Env = require("nuntio.env")
+local Format = require("nuntio.ui.format")
 local Inlay = require("nuntio.ui.inlay")
 local Processors = require("nuntio.processors")
 local Request = require("nuntio.request")
+local RequestId = require("nuntio.request_id")
 local RequestVars = require("nuntio.parser.request_vars")
+local Session = require("nuntio.ui.session")
 local Store = require("nuntio.store")
-local Utils = require("nuntio.utils")
 local View = require("nuntio.ui.view")
 
 local M = {}
+
+--- Choose the cleanest line for inline execution status:
+--- prefer the block's `### Heading` line when present, otherwise the HTTP method line.
+---@param bufnr integer
+---@param block NuntioBlock
+---@param fallback_line integer
+---@return integer
+local function resolve_status_line(bufnr, block, fallback_line)
+  if bufnr and bufnr > 0 and vim.api.nvim_buf_is_valid(bufnr) and block.start_line then
+    local line = vim.api.nvim_buf_get_lines(bufnr, block.start_line - 1, block.start_line, false)[1]
+    if line and line:match("^%s*###") then
+      return block.start_line
+    end
+  end
+  return fallback_line
+end
 
 --- Prompt for interactive variables: # @prompt or # @secret
 ---@param block NuntioBlock
@@ -61,7 +78,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
   if all_blocks and Config.get().auto_run_dependencies ~= false then
     local prereqs, err = RequestVars.resolve_dependency_order(block, all_blocks, buffer_dir)
     if err then
-      vim.notify("nuntio: " .. err, vim.log.levels.WARN)
+      vim.notify("Nuntio: " .. err, vim.log.levels.WARN)
     elseif prereqs and #prereqs > 0 then
       local chain_id = "ch_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
       local total_steps = #prereqs + 1
@@ -96,7 +113,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
 
         M.run_block(p_block, doc_vars, bufnr, buffer_dir, shared_block, function(success, resp)
           if not success or (resp and resp.status >= 400) then
-            vim.notify(string.format("nuntio: prerequisite '%s' failed (status %s). Aborted chain.", p_block.name or "prereq", tostring(resp and resp.status or "err")), vim.log.levels.ERROR)
+            vim.notify(string.format("Nuntio: prerequisite '%s' failed (status %s). Aborted chain.", p_block.name or "prereq", tostring(resp and resp.status or "err")), vim.log.levels.ERROR)
             if on_complete then on_complete(false, nil) end
             return
           end
@@ -150,7 +167,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
     local deps = RequestVars.get_block_dependencies(block, buffer_dir)
     for _, d in ipairs(deps) do
       if not Store.get_by_name(d) and not Store.get_request_by_name(d) then
-        vim.notify(string.format("nuntio: warning: referenced request '%s' has not been executed yet.", d), vim.log.levels.WARN)
+        vim.notify(string.format("Nuntio: warning: referenced request '%s' has not been executed yet.", d), vim.log.levels.WARN)
       end
     end
   end
@@ -158,23 +175,31 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
   handle_prompts(block)
 
   local resolved = Request.resolve(block, doc_vars, buffer_dir, bufnr, shared_block)
+  local status_line = resolve_status_line(bufnr, block, resolved.icon_line)
+  local request_ref = RequestId.from_block(block, bufnr, all_blocks, resolved.url)
 
   -- Set loading inlay indicator
-  Inlay.set_loading(bufnr, resolved.icon_line)
+  Inlay.set_loading(bufnr, status_line)
 
-  -- Save last request for replay
+  -- Save last request for replay (preserve originating metadata)
   Store.last_request = {
     block = block,
     doc_vars = doc_vars,
     bufnr = bufnr,
     buffer_dir = buffer_dir,
     shared_block = shared_block,
+    all_blocks = all_blocks,
   }
 
+  -- Mark execution started (clears prior dismissal only when user starts a new run)
+  Session.on_request_started()
+
   Curl.execute(resolved, function(raw_res, err)
+    Session.on_request_finished()
+
     if err or not raw_res then
-      Inlay.set_error(bufnr, resolved.icon_line, err or "Request failed")
-      vim.notify(string.format("nuntio error: %s", err or "unknown error"), vim.log.levels.ERROR)
+      Inlay.set_error(bufnr, status_line, err or "Request failed")
+      vim.notify(string.format("Nuntio error: %s", err or "unknown error"), vim.log.levels.ERROR)
       if on_complete then on_complete(false, nil) end
       return
     end
@@ -188,9 +213,16 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       end
     end
 
+    local request_snapshot = {
+      method = resolved.method,
+      url = resolved.url,
+      headers = vim.deepcopy(resolved.headers or {}),
+      body = resolved.body or "",
+    }
+
     ---@type NuntioStoredResponse
     local stored = {
-      id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)),
+      id = Store.next_id(),
       name = resolved.name,
       method = resolved.method,
       url = resolved.url,
@@ -207,6 +239,8 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       verbose = raw_res.verbose,
       timestamp = os.time(),
       env = Env.get_current_env(bufnr),
+      request_ref = request_ref,
+      request_snapshot = request_snapshot,
     }
 
     -- Record chain metadata if this execution was part of an auto-run chain
@@ -322,18 +356,14 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
     Processors.process(resolved, stored)
 
     -- Update inlay with status, duration & assertion summary
-    Inlay.set_done(bufnr, resolved.icon_line, raw_res.status, raw_res.duration_ms, stored.assertions)
+    Inlay.set_done(bufnr, status_line, raw_res.status, raw_res.duration_ms, stored.assertions)
 
     -- Save in store
-    Store.add_response(stored, {
-      url = resolved.url,
-      method = resolved.method,
-      headers = resolved.headers,
-      body = resolved.body,
-    })
+    Store.add_response(stored, request_snapshot)
+    Session.prune_filters()
 
-    -- Display in UI
-    View.display(stored)
+    -- Hand off response to UI controller (respects auto_open, focus_on_run, and dismissal)
+    View.on_response_received(stored)
 
     if on_complete then
       on_complete(true, stored)
@@ -374,7 +404,7 @@ function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finish
           total_time = total_time + r.time
         end
         local level = (succeeded == #results) and vim.log.levels.INFO or vim.log.levels.WARN
-        local msg = string.format("nuntio batch: %d/%d requests completed successfully (%dms total)", succeeded, #results, total_time)
+        local msg = string.format("Nuntio batch: %d/%d succeeded (%s total)", succeeded, #results, Format.format_duration(total_time))
         if assert_total > 0 then
           msg = msg .. string.format(" · assertions: %d/%d passed", assert_passed, assert_total)
         end
@@ -398,12 +428,12 @@ function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finish
       })
 
       if not success then
-        vim.notify("nuntio: stopped run queue on error", vim.log.levels.WARN)
+        vim.notify("Nuntio: stopped run queue on error.", vim.log.levels.WARN)
         if on_finished then on_finished(results) end
         return
       end
       vim.schedule(step)
-    end)
+    end, queue)
   end
 
   step()

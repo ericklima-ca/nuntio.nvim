@@ -1,29 +1,62 @@
 local Config = require("nuntio.config")
 local CurlImport = require("nuntio.parser.curl_import")
+local Document = require("nuntio.parser.document")
+local Format = require("nuntio.ui.format")
 local Highlights = require("nuntio.ui.highlights")
 local History = require("nuntio.ui.history")
+local Keymaps = require("nuntio.ui.keymaps")
+local RequestId = require("nuntio.request_id")
+local Session = require("nuntio.ui.session")
 local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
 local Winbar = require("nuntio.ui.winbar")
 
 local M = {}
 
----@type integer|nil
-M.bufnr = nil
-
 local tests_ns = vim.api.nvim_create_namespace("nuntio_tests")
+local content_ns = vim.api.nvim_create_namespace("nuntio_view_content")
+local header_ns = vim.api.nvim_create_namespace("nuntio_response_header")
 
----@type integer|nil
-M.winid = nil
+local resize_autocmd_registered = false
+local deprecated_toggle_warned = false
 
----@type string
-M.active_view = "body"
+--- Canonical view list and human metadata
+local VIEW_META = {
+  { id = "body", name = "body", label = "Body", desc = "Response payload" },
+  { id = "headers", name = "headers", label = "Headers", desc = "Response headers" },
+  { id = "headers_body", name = "all", label = "All", desc = "Headers and body combined" },
+  { id = "chain", name = "chain", label = "Chain", desc = "Request chain execution timeline" },
+  { id = "tests", name = "tests", label = "Tests", desc = "Assertion results" },
+  { id = "stats", name = "stats", label = "Stats", desc = "Timings and payload statistics" },
+  { id = "verbose", name = "raw", label = "Raw", desc = "Raw cURL exchange trace" },
+}
 
---- History navigation index
----@type integer
-M.history_idx = 0
+--- Check whether a response has chain data or exported variables
+---@param resp? NuntioStoredResponse
+---@return boolean
+local function has_chain_data(resp)
+  if not resp then return false end
+  local has_chain = resp.chain and resp.chain.total and resp.chain.total > 1
+  local has_exports = resp.exported_vars and next(resp.exported_vars) ~= nil
+  return (has_chain or has_exports) == true
+end
 
---- Infer filetype from Content-Type header
+--- Check whether a response has assertion results
+---@param resp? NuntioStoredResponse
+---@return boolean
+local function has_tests_data(resp)
+  return resp ~= nil and resp.assertions ~= nil and resp.assertions.total > 0
+end
+
+--- Notify document decorations that the displayed response may have changed
+local function notify_document_markers()
+  local ok, Dividers = pcall(require, "nuntio.ui.dividers")
+  if ok and Dividers.refresh_displayed then
+    Dividers.refresh_displayed()
+  end
+end
+
+--- Infer filetype from Content-Type header or body structure
 ---@param headers table<string, string>
 ---@param body string
 ---@return string
@@ -61,7 +94,7 @@ local function detect_filetype(headers, body)
   return "text"
 end
 
---- Format JSON body with 2 spaces indent
+--- Format JSON body with 2 spaces indent (safely falls back to raw body on invalid JSON)
 ---@param body string
 ---@return string
 local function format_body(body)
@@ -73,53 +106,60 @@ local function format_body(body)
   return body
 end
 
---- Format chain timeline view
+--- Compute clean split/float dimensions from config fractions or fixed cell counts.
+---@param value number
+---@param total integer
+---@param min_val integer
+---@param max_val integer
+---@return integer
+local function resolve_dimension(value, total, min_val, max_val)
+  local dim
+  if value <= 1 then
+    dim = math.floor(total * value)
+  else
+    dim = math.floor(value)
+  end
+  return math.max(min_val, math.min(max_val, dim))
+end
+
+--- Format chain timeline view (restrained, width-safe, no rigid 80-col ASCII boxes)
 ---@param resp NuntioStoredResponse
 ---@return string[]
 local function format_chain(resp)
   local lines = {}
   local chain = resp.chain
+  local sep = Format.symbol("sep")
 
   if not chain or not chain.steps or #chain.steps == 0 then
     if resp.exported_vars and next(resp.exported_vars) ~= nil then
-      table.insert(lines, "┌─────────────────────────────────────────────────────────────────────────────┐")
-      table.insert(lines, "│ 󰌷 EXECUTION CHAIN • UPSTREAM VARIABLE PROVIDER                             │")
-      table.insert(lines, "└─────────────────────────────────────────────────────────────────────────────┘")
+      table.insert(lines, "EXECUTION CHAIN — Upstream Variable Provider")
       table.insert(lines, "")
-      table.insert(lines, "  This request exported dynamic session variables for downstream requests:")
+      table.insert(lines, "Exported session variables:")
       for var_name, info in pairs(resp.exported_vars) do
         local val = info.val or Store.get_global(var_name)
         local src = info.path and (" (from " .. tostring(info.path) .. ")") or ""
-        table.insert(lines, string.format("    • {{%s}} ➔ %q%s", var_name, tostring(val), src))
+        table.insert(lines, string.format("  {{%s}} = %q%s", var_name, tostring(val), src))
       end
       table.insert(lines, "")
-      table.insert(lines, "  Downstream requests can reference these variables directly:")
       local sample_var = next(resp.exported_vars) or "variable"
-      table.insert(lines, string.format('    GET /api/resource?user={{%s}}', sample_var))
+      table.insert(lines, string.format("Reference downstream via {{%s}}.", sample_var))
       return lines
     end
 
-    table.insert(lines, "┌─────────────────────────────────────────────────────────────────────────────┐")
-    table.insert(lines, "│ 󰌷 EXECUTION CHAIN                                                          │")
-    table.insert(lines, "└─────────────────────────────────────────────────────────────────────────────┘")
+    table.insert(lines, "EXECUTION CHAIN")
     table.insert(lines, "")
-    table.insert(lines, "  This request was executed directly without prerequisites or downstream chains.")
+    table.insert(lines, "This request executed directly without prerequisites or downstream chains.")
     table.insert(lines, "")
-    table.insert(lines, "  To chain requests across requests in this file:")
-    table.insert(lines, '    • Explicit response path:  "token": "{{login.response.body.$.access_token}}"')
-    table.insert(lines, '    • Dynamic session export:  # @env-json-key token = $.access_token')
+    table.insert(lines, "To chain requests in a document:")
+    table.insert(lines, '  Explicit path:    {{login.response.body.$.access_token}}')
+    table.insert(lines, '  Session export:   # @env-json-key token = $.access_token')
     return lines
   end
 
   local total_elapsed = 0
   local successful_steps = 0
 
-  local title = string.format("│ 󰌷 EXECUTION CHAIN TIMELINE (ID: %s)", chain.id or "ch_manual")
-  local pad = string.rep(" ", math.max(0, 78 - vim.fn.strdisplaywidth(title))) .. "│"
-
-  table.insert(lines, "┌─────────────────────────────────────────────────────────────────────────────┐")
-  table.insert(lines, title .. pad)
-  table.insert(lines, "└─────────────────────────────────────────────────────────────────────────────┘")
+  table.insert(lines, string.format("EXECUTION CHAIN TIMELINE (%s)", chain.id or "manual"))
   table.insert(lines, "")
 
   for i, step in ipairs(chain.steps) do
@@ -128,13 +168,13 @@ local function format_chain(resp)
       successful_steps = successful_steps + 1
     end
 
-    local status_sym = (step.status >= 200 and step.status < 300) and "✔"
-      or (step.status >= 300 and step.status < 400) and "󰁔"
-      or "󰅚"
+    local status_sym = (step.status >= 200 and step.status < 300) and Format.symbol("ok")
+      or (step.status >= 300 and step.status < 400) and "->"
+      or Format.symbol("fail")
 
     local size_str = ""
     if step.size and step.size > 0 then
-      size_str = step.size < 1024 and string.format(" • 📦 %d B", step.size) or string.format(" • 📦 %.1f KB", step.size / 1024)
+      size_str = sep .. Format.format_bytes(step.size)
     end
 
     local is_current = (step.name == resp.name)
@@ -143,90 +183,254 @@ local function format_chain(resp)
       role = role .. " [Active View]"
     end
 
-    table.insert(lines, string.format("[%d/%d]  󰖟 %-6s %s", i, #chain.steps, step.method, step.url))
-    table.insert(lines, string.format("       ├─ Target:      # @name %-20s %s", step.name, role))
-    table.insert(lines, string.format("       ├─ Status:      %s %d %s  (⏱ %.1fms%s)", status_sym, step.status, step.status_text or "", step.time or 0, size_str))
+    table.insert(lines, string.format("[%d/%d] %s %s", i, #chain.steps, step.method, Format.sanitize_url(step.url)))
+    table.insert(lines, string.format("      Target: %s %s", step.name, role))
+    table.insert(lines, string.format("      Status: %s %d %s%s%s%s",
+      status_sym, step.status, step.status_text or "", sep, Format.format_duration(step.time or 0), size_str))
 
     local has_exports = step.exported and next(step.exported) ~= nil
     local has_injected = step.injected and next(step.injected) ~= nil
 
     if has_exports then
-      table.insert(lines, "       ├─ Exported:")
+      table.insert(lines, "      Exported:")
       for k, v in pairs(step.exported) do
-        table.insert(lines, string.format("       │    • %s ➔ %q", k, tostring(v)))
+        table.insert(lines, string.format("        %s -> %q", k, tostring(v)))
       end
     end
 
     if has_injected then
-      table.insert(lines, "       └─ Injected:")
+      table.insert(lines, "      Injected:")
       for k, v in pairs(step.injected) do
-        table.insert(lines, string.format("            • %s ➔ %q", k, tostring(v)))
+        table.insert(lines, string.format("        %s -> %q", k, tostring(v)))
       end
-    elseif not has_exports then
-      table.insert(lines, "       └─ Dependencies satisfied")
-    else
-      table.insert(lines, "       └─ Exported variables ready for downstream")
     end
 
     if i < #chain.steps then
-      table.insert(lines, "         │")
-      table.insert(lines, "         ▼ (piped into dependent request)")
-      table.insert(lines, "         │")
+      table.insert(lines, "      |")
+      table.insert(lines, "      v (piped into dependent request)")
     end
+    table.insert(lines, "")
   end
 
-  table.insert(lines, "")
-  table.insert(lines, "───────────────────────────────────────────────────────────────────────────────")
-  table.insert(lines, string.format("󰄬 Chain Summary: %d/%d succeeded  •  %.1fms total elapsed  •  Chain ID: %s",
-    successful_steps, #chain.steps, total_elapsed, chain.id or "ch_manual"))
+  table.insert(lines, string.format("Chain Summary: %d/%d succeeded%s%s total%s%s",
+    successful_steps, #chain.steps, sep, Format.format_duration(total_elapsed), sep, chain.id or "manual"))
 
   return lines
 end
 
---- Format stats panel
+--- Format stats panel using unified duration and byte formatting
 ---@param resp NuntioStoredResponse
 ---@return string[]
 local function format_stats(resp)
   local lines = {}
-  table.insert(lines, "┌─────────────────────────────────────────────────────────────────────────────┐")
-  table.insert(lines, "│ 󰄬 PERFORMANCE TIMINGS & METRICS                                             │")
-  table.insert(lines, "└─────────────────────────────────────────────────────────────────────────────┘")
+  table.insert(lines, "Request & Timing Metrics")
   table.insert(lines, "")
-  table.insert(lines, string.format("  Method:       󰖟 %s", resp.method))
-  table.insert(lines, string.format("  URL:          %s", resp.url))
-  table.insert(lines, string.format("  Status:       %d %s", resp.status, resp.status_text or ""))
-  table.insert(lines, string.format("  Total Time:   %.1f ms", resp.time or 0))
-  if resp.env then
-    table.insert(lines, string.format("  Environment:  󰏚 %s", resp.env))
+  if Format.request_title(resp) ~= "" then
+    table.insert(lines, string.format("  %-18s %s", "Request:", Format.request_title(resp)))
   end
-  table.insert(lines, "")
+  table.insert(lines, string.format("  %-18s %s", "Method:", resp.method or "GET"))
+  table.insert(lines, string.format("  %-18s %s", "URL:", Format.sanitize_url(resp.url)))
+  table.insert(lines, string.format("  %-18s %s", "Status:", Format.format_status(resp, false)))
+  table.insert(lines, string.format("  %-18s %s", "Duration:", Format.format_duration(resp.time or 0)))
+  table.insert(lines, string.format("  %-18s %s", "Payload Size:", Format.format_bytes(Format.response_size(resp))))
+  if resp.env and resp.env ~= "" then
+    table.insert(lines, string.format("  %-18s %s", "Environment:", resp.env))
+  end
+  if resp.timestamp then
+    table.insert(lines, string.format("  %-18s %s", "Executed At:", os.date("%Y-%m-%d %H:%M:%S", resp.timestamp)))
+  end
 
   local s = resp.stats or {}
   if s.time_total or s.time_namelookup then
-    table.insert(lines, "─── Latency Breakdown (cURL Engine) ──────────────────────────────────────────")
+    table.insert(lines, "")
+    table.insert(lines, "Transfer Breakdown")
+    table.insert(lines, "")
     if s.time_namelookup then
-      table.insert(lines, string.format("  DNS Lookup:     %7.2f ms", (tonumber(s.time_namelookup) or 0) * 1000))
+      table.insert(lines, string.format("  %-18s %s", "DNS Lookup:", Format.format_duration((tonumber(s.time_namelookup) or 0) * 1000)))
     end
     if s.time_connect then
-      table.insert(lines, string.format("  TCP Connect:    %7.2f ms", (tonumber(s.time_connect) or 0) * 1000))
+      table.insert(lines, string.format("  %-18s %s", "TCP Connect:", Format.format_duration((tonumber(s.time_connect) or 0) * 1000)))
     end
     if s.time_appconnect then
-      table.insert(lines, string.format("  TLS Handshake:  %7.2f ms", (tonumber(s.time_appconnect) or 0) * 1000))
+      table.insert(lines, string.format("  %-18s %s", "TLS Handshake:", Format.format_duration((tonumber(s.time_appconnect) or 0) * 1000)))
     end
     if s.time_starttransfer then
-      table.insert(lines, string.format("  TTFB (1st Byte):%7.2f ms", (tonumber(s.time_starttransfer) or 0) * 1000))
+      table.insert(lines, string.format("  %-18s %s", "TTFB (1st Byte):", Format.format_duration((tonumber(s.time_starttransfer) or 0) * 1000)))
     end
     if s.time_total then
-      table.insert(lines, string.format("  Total Transfer: %7.2f ms", (tonumber(s.time_total) or 0) * 1000))
+      table.insert(lines, string.format("  %-18s %s", "Total Transfer:", Format.format_duration((tonumber(s.time_total) or 0) * 1000)))
     end
     if s.size_download then
-      local b = tonumber(s.size_download) or 0
-      local size_str = b < 1024 and string.format("%d B", b) or string.format("%.1f KB", b / 1024)
-      table.insert(lines, string.format("  Download Size:  %s", size_str))
+      table.insert(lines, string.format("  %-18s %s", "Download Size:", Format.format_bytes(tonumber(s.size_download) or 0)))
     end
   end
 
   return lines
+end
+
+--- Apply semantic colorscheme-native highlights to the Stats view
+---@param buf integer
+---@param lines string[]
+---@param resp NuntioStoredResponse
+local function apply_stats_highlights(buf, lines, resp)
+  for i, line in ipairs(lines) do
+    local row = i - 1
+    if line == "Request & Timing Metrics" or line == "Transfer Breakdown" then
+      pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+        end_col = #line,
+        hl_group = "NuntioResponseTitle",
+      })
+    else
+      local key_s, key_e, key_name = line:find("^%s+([^:]+:)")
+      if key_s then
+        -- Highlight key label
+        local label_start = line:find("[^%s]") - 1
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, label_start, {
+          end_col = key_e,
+          hl_group = "NuntioHelpSection",
+        })
+
+        -- Locate value after key label
+        local val_s = line:find("[^%s]", key_e + 1)
+        if val_s then
+          local val_hl = "Normal"
+          if key_name == "Method:" then
+            val_hl = Highlights.get_method_hl(resp.method)
+          elseif key_name == "URL:" then
+            val_hl = "NuntioUrl"
+          elseif key_name == "Status:" then
+            val_hl = Highlights.get_status_hl(resp.status)
+          elseif key_name == "Duration:" then
+            val_hl = Highlights.get_latency_hl(resp.time)
+          elseif key_name == "Payload Size:" or key_name == "Download Size:" then
+            val_hl = "Number"
+          elseif key_name == "Environment:" then
+            val_hl = "NuntioVariable"
+          elseif key_name == "Executed At:" then
+            val_hl = "Comment"
+          elseif key_name == "DNS Lookup:" or key_name == "TCP Connect:" or key_name == "TLS Handshake:"
+            or key_name == "TTFB (1st Byte):" or key_name == "Total Transfer:"
+          then
+            val_hl = "Number"
+          end
+
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, val_s - 1, {
+            end_col = #line,
+            hl_group = val_hl,
+          })
+        end
+      end
+    end
+  end
+end
+
+--- Apply semantic highlights to the Chain timeline view
+---@param buf integer
+---@param lines string[]
+local function apply_chain_highlights(buf, lines)
+  for i, line in ipairs(lines) do
+    local row = i - 1
+    if line:match("^EXECUTION CHAIN") then
+      pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+        end_col = #line,
+        hl_group = "NuntioResponseTitle",
+      })
+    elseif line:match("^Chain Summary:") then
+      pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+        end_col = #line,
+        hl_group = "NuntioChainSummary",
+      })
+    elseif line:match("^%[%d+/%d+%]") then
+      local b_s, b_e = line:find("^%[%d+/%d+%]")
+      if b_s then
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, b_s - 1, {
+          end_col = b_e,
+          hl_group = "NuntioChainNode",
+        })
+      end
+      local m_s, m_e, method = line:find("(%u+)%s+", (b_e or 0) + 1)
+      if m_s and method then
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, m_s - 1, {
+          end_col = m_s - 1 + #method,
+          hl_group = Highlights.get_method_hl(method),
+        })
+      end
+      local u_s, u_e = line:find("https?://%S+")
+      if u_s then
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, u_s - 1, {
+          end_col = u_e,
+          hl_group = "NuntioUrl",
+        })
+      end
+    elseif line:match("^%s+[|v]%s*") then
+      pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+        end_col = #line,
+        hl_group = "NuntioChainEdge",
+      })
+    else
+      local l_s, l_e, lbl = line:find("^%s+(%a+:)")
+      if l_s then
+        local first_non_ws = line:find("[^%s]") - 1
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, first_non_ws, {
+          end_col = l_e,
+          hl_group = "NuntioHelpSection",
+        })
+        if lbl == "Status:" then
+          local code_str = line:match("(%d%d%d)", l_e + 1)
+          local val_s = line:find("[^%s]", l_e + 1)
+          if val_s and code_str then
+            pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, val_s - 1, {
+              end_col = #line,
+              hl_group = Highlights.get_status_hl(tonumber(code_str)),
+            })
+          end
+        end
+      else
+        local arrow_s, arrow_e = line:find("->", 1, true)
+        if arrow_s then
+          local first_non_ws = (line:find("[^%s]") or 1) - 1
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, first_non_ws, {
+            end_col = arrow_s - 1,
+            hl_group = "NuntioChainVar",
+          })
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, arrow_s - 1, {
+            end_col = arrow_e,
+            hl_group = "NuntioChainArrow",
+          })
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, arrow_e, {
+            end_col = #line,
+            hl_group = "NuntioChainVal",
+          })
+        end
+      end
+    end
+  end
+end
+
+--- Apply semantic highlights to raw cURL verbose trace lines (*, >, <)
+---@param buf integer
+---@param lines string[]
+local function apply_verbose_highlights(buf, lines)
+  for i, line in ipairs(lines) do
+    local row = i - 1
+    local first = line:sub(1, 1)
+    if first == "*" or first == "{" or first == "}" then
+      pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+        end_col = #line,
+        hl_group = "Comment",
+      })
+    elseif first == ">" then
+      pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+        end_col = #line,
+        hl_group = "DiagnosticInfo",
+      })
+    elseif first == "<" then
+      pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+        end_col = #line,
+        hl_group = "DiagnosticOk",
+      })
+    end
+  end
 end
 
 --- Format assertion results panel
@@ -234,9 +438,7 @@ end
 ---@return string[]
 local function format_tests(resp)
   local lines = {}
-  table.insert(lines, "┌─────────────────────────────────────────────────────────────────────────────┐")
-  table.insert(lines, "│ 󰙨 ASSERTIONS                                                                │")
-  table.insert(lines, "└─────────────────────────────────────────────────────────────────────────────┘")
+  table.insert(lines, "Assertions")
   table.insert(lines, "")
 
   local summary = resp.assertions
@@ -246,15 +448,18 @@ local function format_tests(resp)
     return lines
   end
 
+  local ok_sym = Format.symbol("ok")
+  local fail_sym = Format.symbol("fail")
+
   if summary.failed == 0 then
-    table.insert(lines, string.format("  Result:  ✔ %d/%d passed", summary.passed, summary.total))
+    table.insert(lines, string.format("  Result:  %s %d/%d passed", ok_sym, summary.passed, summary.total))
   else
-    table.insert(lines, string.format("  Result:  ✘ %d failed, %d/%d passed", summary.failed, summary.passed, summary.total))
+    table.insert(lines, string.format("  Result:  %s %d failed, %d/%d passed", fail_sym, summary.failed, summary.passed, summary.total))
   end
   table.insert(lines, "")
 
   for _, r in ipairs(summary.results) do
-    table.insert(lines, string.format("  %s %s", r.ok and "✔" or "✘", r.expr))
+    table.insert(lines, string.format("  %s %s", r.ok and ok_sym or fail_sym, r.expr))
     if not r.ok then
       if r.expected then
         table.insert(lines, string.format("      expected: %s", r.expected))
@@ -271,343 +476,923 @@ local function format_tests(resp)
   return lines
 end
 
---- Highlight ✔ / ✘ markers in the Tests panel
+--- Highlight heading, pass/fail markers, and expected/actual diffs in the Tests panel
 ---@param buf integer
 ---@param lines string[]
 local function apply_tests_highlights(buf, lines)
+  local ok_sym = Format.symbol("ok")
+  local fail_sym = Format.symbol("fail")
   for i, line in ipairs(lines) do
-    for _, mark in ipairs({ { "✔", "DiagnosticOk" }, { "✘", "DiagnosticError" } }) do
-      local s, e = line:find(mark[1], 1, true)
-      if s then
-        pcall(vim.api.nvim_buf_set_extmark, buf, tests_ns, i - 1, s - 1, { end_col = e, hl_group = mark[2] })
+    local row = i - 1
+    if line == "Assertions" then
+      pcall(vim.api.nvim_buf_set_extmark, buf, tests_ns, row, 0, {
+        end_col = #line,
+        hl_group = "NuntioResponseTitle",
+      })
+    else
+      local r_s, r_e = line:find("Result:", 1, true)
+      if r_s then
+        pcall(vim.api.nvim_buf_set_extmark, buf, tests_ns, row, r_s - 1, {
+          end_col = r_e,
+          hl_group = "NuntioHelpSection",
+        })
+      end
+      for _, detail_lbl in ipairs({ { "expected:", "NuntioAssertPass" }, { "actual:", "NuntioAssertFail" }, { "reason:", "DiagnosticWarn" } }) do
+        local ds, de = line:find(detail_lbl[1], 1, true)
+        if ds then
+          pcall(vim.api.nvim_buf_set_extmark, buf, tests_ns, row, ds - 1, {
+            end_col = de,
+            hl_group = "Comment",
+          })
+          local vs = line:find("[^%s]", de + 1)
+          if vs then
+            pcall(vim.api.nvim_buf_set_extmark, buf, tests_ns, row, vs - 1, {
+              end_col = #line,
+              hl_group = detail_lbl[2],
+            })
+          end
+        end
+      end
+      for _, mark in ipairs({ { ok_sym, "NuntioAssertPass" }, { fail_sym, "NuntioAssertFail" } }) do
+        local s, e = line:find(mark[1], 1, true)
+        if s then
+          pcall(vim.api.nvim_buf_set_extmark, buf, tests_ns, row, s - 1, { end_col = e, hl_group = mark[2] })
+        end
       end
     end
   end
 end
 
---- Format the colorful header banner
----@param resp NuntioStoredResponse
----@return string[]
-local function format_header_banner(resp)
-  local status_sym = (resp.status >= 200 and resp.status < 300) and "✔"
-    or (resp.status >= 300 and resp.status < 400) and "󰁔"
-    or (resp.status >= 400 and resp.status < 500) and "󰅚"
-    or "󰚌"
-
-  local size_b = resp.stats and resp.stats.size_download or (resp.body and #resp.body or 0)
-  local size_str = size_b < 1024 and string.format("%d B", size_b) or string.format("%.1f KB", size_b / 1024)
-
-  local chain_badge = ""
-  if resp.chain and resp.chain.total and resp.chain.total > 1 then
-    chain_badge = string.format("   󰌷 Chain [%d/%d]", resp.chain.step or 1, resp.chain.total)
-  end
-
-  local hist_badge = string.format("   󰋚 History [%d/%d]", M.history_idx, #Store.history)
-  local env_badge = resp.env and string.format("   󰏚 env: %s", resp.env) or ""
-
-  local line1 = string.format(" 󰖟 %s  %s", resp.method, resp.url)
-  local line2 = " ══════════════════════════════════════════════════════════════════════════════════"
-  local line3 = string.format("  %s %d %s   ⏱ %.1fms   📦 %s%s%s%s",
-    status_sym, resp.status, resp.status_text or "", resp.time or 0, size_str, chain_badge, hist_badge, env_badge)
-  local line4 = " ──────────────────────────────────────────────────────────────────────────────────"
-
-  return { line1, line2, line3, line4, "" }
-end
-
---- Apply extmark highlights to the header banner
+--- Build the restrained virtual header displayed above line 1 (non-intrusive virt_lines_above).
+--- Keeps line 1 of the buffer pure payload so native Vim motions, searches, folds, and yanks work cleanly.
 ---@param buf integer
 ---@param resp NuntioStoredResponse
-local function apply_banner_highlights(buf, resp)
-  local ns = Highlights.get_namespace()
-  vim.api.nvim_buf_clear_namespace(buf, ns, 0, 5)
+---@param win_width integer
+---@param notice? string
+local function render_virtual_header(buf, resp, win_width, notice)
+  vim.api.nvim_buf_clear_namespace(buf, header_ns, 0, -1)
 
-  local line0 = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1] or ""
-  local method_hl = Highlights.get_method_hl(resp.method)
-  local m_start, m_end = line0:find(resp.method)
-  if m_start then
-    vim.api.nvim_buf_set_extmark(buf, ns, 0, m_start - 1, {
-      end_col = m_end,
-      hl_group = method_hl,
+  local cfg = Config.get()
+  local resp_cfg = (cfg.ui and cfg.ui.response) or {}
+  local wb_cfg = (cfg.ui and type(cfg.ui.winbar) == "table" and cfg.ui.winbar) or {}
+
+  -- Always show critical notices (truncation, active filter) even when full header is disabled
+  local show_header = resp_cfg.show_header ~= false
+  local filter_expr = Session.get_filter(resp)
+
+  if not show_header and not notice and not filter_expr then
+    return
+  end
+
+  local avail_w = math.max(16, win_width - 2)
+  local sep = Format.symbol("sep")
+  local virt_lines = {}
+
+  if show_header then
+    local title = Format.request_title(resp)
+    local method = (resp.method or "GET"):upper()
+    local endpoint = Format.format_endpoint(resp.url)
+    if endpoint == "" then
+      endpoint = Format.sanitize_url(resp.url)
+    end
+
+    -- Line 1: Request Title (plus optional history/env metadata in detailed mode)
+    local title_suffix = ""
+    if wb_cfg.show_history_position and #Store.history > 1 then
+      local idx = Store.index_of(resp)
+      if idx then
+        title_suffix = string.format(" [%d/%d]", idx, #Store.history)
+      end
+    end
+    if wb_cfg.show_env and resp.env and resp.env ~= "" then
+      title_suffix = title_suffix .. sep .. resp.env
+    end
+
+    local has_distinct_title = title ~= "" and title ~= (method .. " " .. endpoint)
+    if has_distinct_title then
+      local title_budget = math.max(8, avail_w - vim.fn.strdisplaywidth(title_suffix))
+      local line1_chunks = {
+        { " " .. Format.truncate_display(title, title_budget), "NuntioResponseTitle" },
+      }
+      if title_suffix ~= "" then
+        table.insert(line1_chunks, { title_suffix, "NuntioResponseEndpoint" })
+      end
+      table.insert(virt_lines, line1_chunks)
+    end
+
+    -- Line 2: Method + sanitized shortened endpoint
+    local ep_budget = math.max(8, avail_w - #method - 2 - (not has_distinct_title and vim.fn.strdisplaywidth(title_suffix) or 0))
+    local line2_chunks = {
+      { " " .. method, Highlights.get_method_hl(method) },
+      { " " .. Format.truncate_display(endpoint, ep_budget, "middle"), "NuntioResponseEndpoint" },
+    }
+    if not has_distinct_title and title_suffix ~= "" then
+      table.insert(line2_chunks, { title_suffix, "NuntioResponseEndpoint" })
+    end
+    table.insert(virt_lines, line2_chunks)
+
+    -- Line 3: Status · Duration · Size (· Assertions)
+    local s_icon = Format.status_icon(resp.status)
+    local meta_chunks = {
+      { " " .. s_icon .. Format.format_status(resp, avail_w < 30), Highlights.get_status_hl(resp.status) },
+    }
+    if resp.time ~= nil then
+      table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
+      table.insert(meta_chunks, { Format.metric_prefix("duration") .. Format.format_duration(resp.time), "NuntioResponseEndpoint" })
+    end
+    if avail_w >= 26 then
+      table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
+      table.insert(meta_chunks, { Format.metric_prefix("size") .. Format.format_bytes(Format.response_size(resp)), "NuntioResponseEndpoint" })
+    end
+    if has_tests_data(resp) and avail_w >= 38 then
+      local t = resp.assertions
+      local ok = t.failed == 0
+      local sym = ok and Format.symbol("ok") or Format.symbol("fail")
+      local hl = ok and "NuntioAssertPass" or "NuntioAssertFail"
+      table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
+      table.insert(meta_chunks, { string.format("%s %d/%d", sym, t.passed, t.total), hl })
+    end
+    table.insert(virt_lines, meta_chunks)
+  end
+
+  if filter_expr and filter_expr ~= "" then
+    local clear_key = Keymaps.get_key("filter_clear")
+    local hint = clear_key and (" (" .. clear_key .. " clear)") or ""
+    local fp = Format.metric_prefix("filter")
+    local expr_budget = math.max(8, avail_w - 9 - vim.fn.strdisplaywidth(fp) - vim.fn.strdisplaywidth(hint))
+    table.insert(virt_lines, {
+      { " " .. fp .. "Filter: " .. Format.truncate_display(filter_expr, expr_budget), "NuntioWinbarFilter" },
+      { hint, "NuntioResponseEndpoint" },
     })
   end
 
-  local url_start, url_end = line0:find("https?://[^%s]+")
-  if url_start then
-    vim.api.nvim_buf_set_extmark(buf, ns, 0, url_start - 1, {
-      end_col = url_end,
-      hl_group = "NuntioBannerUrl",
+  if notice and notice ~= "" then
+    table.insert(virt_lines, {
+      { " " .. Format.truncate_display(notice, avail_w), "NuntioResponseNotice" },
     })
   end
 
-  -- Line 1: Double divider
-  local line1 = vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] or ""
-  vim.api.nvim_buf_set_extmark(buf, ns, 1, 0, {
-    end_col = #line1,
-    hl_group = "NuntioBannerDoubleDivider",
-  })
+  if #virt_lines > 0 then
+    local rule_ch = Format.icons_enabled() and "─" or "-"
+    local rule_w = math.max(8, avail_w)
+    table.insert(virt_lines, { { " " .. string.rep(rule_ch, rule_w), "NuntioResponseRule" } })
+    table.insert(virt_lines, { { "", "Normal" } })
 
-  -- Line 2: Badges
-  local line2 = vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1] or ""
-  local s_start, s_end = line2:find(tostring(resp.status))
-  if s_start then
-    local status_sym_start = math.max(0, s_start - 3)
-    local status_end = s_end + (resp.status_text and #resp.status_text + 1 or 0)
-    vim.api.nvim_buf_set_extmark(buf, ns, 2, status_sym_start, {
-      end_col = math.min(#line2, status_end),
-      hl_group = Highlights.get_status_hl(resp.status),
+    pcall(vim.api.nvim_buf_set_extmark, buf, header_ns, 0, 0, {
+      virt_lines_above = true,
+      virt_lines = virt_lines,
     })
   end
 
-  local lat_start, lat_end = line2:find("⏱%s*[%d%.]+ms")
-  if lat_start then
-    vim.api.nvim_buf_set_extmark(buf, ns, 2, lat_start - 1, {
-      end_col = math.min(#line2, lat_end),
-      hl_group = Highlights.get_latency_hl(resp.time),
-    })
+  return #virt_lines
+end
+
+--- Render a restrained, width-aware window-local statusline for split response windows.
+---@param win_width integer
+---@return string
+local function render_statusline(win_width)
+  local sep = Format.symbol("sep")
+  local close_k = Keymaps.get_key("close")
+  local filter_k = Keymaps.get_key("filter")
+  local help_k = Keymaps.get_key("help")
+  local next_k = Keymaps.get_key("next_view")
+
+  local parts = {}
+  if close_k then table.insert(parts, close_k .. " Close") end
+  if filter_k and win_width >= 36 then table.insert(parts, filter_k .. " Filter") end
+  if next_k and win_width >= 54 then
+    local label = next_k == "<Tab>" and "Tab" or next_k
+    table.insert(parts, label .. " Views")
+  end
+  if help_k then table.insert(parts, help_k .. " Help") end
+
+  local text = table.concat(parts, sep)
+  if vim.fn.strdisplaywidth(text) + 2 > win_width then
+    local short_parts = {}
+    if close_k then table.insert(short_parts, close_k .. " Close") end
+    if help_k then table.insert(short_parts, help_k .. " Help") end
+    text = table.concat(short_parts, sep)
   end
 
-  local size_start, size_end = line2:find("📦%s*[%d%.]+%s*[KB]+")
-  if size_start then
-    vim.api.nvim_buf_set_extmark(buf, ns, 2, size_start - 1, {
-      end_col = math.min(#line2, size_end),
-      hl_group = "NuntioBadge",
-    })
-  end
+  return " %#NuntioStatuslineMuted#" .. Format.escape_statusline(text) .. "%*"
+end
 
-  local chain_start, chain_end = line2:find("󰌷%s*Chain%s*%[[%d%/]+%]")
-  if chain_start then
-    vim.api.nvim_buf_set_extmark(buf, ns, 2, chain_start - 1, {
-      end_col = math.min(#line2, chain_end),
-      hl_group = "NuntioBadgePurple",
-    })
-  end
+--- Register resize autocmds once so winbar, virtual header, and float geometry adapt cleanly.
+local function ensure_resize_autocmds()
+  if resize_autocmd_registered then return end
+  resize_autocmd_registered = true
 
-  local hist_start, hist_end = line2:find("󰋚%s*History%s*%[[%d%/]+%]")
-  if hist_start then
-    vim.api.nvim_buf_set_extmark(buf, ns, 2, hist_start - 1, {
-      end_col = math.min(#line2, hist_end),
-      hl_group = "NuntioBadgeBlue",
-    })
-  end
-
-  local env_start, env_end = line2:find("󰏚%s*env:%s*[%w_%-]+")
-  if env_start then
-    vim.api.nvim_buf_set_extmark(buf, ns, 2, env_start - 1, {
-      end_col = math.min(#line2, env_end),
-      hl_group = "NuntioBadgeGreen",
-    })
-  end
-
-  -- Line 3: Single divider
-  local line3 = vim.api.nvim_buf_get_lines(buf, 3, 4, false)[1] or ""
-  vim.api.nvim_buf_set_extmark(buf, ns, 3, 0, {
-    end_col = #line3,
-    hl_group = "NuntioBannerDivider",
+  local group = vim.api.nvim_create_augroup("NuntioResponseResize", { clear = true })
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = group,
+    callback = function()
+      if not Session.is_showing_response(false) then return end
+      local win = Session.state.winid
+      -- Clamp floating window if terminal shrank below float size
+      local wcfg = vim.api.nvim_win_get_config(win)
+      if wcfg.relative ~= "" then
+        local resp_cfg = Config.get().ui.response
+        local width = resolve_dimension(resp_cfg.width or 0.45, vim.o.columns, 24, math.max(24, vim.o.columns - 4))
+        local height = resolve_dimension(resp_cfg.height or 0.45, vim.o.lines, 8, math.max(8, vim.o.lines - 4))
+        pcall(vim.api.nvim_win_set_config, win, {
+          relative = "editor",
+          width = width,
+          height = height,
+          row = math.max(0, math.floor((vim.o.lines - height) / 2)),
+          col = math.max(0, math.floor((vim.o.columns - width) / 2)),
+        })
+      end
+      M.refresh_chrome()
+    end,
   })
 end
 
---- Get or create the response buffer
+--- Get or create the response content buffer and attach lifecycle autocmds & keymaps.
 ---@return integer
 local function ensure_buffer()
   Highlights.setup()
-  if not M.bufnr or not vim.api.nvim_buf_is_valid(M.bufnr) then
-    M.bufnr = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_set_option_value("buftype", "nofile", { buf = M.bufnr })
-    vim.api.nvim_set_option_value("bufhidden", "hide", { buf = M.bufnr })
-    vim.api.nvim_set_option_value("swapfile", false, { buf = M.bufnr })
-    pcall(vim.api.nvim_buf_set_name, M.bufnr, "nuntio://response")
-    M.setup_keymaps(M.bufnr)
+  ensure_resize_autocmds()
+
+  local buf = Session.state.bufnr
+  if not buf or not vim.api.nvim_buf_is_valid(buf) then
+    buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_set_option_value("buftype", "nofile", { buf = buf })
+    vim.api.nvim_set_option_value("bufhidden", "hide", { buf = buf })
+    vim.api.nvim_set_option_value("swapfile", false, { buf = buf })
+    pcall(vim.api.nvim_buf_set_name, buf, "nuntio://response")
+    Session.state.bufnr = buf
+    Session.state.last_render_sig = nil
+
+    Keymaps.apply_response_keymaps(buf)
+
+    local group = vim.api.nvim_create_augroup("NuntioResponseBuf_" .. buf, { clear = true })
+    vim.api.nvim_create_autocmd({ "BufWipeout", "BufDelete" }, {
+      group = group,
+      buffer = buf,
+      once = true,
+      callback = function()
+        if Session.state.bufnr == buf then
+          Session.state.bufnr = nil
+          Session.state.displayed_id = nil
+          Session.state.last_render_sig = nil
+        end
+        Keymaps.on_buf_wipe(buf)
+        notify_document_markers()
+      end,
+    })
   end
-  return M.bufnr
+  return buf
 end
 
---- Open or reuse window for the buffer
----@param buf? integer Buffer to show (defaults to the response buffer)
+--- Attach window-close tracking so native `:q` / `<C-w>c` never leaves stale window IDs.
+---@param win integer
+local function watch_window(win)
+  local group = vim.api.nvim_create_augroup("NuntioResponseWin_" .. win, { clear = true })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    pattern = tostring(win),
+    once = true,
+    callback = function()
+      if Session.state.winid == win then
+        Session.state.winid = nil
+        Session.state.panel_mode = nil
+        Session.on_user_closed()
+        notify_document_markers()
+      end
+    end,
+  })
+end
+
+--- Apply consistent local window options to the panel window
+---@param win integer
+local function configure_panel_window(win)
+  vim.api.nvim_set_option_value("wrap", false, { scope = "local", win = win })
+  vim.api.nvim_set_option_value("number", false, { scope = "local", win = win })
+  vim.api.nvim_set_option_value("relativenumber", false, { scope = "local", win = win })
+  vim.api.nvim_set_option_value("signcolumn", "no", { scope = "local", win = win })
+  vim.api.nvim_set_option_value("foldmethod", "indent", { scope = "local", win = win })
+  vim.api.nvim_set_option_value("foldlevel", 99, { scope = "local", win = win })
+  vim.api.nvim_set_option_value("foldenable", true, { scope = "local", win = win })
+end
+
+--- Open or reuse the panel window in the current tabpage.
+--- Preserves caller focus unless `opts.focus == true`.
+---@param buf? integer Buffer to display (defaults to response buffer)
+---@param opts? { focus?: boolean, mode?: "response"|"load", float_title?: string }
 ---@return integer winid
-local function open_window(buf)
+local function open_window(buf, opts)
+  opts = opts or {}
   buf = buf or ensure_buffer()
-  if M.winid and vim.api.nvim_win_is_valid(M.winid) then
-    vim.api.nvim_win_set_buf(M.winid, buf)
-    return M.winid
+  local mode = opts.mode or "response"
+  local should_focus = opts.focus == true
+
+  local caller_win = vim.api.nvim_get_current_win()
+  local cur_tab = vim.api.nvim_get_current_tabpage()
+
+  -- Record originating editor window if caller is not already the response panel
+  if caller_win ~= Session.state.winid and vim.api.nvim_win_is_valid(caller_win) then
+    Session.state.origin_winid = caller_win
   end
 
-  local cfg = Config.get().ui
-  local mode = cfg.display_mode or "split"
+  -- Reuse existing panel window in the current tabpage if valid
+  if Session.is_window_open(true) then
+    local win = Session.state.winid
+    if vim.api.nvim_win_get_buf(win) ~= buf then
+      vim.api.nvim_win_set_buf(win, buf)
+      configure_panel_window(win)
+    end
+    Session.state.panel_mode = mode
+    if should_focus and vim.api.nvim_get_current_win() ~= win then
+      vim.api.nvim_set_current_win(win)
+    end
+    return win
+  end
 
-  if mode == "float" then
-    local width = math.floor(vim.o.columns * (cfg.width or 0.5))
-    local height = math.floor(vim.o.lines * (cfg.height or 0.5))
-    local row = math.floor((vim.o.lines - height) / 2)
-    local col = math.floor((vim.o.columns - width) / 2)
+  -- If panel window exists on another tabpage, open a new window in the current tabpage
+  -- without pulling the user to another tab.
+  local cfg = Config.get()
+  local resp_cfg = (cfg.ui and cfg.ui.response) or {}
+  local layout = resp_cfg.layout or "split"
 
-    M.winid = vim.api.nvim_open_win(buf, true, {
+  local win
+  if layout == "float" then
+    local width = resolve_dimension(resp_cfg.width or 0.45, vim.o.columns, 24, math.max(24, vim.o.columns - 4))
+    local height = resolve_dimension(resp_cfg.height or 0.45, vim.o.lines, 8, math.max(8, vim.o.lines - 4))
+    local row = math.max(0, math.floor((vim.o.lines - height) / 2))
+    local col = math.max(0, math.floor((vim.o.columns - width) / 2))
+
+    local sep = Format.symbol("sep")
+    local close_k = Keymaps.get_key("close") or "q"
+    local help_k = Keymaps.get_key("help") or "?"
+
+    win = vim.api.nvim_open_win(buf, should_focus, {
       relative = "editor",
       width = width,
       height = height,
       row = row,
       col = col,
+      style = "minimal",
       border = "rounded",
-      title = " 󰖟 HTTP Response ",
+      title = " " .. (opts.float_title or "HTTP Response") .. " ",
       title_pos = "center",
+      footer = " " .. close_k .. " Close" .. sep .. help_k .. " Help ",
+      footer_pos = "right",
     })
   else
-    local dir = cfg.split_direction or "right"
-    if dir == "right" then
-      local width = math.floor(vim.o.columns * (cfg.width or 0.45))
+    local pos = resp_cfg.position or "right"
+    if pos == "right" then
+      local width = resolve_dimension(resp_cfg.width or 0.45, vim.o.columns, 20, math.max(20, vim.o.columns - 10))
       vim.cmd("botright vsplit")
       vim.cmd(string.format("vertical resize %d", width))
-    elseif dir == "left" then
-      local width = math.floor(vim.o.columns * (cfg.width or 0.45))
+    elseif pos == "left" then
+      local width = resolve_dimension(resp_cfg.width or 0.45, vim.o.columns, 20, math.max(20, vim.o.columns - 10))
       vim.cmd("topleft vsplit")
       vim.cmd(string.format("vertical resize %d", width))
-    elseif dir == "above" then
-      local height = math.floor(vim.o.lines * (cfg.height or 0.4))
+    elseif pos == "above" then
+      local height = resolve_dimension(resp_cfg.height or 0.45, vim.o.lines, 6, math.max(6, vim.o.lines - 6))
       vim.cmd("topleft split")
       vim.cmd(string.format("resize %d", height))
     else
-      local height = math.floor(vim.o.lines * (cfg.height or 0.4))
+      local height = resolve_dimension(resp_cfg.height or 0.45, vim.o.lines, 6, math.max(6, vim.o.lines - 6))
       vim.cmd("botright split")
       vim.cmd(string.format("resize %d", height))
     end
-    M.winid = vim.api.nvim_get_current_win()
-    vim.api.nvim_win_set_buf(M.winid, buf)
+    win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(win, buf)
+
+    -- Restore caller focus when focus is not requested
+    if not should_focus and vim.api.nvim_win_is_valid(caller_win) and vim.api.nvim_win_get_tabpage(caller_win) == cur_tab then
+      vim.api.nvim_set_current_win(caller_win)
+    end
   end
 
-  vim.api.nvim_set_option_value("wrap", false, { win = M.winid })
-  vim.api.nvim_set_option_value("number", false, { win = M.winid })
-  vim.api.nvim_set_option_value("relativenumber", false, { win = M.winid })
-  vim.api.nvim_set_option_value("foldmethod", "indent", { win = M.winid })
-  vim.api.nvim_set_option_value("foldlevel", 99, { win = M.winid })
-  vim.api.nvim_set_option_value("foldenable", true, { win = M.winid })
+  Session.state.winid = win
+  Session.state.panel_mode = mode
 
-  return M.winid
+  configure_panel_window(win)
+  watch_window(win)
+  return win
 end
 
---- Render content for active view into buffer
+--- Compute the effective view to render for a given response.
+--- Falls back to "body" if a conditional tab ("chain"/"tests") does not apply to `resp`.
 ---@param resp NuntioStoredResponse
-local function render_view(resp)
+---@param requested_view string
+---@return string
+local function resolve_effective_view(resp, requested_view)
+  if requested_view == "chain" and not has_chain_data(resp) then
+    return "body"
+  end
+  if requested_view == "tests" and not has_tests_data(resp) then
+    return "body"
+  end
+  return requested_view
+end
+
+--- Update winbar, virtual header, statusline, and float title without rewriting buffer text.
+---@param notice? string
+function M.refresh_chrome(notice)
+  local resp = Session.get_selected()
+  if not resp then return end
+
+  local win = Session.state.winid
+  local buf = Session.state.bufnr
+  local cfg = Config.get()
+  local wb_cfg = (cfg.ui and type(cfg.ui.winbar) == "table" and cfg.ui.winbar) or {}
+  local win_w = (win and vim.api.nvim_win_is_valid(win)) and vim.api.nvim_win_get_width(win) or math.floor(vim.o.columns * 0.45)
+
+  local view_id = resolve_effective_view(resp, Session.get_active_view())
+
+  local header_lines = 0
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    header_lines = render_virtual_header(buf, resp, win_w, notice) or 0
+  end
+
+  if win and vim.api.nvim_win_is_valid(win) and Session.state.panel_mode == "response" then
+    if wb_cfg.enabled ~= false then
+      vim.api.nvim_set_option_value("winbar", Winbar.render(view_id, resp, win_w), { scope = "local", win = win })
+    else
+      vim.api.nvim_set_option_value("winbar", "", { scope = "local", win = win })
+    end
+
+    local wcfg = vim.api.nvim_win_get_config(win)
+    if wcfg.relative ~= "" then
+      local title_text = Format.truncate_display(Format.request_title(resp), math.max(12, win_w - 6))
+      pcall(vim.api.nvim_win_set_config, win, {
+        title = " " .. title_text .. " ",
+      })
+    else
+      vim.api.nvim_set_option_value("statusline", render_statusline(win_w), { scope = "local", win = win })
+    end
+
+    -- Reveal virtual header lines above line 1 when viewport is anchored at the top
+    if header_lines > 0 then
+      pcall(vim.api.nvim_win_call, win, function()
+        local wv = vim.fn.winsaveview()
+        if wv.topline == 1 and wv.topfill < header_lines then
+          wv.topfill = header_lines
+          vim.fn.winrestview(wv)
+        end
+      end)
+    end
+  end
+end
+
+--- Render content for the selected response and active view into the response buffer.
+---@param resp NuntioStoredResponse
+---@param force? boolean Bypass render signature memoization
+local function render_view(resp, force)
   local buf = ensure_buffer()
+  local cfg = Config.get()
+  local resp_cfg = (cfg.ui and cfg.ui.response) or {}
+  local max_size = resp_cfg.max_size or 1048576
+
+  local view_id = resolve_effective_view(resp, Session.get_active_view())
+  local active_filter = Session.get_filter(resp) or ""
+  local render_sig = string.format("%s|%s|%s|%d", tostring(resp.id), view_id, active_filter, #(resp.body or ""))
+
+  if not force and Session.state.last_render_sig == render_sig and Session.state.displayed_id == resp.id then
+    M.refresh_chrome()
+    return
+  end
+
   vim.api.nvim_set_option_value("modifiable", true, { buf = buf })
 
   local content_lines = {}
   local ft = "text"
+  local notice = nil
 
-  if M.active_view == "body" then
-    local Filter = require("nuntio.ui.filter")
-    if Filter.active_filter and Filter.active_filter ~= "" then
-      local ok, res = Filter.eval(resp.body, Filter.active_filter)
+  if view_id == "body" then
+    local raw_body = resp.body or ""
+    local is_bin, bin_ct = Format.is_binary(raw_body, resp.headers)
+
+    if is_bin then
+      ft = "text"
+      content_lines = {
+        string.format("Binary response (%s, %s)", bin_ct or "application/octet-stream", Format.format_bytes(Format.response_size(resp))),
+        "",
+        "Binary payloads are not rendered as text.",
+        "Save to disk with `>>! ./output.bin` or press <Tab> to inspect headers.",
+      }
+    elseif raw_body == "" then
+      ft = "text"
+      local reason = resp.method == "HEAD"
+        and string.format("No response body (HEAD %s)", Format.format_status(resp, false))
+        or string.format("No response body (HTTP %s)", Format.format_status(resp, false))
+      content_lines = {
+        reason,
+        "Switch to Headers with <Tab> or :Nuntio view headers.",
+      }
+    elseif active_filter ~= "" then
+      local Filter = require("nuntio.ui.filter")
+      local ok, res = Filter.eval(raw_body, active_filter)
       if ok then
         ft = "json"
         content_lines = Utils.split_lines(res)
       else
-        ft = detect_filetype(resp.headers, resp.body)
-        local formatted = (ft == "json") and format_body(resp.body) or resp.body
-        content_lines = Utils.split_lines(formatted)
+        notice = "Filter matched nothing: " .. active_filter
+        ft = detect_filetype(resp.headers, raw_body)
+        local display_body = raw_body
+        if #display_body > max_size then
+          notice = string.format("Truncated: showing %s of %s", Format.format_bytes(max_size), Format.format_bytes(#display_body))
+          display_body = display_body:sub(1, max_size)
+        elseif ft == "json" then
+          display_body = format_body(display_body)
+        end
+        content_lines = Utils.split_lines(display_body)
       end
     else
-      ft = detect_filetype(resp.headers, resp.body)
-      local formatted = (ft == "json") and format_body(resp.body) or resp.body
-      content_lines = Utils.split_lines(formatted)
+      ft = detect_filetype(resp.headers, raw_body)
+      local display_body = raw_body
+      if #display_body > max_size then
+        notice = string.format("Truncated: showing %s of %s (raw body preserved for copy/filter)",
+          Format.format_bytes(max_size), Format.format_bytes(#display_body))
+        display_body = display_body:sub(1, max_size)
+      elseif ft == "json" then
+        display_body = format_body(display_body)
+      end
+      content_lines = Utils.split_lines(display_body)
     end
+
     if #content_lines == 0 then
-      ft = "text"
-      content_lines = {
-        string.format("/* Empty response body (HTTP %d %s) */", resp.status, resp.status_text or "OK"),
-        "/* Switch to Headers tab [ ] ] to inspect response headers */",
-      }
+      content_lines = { "" }
     end
-  elseif M.active_view == "headers" then
+  elseif view_id == "headers" then
     ft = "http"
-    content_lines = Utils.split_lines(resp.raw_headers)
-  elseif M.active_view == "headers_body" then
+    content_lines = Utils.split_lines(resp.raw_headers or "")
+    if #content_lines == 0 then
+      content_lines = { "(No response headers captured)" }
+    end
+  elseif view_id == "headers_body" then
     ft = "http"
-    table.insert(content_lines, string.format("### %s %s", resp.method, resp.url))
-    table.insert(content_lines, string.format("HTTP/1.1 %d %s", resp.status, resp.status_text or "OK"))
-    for _, l in ipairs(Utils.split_lines(resp.raw_headers)) do
+    table.insert(content_lines, string.format("### %s %s", resp.method or "GET", Format.sanitize_url(resp.url)))
+    table.insert(content_lines, string.format("HTTP/1.1 %s", Format.format_status(resp, false)))
+    for _, l in ipairs(Utils.split_lines(resp.raw_headers or "")) do
       if not l:match("^HTTP/") then
         table.insert(content_lines, l)
       end
     end
     table.insert(content_lines, "")
-    for _, l in ipairs(Utils.split_lines(resp.body)) do
-      table.insert(content_lines, l)
+    local body_str = resp.body or ""
+    local is_bin, bin_ct = Format.is_binary(body_str, resp.headers)
+    if is_bin then
+      table.insert(content_lines, string.format("[Binary body omitted: %s, %s]", bin_ct or "binary", Format.format_bytes(Format.response_size(resp))))
+    else
+      if #body_str > max_size then
+        notice = string.format("Truncated: showing %s of %s", Format.format_bytes(max_size), Format.format_bytes(#body_str))
+        body_str = body_str:sub(1, max_size)
+      end
+      for _, l in ipairs(Utils.split_lines(body_str)) do
+        table.insert(content_lines, l)
+      end
     end
-  elseif M.active_view == "chain" then
+  elseif view_id == "chain" then
     ft = "text"
     content_lines = format_chain(resp)
-  elseif M.active_view == "verbose" then
+  elseif view_id == "verbose" then
     ft = "text"
-    content_lines = Utils.split_lines(resp.verbose or "")
-  elseif M.active_view == "tests" then
+    local v = resp.verbose or ""
+    if #v > max_size then
+      notice = string.format("Truncated trace: showing %s of %s", Format.format_bytes(max_size), Format.format_bytes(#v))
+      v = v:sub(1, max_size)
+    end
+    content_lines = Utils.split_lines(v)
+    if #content_lines == 0 then
+      content_lines = { "(No raw cURL trace available for this response)" }
+    end
+  elseif view_id == "tests" then
     ft = "text"
     content_lines = format_tests(resp)
-  elseif M.active_view == "stats" then
+  elseif view_id == "stats" then
     ft = "text"
     content_lines = format_stats(resp)
   end
 
+  -- Guard against NUL bytes in any line before setting buffer content
+  for i, l in ipairs(content_lines) do
+    if l:find("\0", 1, true) then
+      content_lines[i] = l:gsub("%z", "\\0")
+    end
+  end
+
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, content_lines)
   vim.api.nvim_buf_clear_namespace(buf, tests_ns, 0, -1)
-  if M.active_view == "tests" then
+  vim.api.nvim_buf_clear_namespace(buf, content_ns, 0, -1)
+  if view_id == "tests" then
     apply_tests_highlights(buf, content_lines)
+  elseif view_id == "stats" then
+    apply_stats_highlights(buf, content_lines, resp)
+  elseif view_id == "chain" then
+    apply_chain_highlights(buf, content_lines)
+  elseif view_id == "verbose" then
+    apply_verbose_highlights(buf, content_lines)
   end
   vim.api.nvim_set_option_value("filetype", ft, { buf = buf })
   vim.api.nvim_set_option_value("modifiable", false, { buf = buf })
 
-  -- Update winbar with responsive tabs and live metrics
-  if Config.get().ui.winbar and M.winid and vim.api.nvim_win_is_valid(M.winid) then
-    vim.api.nvim_set_option_value("winbar", Winbar.render(M.active_view, resp), { win = M.winid })
-  end
+  Session.state.displayed_id = resp.id
+  Session.state.last_render_sig = render_sig
+
+  M.refresh_chrome(notice)
+  notify_document_markers()
 end
 
---- Display response in UI
+--- Refresh the response buffer for the currently selected response.
+---@param force? boolean
+function M.refresh(force)
+  local resp = Session.get_selected()
+  if not resp then return end
+  render_view(resp, force)
+end
+
+--- Reapply response keymaps (e.g. after Config.setup changes ui.keymaps)
+function M.refresh_keymaps()
+  local buf = Session.state.bufnr
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    Keymaps.apply_response_keymaps(buf)
+  end
+  M.refresh_chrome()
+end
+
+--- Select a response and optionally open/render it without executing HTTP.
+--- Preserves the response's true history position and active view.
 ---@param response NuntioStoredResponse
-function M.display(response)
-  M.history_idx = #Store.history
-  if not M.active_view then
-    if (response.method == "HEAD" or #response.body == 0) and (Config.get().ui.default_view == "body" or not Config.get().ui.default_view) then
-      M.active_view = "headers"
-    else
-      M.active_view = Config.get().ui.default_view or "body"
-    end
-  elseif (response.method == "HEAD" or #response.body == 0) and M.active_view == "body" then
-    M.active_view = "headers"
+---@param opts? { open?: boolean, focus?: boolean, force?: boolean }
+function M.select_response(response, opts)
+  if not response then return end
+  opts = opts or {}
+
+  local cfg = Config.get()
+  local resp_cfg = (cfg.ui and cfg.ui.response) or {}
+  if resp_cfg.remember_view == false then
+    Session.set_active_view(resp_cfg.default_view or "body")
+  else
+    Session.get_active_view()
   end
-  open_window()
-  render_view(response)
+
+  Session.select(response)
+
+  local should_open = opts.open ~= false
+  if should_open then
+    Session.on_user_opened()
+    local focus = opts.focus
+    if focus == nil then
+      focus = resp_cfg.focus_on_open == true
+    end
+    open_window(ensure_buffer(), {
+      focus = focus,
+      mode = "response",
+      float_title = Format.request_title(response),
+    })
+  end
+
+  render_view(response, opts.force)
 end
 
---- Show another nuntio buffer (e.g. the load report) in the response window
+--- Called by Runner when an asynchronous HTTP request completes.
+--- Respects `ui.response.auto_open`, `ui.response.focus_on_run`, and user dismissal while in flight.
+---@param response NuntioStoredResponse
+function M.on_response_received(response)
+  if not response then return end
+
+  local cfg = Config.get()
+  local resp_cfg = (cfg.ui and cfg.ui.response) or {}
+  if resp_cfg.remember_view == false then
+    Session.set_active_view(resp_cfg.default_view or "body")
+  else
+    Session.get_active_view()
+  end
+
+  Session.select(response)
+
+  local auto_open = resp_cfg.auto_open ~= false
+  local already_open = Session.is_showing_response(true)
+
+  -- If the user closed the panel while this request was running, respect their choice.
+  if Session.state.dismissed_while_running then
+    notify_document_markers()
+    return
+  end
+
+  if auto_open or already_open then
+    open_window(ensure_buffer(), {
+      focus = resp_cfg.focus_on_run == true,
+      mode = "response",
+      float_title = Format.request_title(response),
+    })
+    render_view(response, true)
+  else
+    -- Keep buffer updated silently if it already exists, without opening a window
+    if Session.state.bufnr and vim.api.nvim_buf_is_valid(Session.state.bufnr) then
+      render_view(response, true)
+    else
+      notify_document_markers()
+    end
+  end
+end
+
+--- Display a specific response in the response window.
+--- Unlike the legacy implementation, this preserves the response's true selection/history index.
+---@param response NuntioStoredResponse
+---@param opts? { focus?: boolean }
+function M.display(response, opts)
+  if not response then return end
+  M.select_response(response, {
+    open = true,
+    focus = opts and opts.focus,
+    force = true,
+  })
+end
+
+--- Open the response window displaying the currently selected response (no HTTP execution).
+---@param opts? { focus?: boolean }
+---@return boolean opened
+function M.open(opts)
+  local resp = Session.get_selected()
+  if not resp then
+    vim.notify("Nuntio: no responses available.", vim.log.levels.INFO)
+    return false
+  end
+
+  Session.on_user_opened()
+  local cfg = Config.get()
+  local resp_cfg = (cfg.ui and cfg.ui.response) or {}
+  local focus = opts and opts.focus
+  if focus == nil then
+    focus = resp_cfg.focus_on_open == true
+  end
+
+  open_window(ensure_buffer(), {
+    focus = focus,
+    mode = "response",
+    float_title = Format.request_title(resp),
+  })
+  render_view(resp, false)
+  return true
+end
+
+--- Close the response panel window while preserving selected response, active tab, and filters.
+function M.close()
+  Session.on_user_closed()
+  local win = Session.state.winid
+  if not win or not vim.api.nvim_win_is_valid(win) then
+    Session.state.winid = nil
+    Session.state.panel_mode = nil
+    notify_document_markers()
+    return
+  end
+
+  local was_focused = (vim.api.nvim_get_current_win() == win)
+  local origin = Session.state.origin_winid
+  local tab = vim.api.nvim_win_get_tabpage(win)
+
+  -- Handle case where the response window is the only window in the tabpage
+  local tab_wins = vim.api.nvim_tabpage_list_wins(tab)
+  local non_float = 0
+  for _, w in ipairs(tab_wins) do
+    if vim.api.nvim_win_get_config(w).relative == "" then
+      non_float = non_float + 1
+    end
+  end
+  local is_float = vim.api.nvim_win_get_config(win).relative ~= ""
+
+  if not is_float and non_float <= 1 then
+    vim.notify("Nuntio: cannot close the only window in this tab.", vim.log.levels.INFO)
+    return
+  end
+
+  Session.state.winid = nil
+  Session.state.panel_mode = nil
+  pcall(vim.api.nvim_win_close, win, false)
+
+  if was_focused and origin and vim.api.nvim_win_is_valid(origin) and vim.api.nvim_win_get_tabpage(origin) == tab then
+    pcall(vim.api.nvim_set_current_win, origin)
+  end
+
+  notify_document_markers()
+end
+
+--- Toggle response panel window visibility without losing selected response or active view.
+function M.toggle()
+  if Session.is_window_open(true) then
+    M.close()
+  else
+    M.open()
+  end
+end
+
+--- Focus the response window, opening it first if necessary (never triggers HTTP execution).
+---@return boolean focused
+function M.focus()
+  if Session.is_showing_response(true) then
+    vim.api.nvim_set_current_win(Session.state.winid)
+    return true
+  end
+  return M.open({ focus = true })
+end
+
+--- Show the latest executed response (never triggers HTTP execution).
+---@param opts? { focus?: boolean }
+---@return boolean shown
+function M.show_last(opts)
+  local latest = Store.get_last_response()
+  if not latest then
+    vim.notify("Nuntio: no responses available.", vim.log.levels.INFO)
+    return false
+  end
+  M.select_response(latest, {
+    open = true,
+    focus = opts and opts.focus,
+  })
+  return true
+end
+
+--- Show the latest stored response associated with the request under cursor (never triggers HTTP execution).
+---@param bufnr? integer
+---@param lnum? integer 1-based cursor line
+---@return boolean shown
+function M.show_request_response(bufnr, lnum)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local ft = vim.bo[bufnr].filetype
+  if ft ~= "http" and ft ~= "rest" then
+    vim.notify("Nuntio: move cursor to an HTTP request to inspect its response.", vim.log.levels.WARN)
+    return false
+  end
+
+  if #Store.history == 0 then
+    vim.notify("Nuntio: no responses available.", vim.log.levels.INFO)
+    return false
+  end
+
+  lnum = lnum or vim.api.nvim_win_get_cursor(0)[1]
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local blocks = Document.parse_document(lines)
+  local runnable = {}
+  for _, b in ipairs(blocks) do
+    if not b.is_shared then
+      table.insert(runnable, b)
+    end
+  end
+
+  local target = Document.get_block_at_line(runnable, lnum)
+  if not target then
+    vim.notify("Nuntio: no request found at cursor.", vim.log.levels.WARN)
+    return false
+  end
+
+  local req_ref = RequestId.from_block(target, bufnr, runnable)
+  local resp, meta = Store.find_response_for_request(req_ref, runnable)
+
+  if resp then
+    M.select_response(resp, { open = true })
+    return true
+  end
+
+  if meta and meta.status == "ambiguous" then
+    vim.notify(
+      string.format("Nuntio: ambiguous match (%s); choose a response from history.", meta.reason or "multiple matches"),
+      vim.log.levels.WARN
+    )
+    History.open({
+      candidates = meta.candidates,
+      prompt = "Nuntio — Select matching response:",
+    })
+    return false
+  end
+
+  vim.notify("Nuntio: this request has not been executed.", vim.log.levels.INFO)
+  return false
+end
+
+--- Show another Nuntio buffer (e.g. the load report) in the shared panel window
+--- without disturbing the selected HTTP response or active view tab.
 ---@param buf integer
 ---@param winbar? string
 ---@return integer winid
 function M.show_buffer(buf, winbar)
-  local winid = open_window(buf)
-  if winbar and Config.get().ui.winbar then
-    vim.api.nvim_set_option_value("winbar", winbar, { win = winid })
+  local cfg = Config.get()
+  local wb_cfg = (cfg.ui and type(cfg.ui.winbar) == "table" and cfg.ui.winbar) or {}
+  local winid = open_window(buf, {
+    focus = false,
+    mode = "load",
+    float_title = "Load Test",
+  })
+  if winbar and wb_cfg.enabled ~= false then
+    vim.api.nvim_set_option_value("winbar", winbar, { scope = "local", win = winid })
   end
+  notify_document_markers()
   return winid
 end
 
---- Switch active pane view
----@param view_id string
-function M.switch_view(view_id)
-  M.active_view = view_id
-  local resp = Store.history[M.history_idx] or Store.get_last_response()
-  if resp then
-    render_view(resp)
-  end
-end
-
---- Get available view tabs for response
+--- Get available view IDs for a response
 ---@param resp? NuntioStoredResponse
 ---@return string[]
 function M.get_available_views(resp)
   local views = { "body", "headers", "headers_body" }
-  if resp and ((resp.chain and resp.chain.total and resp.chain.total > 1) or (resp.exported_vars and next(resp.exported_vars) ~= nil)) then
+  if has_chain_data(resp) then
     table.insert(views, "chain")
   end
-  if resp and resp.assertions and resp.assertions.total > 0 then
+  if has_tests_data(resp) then
     table.insert(views, "tests")
   end
   table.insert(views, "stats")
@@ -615,13 +1400,115 @@ function M.get_available_views(resp)
   return views
 end
 
---- Cycle to next view tab (to the right: ])
+--- Get user-facing view command names applicable to the currently selected response (for completion).
+---@param resp? NuntioStoredResponse
+---@return string[]
+function M.get_view_completion_names(resp)
+  resp = resp or Session.get_selected()
+  local names = { "body", "headers", "all", "stats", "raw" }
+  if has_chain_data(resp) then
+    table.insert(names, "chain")
+  end
+  if has_tests_data(resp) then
+    table.insert(names, "tests")
+  end
+  return names
+end
+
+--- Switch active response view (internal ID or user alias like "all"/"raw").
+---@param view_id string
+function M.switch_view(view_id)
+  local norm = Config.normalize_view(view_id) or view_id
+  Session.set_active_view(norm)
+  local resp = Session.get_selected()
+  if resp then
+    render_view(resp, false)
+  end
+end
+
+--- Public `:Nuntio view [name]` command handler with validation and helpful feedback.
+---@param name? string
+function M.set_view(name)
+  if not name or name == "" then
+    M.select_view_interactive()
+    return
+  end
+
+  local norm = Config.normalize_view(name)
+  if not norm then
+    vim.notify(
+      string.format("Nuntio: unknown view '%s' (available: body, headers, all, stats, raw, chain, tests).", tostring(name)),
+      vim.log.levels.ERROR
+    )
+    return
+  end
+
+  local resp = Session.get_selected()
+  if not resp then
+    vim.notify("Nuntio: no responses available.", vim.log.levels.INFO)
+    return
+  end
+
+  if norm == "chain" and not has_chain_data(resp) then
+    vim.notify("Nuntio: chain view is not available for this response (no chained requests or exports).", vim.log.levels.INFO)
+    return
+  end
+  if norm == "tests" and not has_tests_data(resp) then
+    vim.notify("Nuntio: tests view is not available for this response (no # @assert directives).", vim.log.levels.INFO)
+    return
+  end
+
+  Session.set_active_view(norm)
+  if not Session.is_showing_response(true) then
+    M.open()
+  else
+    render_view(resp, false)
+  end
+end
+
+--- Interactive selector for available response views (keyboard-first `gV` / `:Nuntio view`).
+function M.select_view_interactive()
+  local resp = Session.get_selected()
+  if not resp then
+    vim.notify("Nuntio: no responses available.", vim.log.levels.INFO)
+    return
+  end
+
+  local avail = {}
+  for _, v in ipairs(M.get_available_views(resp)) do
+    avail[v] = true
+  end
+
+  local current = resolve_effective_view(resp, Session.get_active_view())
+  local items = {}
+  for _, meta in ipairs(VIEW_META) do
+    if avail[meta.id] then
+      local marker = meta.id == current and (Format.icons_enabled() and "● " or "* ") or "  "
+      table.insert(items, {
+        id = meta.id,
+        label = string.format("%s%-10s %s", marker, meta.label, meta.desc),
+      })
+    end
+  end
+
+  vim.ui.select(items, {
+    prompt = "Select Response View:",
+    format_item = function(item) return item.label end,
+  }, function(choice)
+    if choice then
+      M.set_view(choice.id)
+    end
+  end)
+end
+
+--- Cycle to next available response view tab
 function M.next_view()
-  local resp = Store.history[M.history_idx] or Store.get_last_response()
+  local resp = Session.get_selected()
   local views = M.get_available_views(resp)
+  local current = Session.get_active_view()
   local curr_idx = 1
   for i, v in ipairs(views) do
-    if v == M.active_view then
+    if v == current then
       curr_idx = i
       break
     end
@@ -630,13 +1517,14 @@ function M.next_view()
   M.switch_view(views[next_idx])
 end
 
---- Cycle to previous view tab (to the left: [)
+--- Cycle to previous available response view tab
 function M.prev_view()
-  local resp = Store.history[M.history_idx] or Store.get_last_response()
+  local resp = Session.get_selected()
   local views = M.get_available_views(resp)
+  local current = Session.get_active_view()
   local curr_idx = 1
   for i, v in ipairs(views) do
-    if v == M.active_view then
+    if v == current then
       curr_idx = i
       break
     end
@@ -646,133 +1534,157 @@ function M.prev_view()
 end
 
 --- Open interactive history picker
-function M.open_history_picker()
-  History.open()
+---@param scope? string
+function M.open_history_picker(scope)
+  History.open(scope)
 end
 
---- Diff current response against previous
+--- Diff selected response against previous
 function M.diff_previous()
   History.diff_previous()
 end
 
---- Navigate history
+--- Navigate response history relative to the currently selected response
 ---@param delta integer
 function M.nav_history(delta)
   local count = #Store.history
-  if count == 0 then return end
-  local target = math.max(1, math.min(count, M.history_idx + delta))
-  M.history_idx = target
-  local resp = Store.history[M.history_idx]
-  if resp then
-    render_view(resp)
-  end
-end
-
---- Toggle view between body and headers
-function M.toggle_view()
-  if not M.winid or not vim.api.nvim_win_is_valid(M.winid) then
-    local resp = Store.get_last_response()
-    if resp then
-      M.display(resp)
-    end
+  if count == 0 then
+    vim.notify("Nuntio: response history is empty.", vim.log.levels.INFO)
     return
   end
 
-  if M.active_view == "body" then
+  local current_idx = Session.get_selected_index()
+  if current_idx == 0 then current_idx = count end
+  local target_idx = math.max(1, math.min(count, current_idx + delta))
+
+  if target_idx == current_idx and Session.state.displayed_id == Store.history[target_idx].id then
+    local edge = delta < 0 and "oldest" or "newest"
+    vim.notify("Nuntio: already at the " .. edge .. " response in history.", vim.log.levels.INFO)
+    return
+  end
+
+  local resp = Session.select_index(target_idx)
+  if resp then
+    render_view(resp, false)
+  end
+end
+
+--- Copy the selected response body to clipboard (filtered if a filter is active)
+function M.copy_body()
+  local resp = Session.get_selected()
+  if not resp then
+    vim.notify("Nuntio: no responses available.", vim.log.levels.INFO)
+    return
+  end
+
+  local text = resp.body or ""
+  local active_filter = Session.get_filter(resp)
+  if active_filter and active_filter ~= "" then
+    local ok, filtered = require("nuntio.ui.filter").eval(text, active_filter)
+    if ok then
+      text = filtered
+    end
+  end
+
+  vim.fn.setreg("+", text)
+  vim.fn.setreg('"', text)
+  vim.notify("Nuntio: response body copied to clipboard.", vim.log.levels.INFO)
+end
+
+--- Copy the selected response raw headers to clipboard
+function M.copy_headers()
+  local resp = Session.get_selected()
+  if not resp or not resp.raw_headers then
+    vim.notify("Nuntio: no response headers available.", vim.log.levels.INFO)
+    return
+  end
+  vim.fn.setreg("+", resp.raw_headers)
+  vim.fn.setreg('"', resp.raw_headers)
+  vim.notify("Nuntio: response headers copied to clipboard.", vim.log.levels.INFO)
+end
+
+--- Copy the selected response's originating request as an executable cURL command.
+--- Uses the stored request snapshot (never response headers/body).
+function M.copy_as_curl()
+  local resp = Session.get_selected()
+  if not resp then
+    vim.notify("Nuntio: no responses available.", vim.log.levels.INFO)
+    return
+  end
+
+  local req = resp.request_snapshot or {
+    method = resp.method or "GET",
+    url = resp.url or "",
+    headers = {},
+    body = "",
+  }
+  local curl_cmd = CurlImport.to_curl_string(req)
+  vim.fn.setreg("+", curl_cmd)
+  vim.fn.setreg('"', curl_cmd)
+  vim.notify("Nuntio: request copied as cURL command.", vim.log.levels.INFO)
+end
+
+--- Deprecated legacy toggle_view compatibility wrapper.
+--- Preserves old semantics (opens latest if closed; swaps body/headers if open)
+--- while guiding users to `:Nuntio toggle` and `:Nuntio view`.
+function M.toggle_view()
+  if not deprecated_toggle_warned then
+    deprecated_toggle_warned = true
+    vim.notify("Nuntio: `:Nuntio toggle_view` is deprecated; use `:Nuntio toggle` for visibility and `:Nuntio view` to switch tabs.", vim.log.levels.WARN)
+  end
+
+  if not Session.is_showing_response(true) then
+    M.show_last()
+    return
+  end
+
+  if Session.get_active_view() == "body" then
     M.switch_view("headers")
   else
     M.switch_view("body")
   end
 end
 
---- Close response window
-function M.close()
-  if M.winid and vim.api.nvim_win_is_valid(M.winid) then
-    pcall(vim.api.nvim_win_close, M.winid, true)
-    M.winid = nil
-  end
-end
-
---- Setup buffer local keymaps
+--- Setup response buffer keymaps (delegates to Keymaps registry)
 ---@param buf integer
 function M.setup_keymaps(buf)
-  local function map(key, fn)
-    vim.keymap.set("n", key, fn, { buffer = buf, nowait = true, silent = true })
-  end
-
-  map("q", function() M.close() end)
-  map("<Esc>", function() M.close() end)
-
-  -- Quick switch tabs: [ left, ] right
-  map("]", function() M.next_view() end)
-  map("[", function() M.prev_view() end)
-  map("<Tab>", function() M.next_view() end)
-  map("<S-Tab>", function() M.prev_view() end)
-
-  -- Direct jump shortcuts
-  map("b", function() M.switch_view("body") end)
-  map("B", function() M.switch_view("body") end)
-  map("h", function() M.switch_view("headers") end)
-  map("a", function() M.switch_view("headers_body") end)
-  map("c", function() M.switch_view("chain") end)
-  map("t", function() M.switch_view("tests") end)
-  map("s", function() M.switch_view("stats") end)
-  map("v", function() M.switch_view("verbose") end)
-  map("H", function() M.open_history_picker() end)
-  map("D", function() M.diff_previous() end)
-  map("F", function() require("nuntio.ui.filter").open() end)
-  map("f", function() require("nuntio.ui.filter").open() end)
-  map("X", function() require("nuntio.ui.filter").clear() end)
-
-  -- History previous/next: { / } or <C-p> / <C-n>
-  map("}", function() M.nav_history(1) end)
-  map("{", function() M.nav_history(-1) end)
-  map("<C-n>", function() M.nav_history(1) end)
-  map("<C-p>", function() M.nav_history(-1) end)
-
-  -- Yank body
-  map("y", function()
-    local resp = Store.history[M.history_idx] or Store.get_last_response()
-    if resp and resp.body then
-      vim.fn.setreg("+", resp.body)
-      vim.notify("nuntio: response body copied to clipboard!", vim.log.levels.INFO)
-    end
-  end)
-
-  -- Yank headers
-  map("yh", function()
-    local resp = Store.history[M.history_idx] or Store.get_last_response()
-    if resp and resp.raw_headers then
-      vim.fn.setreg("+", resp.raw_headers)
-      vim.notify("nuntio: response headers copied to clipboard!", vim.log.levels.INFO)
-    end
-  end)
-
-  -- Yank as cURL
-  map("Y", function()
-    local resp = Store.history[M.history_idx] or Store.get_last_response()
-    if resp then
-      local parts = { "curl", "-X", resp.method, string.format("%q", resp.url) }
-      if resp.headers then
-        for k, v in pairs(resp.headers) do
-          table.insert(parts, "-H")
-          table.insert(parts, string.format("%q", k .. ": " .. v))
-        end
-      end
-      if resp.body and resp.body ~= "" then
-        table.insert(parts, "--data-raw")
-        table.insert(parts, string.format("%q", resp.body))
-      end
-      local curl_cmd = table.concat(parts, " ")
-      vim.fn.setreg("+", curl_cmd)
-      vim.notify("nuntio: cURL command copied to clipboard!", vim.log.levels.INFO)
-    end
-  end)
-
-  -- Replay
-  map("r", function()
-    require("nuntio").replay()
-  end)
+  Keymaps.apply_response_keymaps(buf)
 end
 
-return M
+-- Bridge legacy field accesses (`View.bufnr`, `View.winid`, `View.active_view`, `View.history_idx`)
+-- directly onto `Session` so Session remains the single source of truth.
+return setmetatable(M, {
+  __index = function(_, key)
+    if key == "bufnr" then
+      return Session.state.bufnr
+    elseif key == "winid" then
+      return Session.state.winid
+    elseif key == "active_view" then
+      return Session.get_active_view()
+    elseif key == "history_idx" then
+      return Session.get_selected_index()
+    end
+    return nil
+  end,
+  __newindex = function(tbl, key, val)
+    if key == "bufnr" then
+      Session.state.bufnr = val
+    elseif key == "winid" then
+      Session.state.winid = val
+    elseif key == "active_view" then
+      if val == nil then
+        Session.state.active_view = nil
+      else
+        Session.set_active_view(val)
+      end
+    elseif key == "history_idx" then
+      if type(val) == "number" and val >= 1 and Store.history[val] then
+        Session.select_index(val)
+      elseif val == 0 or val == nil then
+        Session.select(nil)
+      end
+    else
+      rawset(tbl, key, val)
+    end
+  end,
+})

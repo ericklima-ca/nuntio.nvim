@@ -1,6 +1,7 @@
 local Config = require("nuntio.config")
 local CurlImport = require("nuntio.parser.curl_import")
 local Document = require("nuntio.parser.document")
+local Env = require("nuntio.env")
 local Pickers = require("nuntio.ui.pickers")
 local Request = require("nuntio.request")
 local Runner = require("nuntio.runner")
@@ -17,6 +18,7 @@ function M.setup(opts)
   require("nuntio.ui.highlights").setup()
   require("nuntio.ui.dividers").setup()
   require("nuntio.lsp").setup()
+  View.refresh_keymaps()
 end
 
 --- Get document lines from current buffer
@@ -82,7 +84,7 @@ function M.run()
     local lines = vim.api.nvim_buf_get_lines(bufnr, start_lnum - 1, end_lnum, false)
     local blocks, doc_vars = Document.parse_document(lines)
     if #blocks == 0 then
-      vim.notify("nuntio: no valid request found in selection", vim.log.levels.WARN)
+      vim.notify("Nuntio: no valid request found in selection.", vim.log.levels.WARN)
       return
     end
     -- Offset line numbers
@@ -100,17 +102,17 @@ function M.run()
   local blocks, doc_vars, shared_block, plans = parse_current(bufnr)
 
   if plan_at_line(plans, lnum) then
-    vim.notify("nuntio: this is a load scenario block; run it with :Nuntio load", vim.log.levels.INFO)
+    vim.notify("Nuntio: this is a load scenario block; run it with :Nuntio load.", vim.log.levels.INFO)
     return
   end
 
   local target_block = Document.get_block_at_line(blocks, lnum)
   if not target_block then
     if shared_block and lnum >= shared_block.start_line and lnum <= shared_block.end_line then
-      vim.notify("nuntio: '### Shared' is a configuration block; its headers and variables are automatically applied to all requests in this file", vim.log.levels.INFO)
+      vim.notify("Nuntio: '### Shared' is a configuration block; its headers and variables apply to all requests in this file.", vim.log.levels.INFO)
       return
     end
-    vim.notify("nuntio: no request found at cursor", vim.log.levels.WARN)
+    vim.notify("Nuntio: no request found at cursor.", vim.log.levels.WARN)
     return
   end
 
@@ -125,12 +127,12 @@ function M.run_all()
 
   local blocks, doc_vars, shared_block = parse_current(bufnr)
   if #blocks == 0 then
-    vim.notify("nuntio: no requests found in buffer", vim.log.levels.WARN)
+    vim.notify("Nuntio: no requests found in buffer.", vim.log.levels.WARN)
     return
   end
 
   Runner.run_queue(blocks, doc_vars, bufnr, buffer_dir, shared_block, function()
-    vim.notify("nuntio: finished running all requests", vim.log.levels.INFO)
+    vim.notify("Nuntio: finished running all requests.", vim.log.levels.INFO)
   end)
 end
 
@@ -138,11 +140,60 @@ end
 function M.replay()
   local last = Store.last_request
   if not last then
-    vim.notify("nuntio: no previous request to replay", vim.log.levels.WARN)
+    vim.notify("Nuntio: no previous request to replay.", vim.log.levels.WARN)
     return
   end
 
-  Runner.run_block(last.block, last.doc_vars, last.bufnr, last.buffer_dir, last.shared_block)
+  Runner.run_block(last.block, last.doc_vars, last.bufnr, last.buffer_dir, last.shared_block, nil, last.all_blocks)
+end
+
+--- Open the selected response window without executing any HTTP request
+---@param opts? { focus?: boolean }
+function M.open(opts)
+  return View.open(opts)
+end
+
+--- Close the response window without losing state
+function M.close()
+  View.close()
+end
+
+--- Toggle response window visibility without losing state
+function M.toggle()
+  View.toggle()
+end
+
+--- Focus the response window, opening it if closed
+function M.focus()
+  return View.focus()
+end
+
+--- Show the latest response associated with the request under cursor (no HTTP execution)
+function M.response()
+  return View.show_request_response()
+end
+
+--- Show the latest executed response (no HTTP execution)
+function M.last()
+  return View.show_last()
+end
+
+--- Select or switch the active response view tab
+---@param name? string
+function M.view(name)
+  View.set_view(name)
+end
+
+--- Display contextual help for the current buffer
+---@param context? "response"|"load"|"http"
+function M.help(context)
+  require("nuntio.ui.help").open(context)
+end
+
+--- Deprecated compatibility alias: opens latest if closed, toggles body/headers if open.
+--- Prefer `:Nuntio toggle` and `:Nuntio view`.
+function M.toggle_view()
+  View.toggle_view()
 end
 
 --- Inspect / preview resolved request at cursor
@@ -155,7 +206,7 @@ function M.inspect()
   local blocks, doc_vars, shared_block = parse_current(bufnr)
   local block = Document.get_block_at_line(blocks, lnum)
   if not block then
-    vim.notify("nuntio: no request found at cursor", vim.log.levels.WARN)
+    vim.notify("Nuntio: no request found at cursor.", vim.log.levels.WARN)
     return
   end
 
@@ -163,7 +214,8 @@ function M.inspect()
   local curl_str = CurlImport.to_curl_string(resolved)
 
   local lines = {}
-  table.insert(lines, "─── Resolved Request Preview ────────────────────────────────")
+  table.insert(lines, "Resolved Request Preview")
+  table.insert(lines, "")
   table.insert(lines, string.format("%s %s %s", resolved.method, resolved.url, resolved.http_version or "HTTP/1.1"))
   for k, v in pairs(resolved.headers) do
     table.insert(lines, string.format("%s: %s", k, v))
@@ -175,7 +227,8 @@ function M.inspect()
     end
   end
   table.insert(lines, "")
-  table.insert(lines, "─── Equivalent cURL Command ──────────────────────────────────")
+  table.insert(lines, "Equivalent cURL Command")
+  table.insert(lines, "")
   table.insert(lines, curl_str)
 
   local float_buf = vim.api.nvim_create_buf(false, true)
@@ -195,8 +248,8 @@ function M.inspect()
     title = " Request Inspection ",
     title_pos = "center",
   })
-  vim.keymap.set("n", "q", function() pcall(vim.api.nvim_win_close, win, true) end, { buffer = float_buf, silent = true })
-  vim.keymap.set("n", "<Esc>", function() pcall(vim.api.nvim_win_close, win, true) end, { buffer = float_buf, silent = true })
+  vim.keymap.set("n", "q", function() pcall(vim.api.nvim_win_close, win, true) end, { buffer = float_buf, silent = true, desc = "Nuntio: Close preview" })
+  vim.keymap.set("n", "<Esc>", function() pcall(vim.api.nvim_win_close, win, true) end, { buffer = float_buf, silent = true, desc = "Nuntio: Close preview" })
 end
 
 --- Copy request at cursor as curl command
@@ -209,7 +262,7 @@ function M.copy_as_curl()
   local blocks, doc_vars, shared_block = parse_current(bufnr)
   local block = Document.get_block_at_line(blocks, lnum)
   if not block then
-    vim.notify("nuntio: no request found at cursor", vim.log.levels.WARN)
+    vim.notify("Nuntio: no request found at cursor.", vim.log.levels.WARN)
     return
   end
 
@@ -217,7 +270,7 @@ function M.copy_as_curl()
   local curl_str = CurlImport.to_curl_string(resolved)
   vim.fn.setreg("+", curl_str)
   vim.fn.setreg('"', curl_str)
-  vim.notify("Copied as cURL command to clipboard!", vim.log.levels.INFO)
+  vim.notify("Nuntio: copied request as cURL command.", vim.log.levels.INFO)
 end
 
 --- Load test the request at cursor
@@ -232,7 +285,7 @@ function M.load(...)
   local blocks, doc_vars, shared_block, plans = parse_current(bufnr)
   local block = plan_at_line(plans, lnum) or Document.get_block_at_line(blocks, lnum)
   if not block then
-    vim.notify("nuntio: no request found at cursor", vim.log.levels.WARN)
+    vim.notify("Nuntio: no request found at cursor.", vim.log.levels.WARN)
     return
   end
 
@@ -254,7 +307,7 @@ function M.cancel()
     return
   end
   require("nuntio.transport.curl").cancel_all()
-  vim.notify("nuntio: cancelled in-flight requests", vim.log.levels.INFO)
+  vim.notify("Nuntio: cancelled in-flight requests.", vim.log.levels.INFO)
 end
 
 --- Convert clipboard or input curl command into .http and insert at cursor
@@ -270,14 +323,14 @@ function M.from_curl()
   if not input or input == "" then return end
   local http_text = CurlImport.to_http(input)
   if http_text == "" then
-    vim.notify("nuntio: could not parse curl command", vim.log.levels.ERROR)
+    vim.notify("Nuntio: could not parse curl command.", vim.log.levels.ERROR)
     return
   end
 
   local lines = Utils.split_lines(http_text)
   local row = vim.api.nvim_win_get_cursor(0)[1]
   vim.api.nvim_buf_set_lines(0, row, row, false, lines)
-  vim.notify("Inserted HTTP request from cURL!", vim.log.levels.INFO)
+  vim.notify("Nuntio: inserted HTTP request from cURL.", vim.log.levels.INFO)
 end
 
 --- Select environment
@@ -303,7 +356,7 @@ function M.jump_next()
       return
     end
   end
-  vim.notify("nuntio: no next request", vim.log.levels.INFO)
+  vim.notify("Nuntio: no next request.", vim.log.levels.INFO)
 end
 
 --- Jump to previous request block
@@ -321,7 +374,7 @@ function M.jump_prev()
   if prev then
     vim.api.nvim_win_set_cursor(0, { prev.start_line, 0 })
   else
-    vim.notify("nuntio: no previous request", vim.log.levels.INFO)
+    vim.notify("Nuntio: no previous request.", vim.log.levels.INFO)
   end
 end
 
@@ -362,35 +415,28 @@ end
 ---@param bufnr? integer
 ---@return string
 function M.get_selected_env(bufnr)
-  return Store.get_selected_env(bufnr or 0)
+  return Env.get_current_env(bufnr or vim.api.nvim_get_current_buf())
 end
 
---- Toggle / close response window
-function M.close()
-  View.close()
-end
-
---- Toggle view between headers and body
-function M.toggle_view()
-  View.toggle_view()
-end
-
---- Open interactive history picker
-function M.history()
+--- Open interactive history picker ("all" default, or "request")
+---@param scope? string
+function M.history(scope)
   local History = require("nuntio.ui.history")
-  History.open()
+  History.open(scope)
 end
 
---- Diff current response against previous
-function M.history_diff()
+--- Diff selected response against previous
+function M.diff()
   local History = require("nuntio.ui.history")
   History.diff_previous()
 end
 
---- Clear response history
+M.history_diff = M.diff
+
+--- Clear response history and reset selection
 function M.clear_history()
   Store.clear_history()
-  vim.notify("nuntio: cleared response history", vim.log.levels.INFO)
+  vim.notify("Nuntio: cleared response history.", vim.log.levels.INFO)
 end
 
 --- Open interactive Live Filter (JQ / JSONPath) for active response
@@ -411,7 +457,6 @@ function M.format(bufnr)
   local edits = Formatter.format_document(bufnr)
   if edits and #edits > 0 then
     local new_lines = vim.split(edits[1].newText, "\n")
-    -- pop trailing empty element if split created one
     if #new_lines > 0 and new_lines[#new_lines] == "" then
       table.remove(new_lines, #new_lines)
     end

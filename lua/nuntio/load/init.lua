@@ -244,7 +244,7 @@ local function refresh(state)
   end
   if not state.finished then
     local meta = report_meta(state)
-    Inlay.set_text(state.bufnr, state.icon_line, string.format(" %s %s", Config.get().icons.loading or "⏳", meta.progress), "Comment")
+    Inlay.set_text(state.bufnr, state.icon_line, string.format(" %s %s", Config.get().icons.loading or "…", meta.progress), "Comment")
   end
 end
 

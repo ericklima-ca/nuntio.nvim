@@ -263,7 +263,7 @@ describe("In-Process LSP Document Symbols", function()
     assert_equal(symbols[1].children[1].name, "@var1")
 
     -- Shared block
-    assert_equal(symbols[2].name, "󰒘 Shared Defaults")
+    assert_equal(symbols[2].name, "Shared Defaults")
 
     -- Request block
     assert_true(symbols[3].name:find("POST auth") ~= nil, "should symbol POST auth")

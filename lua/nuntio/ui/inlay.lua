@@ -1,97 +1,138 @@
 local Config = require("nuntio.config")
+local Format = require("nuntio.ui.format")
+local Highlights = require("nuntio.ui.highlights")
 
 local M = {}
 
 local ns_id = vim.api.nvim_create_namespace("nuntio_inlay")
 
+--- Check whether inline execution status is enabled
+---@return boolean
+local function is_enabled()
+  local cfg = Config.get()
+  if cfg.ui and cfg.ui.document and cfg.ui.document.execution_status == false then
+    return false
+  end
+  if cfg.inlay_icons == false then
+    return false
+  end
+  return true
+end
+
+--- Choose extmark position: right_align on `###` headings, eol elsewhere
+---@param bufnr integer
+---@param line_nr integer 1-based line number
+---@return "right_align"|"eol"
+local function virt_pos_for(bufnr, line_nr)
+  local line = vim.api.nvim_buf_get_lines(bufnr, line_nr - 1, line_nr, false)[1] or ""
+  if line:match("^%s*###") then
+    return "right_align"
+  end
+  return "eol"
+end
+
+--- Check if an inlay status extmark is currently placed on a 0-based line
+---@param bufnr integer
+---@param lnum_0 integer
+---@return boolean
+function M.has_status_on_line(bufnr, lnum_0)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
+  end
+  local marks = vim.api.nvim_buf_get_extmarks(bufnr, ns_id, { lnum_0, 0 }, { lnum_0, -1 }, {})
+  return #marks > 0
+end
+
 --- Set loading indicator on a buffer line
 ---@param bufnr integer
 ---@param line_nr integer 1-based line number
 function M.set_loading(bufnr, line_nr)
-  if not Config.get().inlay_icons or not vim.api.nvim_buf_is_valid(bufnr) then
+  if not is_enabled() or not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
   pcall(vim.api.nvim_buf_clear_namespace, bufnr, ns_id, line_nr - 1, line_nr)
 
-  local icon = Config.get().icons.loading or "⏳"
+  local sym = Format.symbol("loading")
   pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, line_nr - 1, 0, {
-    virt_text = { { " " .. icon .. " Sending...", "Comment" } },
-    virt_text_pos = "eol",
+    virt_text = { { " " .. sym .. " sending", "NuntioInlayLoading" } },
+    virt_text_pos = virt_pos_for(bufnr, line_nr),
     hl_mode = "combine",
   })
 end
 
---- Set completed / done indicator
+--- Set completed indicator with distinct semantic colors for HTTP status vs assertions.
+--- Example: `200 · 42ms` or `404 · 2.60s · ✔ 1/1`
 ---@param bufnr integer
 ---@param line_nr integer 1-based line number
 ---@param status number HTTP status code
 ---@param duration_ms number Duration in milliseconds
 ---@param assertions? NuntioAssertionSummary
 function M.set_done(bufnr, line_nr, status, duration_ms, assertions)
-  if not Config.get().inlay_icons or not vim.api.nvim_buf_is_valid(bufnr) then
+  if not is_enabled() or not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
   pcall(vim.api.nvim_buf_clear_namespace, bufnr, ns_id, line_nr - 1, line_nr)
 
-  local has_assertions = assertions and assertions.total > 0
-  local icon = Config.get().icons.done or "✔"
-  local hl = "String"
-  -- With assertions, they decide pass/fail rather than the status code
-  if (has_assertions and assertions.failed > 0) or (not has_assertions and status >= 400) then
-    icon = Config.get().icons.error or "✘"
-    hl = "ErrorMsg"
+  local sep = Format.symbol("sep")
+  local status_hl = Highlights.get_status_hl(status)
+  local s_icon = Format.status_icon(status)
+  local time_str = Format.metric_prefix("duration") .. Format.format_duration(duration_ms)
+
+  local chunks = {
+    { " " .. s_icon .. tostring(status), status_hl },
+    { sep .. time_str, "NuntioInlayMeta" },
+  }
+
+  if assertions and assertions.total > 0 then
+    local ok = assertions.failed == 0
+    local sym = ok and Format.symbol("ok") or Format.symbol("fail")
+    local assert_hl = ok and "NuntioAssertPass" or "NuntioAssertFail"
+    table.insert(chunks, { sep, "NuntioInlayMeta" })
+    table.insert(chunks, { string.format("%s %d/%d", sym, assertions.passed, assertions.total), assert_hl })
   end
 
-  local time_str
-  if duration_ms < 1000 then
-    time_str = string.format("%.0fms", duration_ms)
-  else
-    time_str = string.format("%.2fs", duration_ms / 1000)
-  end
-
-  local label = string.format(" %s %d (%s)", icon, status, time_str)
-  if has_assertions then
-    label = label .. string.format(" · %d/%d passed", assertions.passed, assertions.total)
-  end
   pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, line_nr - 1, 0, {
-    virt_text = { { label, hl } },
-    virt_text_pos = "eol",
+    virt_text = chunks,
+    virt_text_pos = virt_pos_for(bufnr, line_nr),
     hl_mode = "combine",
   })
 end
 
---- Set error indicator
+--- Set transport error indicator (distinct from HTTP 4xx/5xx responses)
 ---@param bufnr integer
 ---@param line_nr integer 1-based line number
 ---@param err_msg string
 function M.set_error(bufnr, line_nr, err_msg)
-  if not Config.get().inlay_icons or not vim.api.nvim_buf_is_valid(bufnr) then
+  if not is_enabled() or not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
   pcall(vim.api.nvim_buf_clear_namespace, bufnr, ns_id, line_nr - 1, line_nr)
 
-  local icon = Config.get().icons.error or "✘"
-  local label = string.format(" %s %s", icon, err_msg:sub(1, 40))
+  local sym = Format.symbol("fail")
+  local short_err = Format.truncate_display((err_msg or "request failed"):gsub("\n.*", ""), 38)
   pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, line_nr - 1, 0, {
-    virt_text = { { label, "ErrorMsg" } },
-    virt_text_pos = "eol",
+    virt_text = {
+      { " " .. sym .. " ", "NuntioStatusError" },
+      { short_err, "NuntioStatusError" },
+    },
+    virt_text_pos = virt_pos_for(bufnr, line_nr),
     hl_mode = "combine",
   })
 end
 
---- Set an arbitrary label on a request line (load test progress and summary)
+--- Set an arbitrary label on a request line (used for load test progress and summary)
 ---@param bufnr integer
 ---@param line_nr integer 1-based line number
 ---@param text string
 ---@param hl string
 function M.set_text(bufnr, line_nr, text, hl)
-  if not Config.get().inlay_icons or not vim.api.nvim_buf_is_valid(bufnr) then
+  if not is_enabled() or not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
   pcall(vim.api.nvim_buf_clear_namespace, bufnr, ns_id, line_nr - 1, line_nr)
   pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, line_nr - 1, 0, {
     virt_text = { { text, hl } },
-    virt_text_pos = "eol",
+    virt_text_pos = virt_pos_for(bufnr, line_nr),
     hl_mode = "combine",
   })
 end
@@ -99,7 +140,7 @@ end
 --- Clear inlays in a buffer
 ---@param bufnr integer
 function M.clear(bufnr)
-  if vim.api.nvim_buf_is_valid(bufnr) then
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
     pcall(vim.api.nvim_buf_clear_namespace, bufnr, ns_id, 0, -1)
   end
 end

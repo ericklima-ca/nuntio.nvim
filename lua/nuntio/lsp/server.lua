@@ -50,6 +50,7 @@ function M.create_server()
               "nuntio.run_all",
               "nuntio.copy_curl",
               "nuntio.inspect",
+              "nuntio.response",
               "nuntio.select_env",
               "nuntio.cookies",
               "nuntio.history",

@@ -54,12 +54,12 @@ function M.format(report, meta)
   local lines = {}
   local function add(s) table.insert(lines, s) end
 
-  add(" 󰓅 Load test · " .. meta.title)
+  add(" Load test · " .. meta.title)
   add(" " .. string.rep("═", 78))
 
   local state_line
   if meta.state == "running" then
-    state_line = string.format("  ⏳ running %s · %s elapsed", meta.progress or "", fmt_secs(report.elapsed_ms))
+    state_line = string.format("  … running %s · %s elapsed", meta.progress or "", fmt_secs(report.elapsed_ms))
   elseif meta.state == "cancelled" then
     state_line = string.format("  ✘ cancelled after %s", fmt_secs(report.elapsed_ms))
   else
@@ -163,10 +163,11 @@ end
 ---@param report NuntioLoadReport
 ---@return string
 function M.short(report)
+  local Format = require("nuntio.ui.format")
   local p95 = report.latency and report.latency.p95
   local s = string.format("%.0f rps · %d/%d ok", report.rps, report.succeeded, report.total)
   if p95 then
-    s = s .. string.format(" · p95 %.0fms", p95)
+    s = s .. " · p95 " .. Format.format_duration(p95)
   end
   return s
 end

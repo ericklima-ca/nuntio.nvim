@@ -1,6 +1,7 @@
 local M = {}
 
 local ns_id = nil
+local autocmd_registered = false
 
 --- Get or create the nuntio highlight namespace
 ---@return integer
@@ -11,49 +12,95 @@ function M.get_namespace()
   return ns_id
 end
 
---- Initialize all highlight groups for nuntio
-function M.setup()
-  local set_hl = function(name, opts)
-    opts.default = true -- Allow user / colorscheme to override
+--- Define colorscheme-compatible semantic highlight groups using native Neovim links.
+--- All groups use `default = true` so user and colorscheme overrides are always preserved.
+local function apply_highlights()
+  local function set_hl(name, opts)
+    opts.default = true
     vim.api.nvim_set_hl(0, name, opts)
   end
 
-  -- Method Badges (Bold + Distinct Colors)
-  set_hl("NuntioMethodGet", { fg = "#10b981", bold = true })
-  set_hl("NuntioMethodPost", { fg = "#3b82f6", bold = true })
-  set_hl("NuntioMethodPut", { fg = "#f59e0b", bold = true })
-  set_hl("NuntioMethodPatch", { fg = "#8b5cf6", bold = true })
-  set_hl("NuntioMethodDelete", { fg = "#ef4444", bold = true })
-  set_hl("NuntioMethodHead", { fg = "#06b6d4", bold = true })
-  set_hl("NuntioMethodOptions", { fg = "#14b8a6", bold = true })
+  -- HTTP Methods (semantic links, compatible with dark/light/transparent themes)
+  set_hl("NuntioMethodGet", { link = "DiagnosticOk" })
+  set_hl("NuntioMethodPost", { link = "Function" })
+  set_hl("NuntioMethodPut", { link = "DiagnosticWarn" })
+  set_hl("NuntioMethodPatch", { link = "Special" })
+  set_hl("NuntioMethodDelete", { link = "DiagnosticError" })
+  set_hl("NuntioMethodHead", { link = "DiagnosticInfo" })
+  set_hl("NuntioMethodOptions", { link = "Type" })
 
-  -- Status Code Badges
-  set_hl("NuntioStatus2xx", { fg = "#10b981", bold = true })
-  set_hl("NuntioStatus3xx", { fg = "#38bdf8", bold = true })
-  set_hl("NuntioStatus4xx", { fg = "#f59e0b", bold = true })
-  set_hl("NuntioStatus5xx", { fg = "#ef4444", bold = true })
+  -- HTTP Status Classes (distinct from assertion outcomes)
+  set_hl("NuntioStatus1xx", { link = "DiagnosticInfo" })
+  set_hl("NuntioStatus2xx", { link = "DiagnosticOk" })
+  set_hl("NuntioStatus3xx", { link = "DiagnosticInfo" })
+  set_hl("NuntioStatus4xx", { link = "DiagnosticWarn" })
+  set_hl("NuntioStatus5xx", { link = "DiagnosticError" })
+  set_hl("NuntioStatusError", { link = "DiagnosticError" })
+
+  -- Assertion Outcomes (explicitly separated from HTTP status classes)
+  set_hl("NuntioAssertPass", { link = "DiagnosticOk" })
+  set_hl("NuntioAssertFail", { link = "DiagnosticError" })
 
   -- Latency & Metrics
-  set_hl("NuntioLatencyFast", { fg = "#10b981", bold = true })
-  set_hl("NuntioLatencyMed", { fg = "#f59e0b", bold = true })
-  set_hl("NuntioLatencySlow", { fg = "#ef4444", bold = true })
+  set_hl("NuntioLatencyFast", { link = "DiagnosticOk" })
+  set_hl("NuntioLatencyMed", { link = "DiagnosticWarn" })
+  set_hl("NuntioLatencySlow", { link = "DiagnosticError" })
 
-  -- Header Banner & Dividers
-  set_hl("NuntioBannerUrl", { fg = "#7dcfff", underline = false })
-  set_hl("NuntioBannerDivider", { fg = "#3b4261" })
-  set_hl("NuntioBannerDoubleDivider", { fg = "#565f89" })
-  set_hl("NuntioDivider", { fg = "#414868" })
-  set_hl("NuntioDividerText", { fg = "#7aa2f7", bold = true })
-  set_hl("NuntioDividerIcon", { fg = "#e0af68" })
-  set_hl("NuntioRunHint", { fg = "#565f89", italic = true })
-  set_hl("NuntioBadge", { fg = "#c0caf5", bg = "#24283b", bold = true })
-  set_hl("NuntioBadgeGreen", { fg = "#10b981", bg = "#1a2e2b", bold = true })
-  set_hl("NuntioBadgeBlue", { fg = "#7aa2f7", bg = "#1e283d", bold = true })
-  set_hl("NuntioBadgePurple", { fg = "#bb9af7", bg = "#27203b", bold = true })
-  set_hl("NuntioBadgeAmber", { fg = "#e0af68", bg = "#2d261e", bold = true })
-  set_hl("NuntioBadgeRed", { fg = "#f7768e", bg = "#361f26", bold = true })
+  -- Response Window Chrome (Winbar, Header, Statusline)
+  set_hl("NuntioWinbar", { link = "WinBar" })
+  set_hl("NuntioWinbarActive", { link = "Title" })
+  set_hl("NuntioWinbarInactive", { link = "Comment" })
+  set_hl("NuntioWinbarSep", { link = "Comment" })
+  set_hl("NuntioWinbarMeta", { link = "Comment" })
+  set_hl("NuntioWinbarFilter", { link = "DiagnosticWarn" })
+  set_hl("NuntioWinbarKey", { link = "Identifier" })
+  set_hl("NuntioWinbarHint", { link = "Comment" })
+  set_hl("NuntioResponseTitle", { link = "Title" })
+  set_hl("NuntioResponseEndpoint", { link = "Comment" })
+  set_hl("NuntioResponseRule", { link = "FloatBorder" })
+  set_hl("NuntioResponseNotice", { link = "DiagnosticInfo" })
+  set_hl("NuntioStatusline", { link = "StatusLine" })
+  set_hl("NuntioStatuslineMuted", { link = "Comment" })
 
-  -- Headers & Metadata (Inherits active colorscheme colors; nocombine suppresses URL underline leak)
+  -- Document Decorations & Active/Displayed Indicators
+  local title_hl = vim.api.nvim_get_hl(0, { name = "Title", link = false })
+  local special_hl = vim.api.nvim_get_hl(0, { name = "Special", link = false })
+  local cl_hl = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
+
+  set_hl("NuntioBannerUrl", { link = "Comment" })
+  set_hl("NuntioBannerDivider", { link = "FloatBorder" })
+  set_hl("NuntioBannerDoubleDivider", { link = "FloatBorder" })
+  set_hl("NuntioDivider", { link = "NonText" })
+  if title_hl.fg then
+    set_hl("NuntioDividerText", { fg = title_hl.fg, bg = cl_hl.bg, bold = true, nocombine = true })
+  else
+    set_hl("NuntioDividerText", { link = "Title" })
+  end
+  if special_hl.fg then
+    set_hl("NuntioDividerIcon", { fg = special_hl.fg, bg = cl_hl.bg, bold = true, nocombine = true })
+  else
+    set_hl("NuntioDividerIcon", { link = "Special" })
+  end
+  if cl_hl.bg then
+    set_hl("NuntioSectionLine", { bg = cl_hl.bg })
+  else
+    set_hl("NuntioSectionLine", {})
+  end
+  set_hl("NuntioRunHint", { link = "Comment" })
+  set_hl("NuntioActiveRequest", { link = "Title" })
+  set_hl("NuntioDisplayedRequest", { link = "DiagnosticInfo" })
+  set_hl("NuntioInlayLoading", { link = "Comment" })
+  set_hl("NuntioInlayMeta", { link = "Comment" })
+
+  -- Semantic Badges (no hardcoded dark backgrounds)
+  set_hl("NuntioBadge", { link = "Comment" })
+  set_hl("NuntioBadgeGreen", { link = "DiagnosticOk" })
+  set_hl("NuntioBadgeBlue", { link = "DiagnosticInfo" })
+  set_hl("NuntioBadgePurple", { link = "Special" })
+  set_hl("NuntioBadgeAmber", { link = "DiagnosticWarn" })
+  set_hl("NuntioBadgeRed", { link = "DiagnosticError" })
+
+  -- Headers & Syntax Fixes (inherit active colorscheme colors; nocombine prevents underline leaks)
   local c_hl = vim.api.nvim_get_hl(0, { name = "@constant", link = false })
   if not c_hl.fg then
     c_hl = vim.api.nvim_get_hl(0, { name = "Constant", link = false })
@@ -67,38 +114,74 @@ function M.setup()
     d_hl = vim.api.nvim_get_hl(0, { name = "Delimiter", link = false })
   end
 
-  set_hl("NuntioHeaderKey", { fg = c_hl.fg or "#ff9e64", bold = c_hl.bold, nocombine = true })
-  set_hl("NuntioHeaderVal", { fg = s_hl.fg or "#9ece6a", nocombine = true })
-  set_hl("NuntioHeaderDelim", { fg = d_hl.fg or "#89ddff", nocombine = true })
-  set_hl("NuntioDocVar", { fg = "#bb9af7", bold = true })
-  set_hl("NuntioMetadataTag", { fg = "#f7768e", bold = true })
-  set_hl("NuntioVariable", { fg = "#e0af68", italic = true })
-  set_hl("NuntioUrl", { fg = "#7dcfff", underline = true })
-  set_hl("NuntioOperator", { fg = "#89ddff", bold = true })
+  if c_hl.fg then
+    set_hl("NuntioHeaderKey", { fg = c_hl.fg, bold = c_hl.bold, nocombine = true })
+  else
+    set_hl("NuntioHeaderKey", { link = "Constant" })
+  end
+  if s_hl.fg then
+    set_hl("NuntioHeaderVal", { fg = s_hl.fg, nocombine = true })
+  else
+    set_hl("NuntioHeaderVal", { link = "String" })
+  end
+  if d_hl.fg then
+    set_hl("NuntioHeaderDelim", { fg = d_hl.fg, nocombine = true })
+  else
+    set_hl("NuntioHeaderDelim", { link = "Delimiter" })
+  end
+
+  set_hl("NuntioDocVar", { link = "Identifier" })
+  set_hl("NuntioMetadataTag", { link = "SpecialComment" })
+  set_hl("NuntioVariable", { link = "Special" })
+  set_hl("NuntioUrl", { link = "Underlined" })
+  set_hl("NuntioOperator", { link = "Operator" })
 
   -- Shared Configuration Block
-  set_hl("NuntioSharedDelimiter", { fg = "#bb9af7", bold = true })
-  set_hl("NuntioSharedKeyword", { fg = "#f7768e", bold = true, underline = true })
-  set_hl("NuntioSharedBadge", { fg = "#bb9af7", bg = "#27203b", bold = true })
-  set_hl("NuntioSharedIcon", { fg = "#bb9af7", bold = true })
+  if special_hl.fg then
+    set_hl("NuntioSharedDelimiter", { fg = special_hl.fg, bg = cl_hl.bg, bold = true, nocombine = true })
+  else
+    set_hl("NuntioSharedDelimiter", { link = "Special" })
+  end
+  local info_hl = vim.api.nvim_get_hl(0, { name = "DiagnosticInfo", link = false })
+  if info_hl.fg then
+    set_hl("NuntioSharedKeyword", { fg = info_hl.fg, bg = cl_hl.bg, bold = true, nocombine = true })
+  else
+    set_hl("NuntioSharedKeyword", { link = "DiagnosticInfo" })
+  end
+  set_hl("NuntioSharedBadge", { link = "Comment" })
+  set_hl("NuntioSharedIcon", { link = "Special" })
 
   -- Chain & Execution Graph
-  set_hl("NuntioChainNode", { fg = "#bb9af7", bold = true })
-  set_hl("NuntioChainEdge", { fg = "#565f89" })
-  set_hl("NuntioChainArrow", { fg = "#7dcfff", bold = true })
-  set_hl("NuntioChainVar", { fg = "#7dcfff" })
-  set_hl("NuntioChainVal", { fg = "#9ece6a" })
-  set_hl("NuntioChainSummary", { fg = "#e0af68", bold = true })
+  set_hl("NuntioChainNode", { link = "Title" })
+  set_hl("NuntioChainEdge", { link = "Comment" })
+  set_hl("NuntioChainArrow", { link = "DiagnosticInfo" })
+  set_hl("NuntioChainVar", { link = "Identifier" })
+  set_hl("NuntioChainVal", { link = "String" })
+  set_hl("NuntioChainSummary", { link = "Title" })
 
-  -- Winbar
-  set_hl("NuntioWinbarActive", { fg = "#ffffff", bg = "#3b4261", bold = true })
-  set_hl("NuntioWinbarInactive", { fg = "#7aa2f7", bg = "#1f2335" })
-  set_hl("NuntioWinbarKey", { fg = "#e0af68", bold = true })
-  set_hl("NuntioWinbarHint", { fg = "#565f89" })
+  -- Pickers & Help
+  set_hl("NuntioPickerSelected", { link = "Title" })
+  set_hl("NuntioPickerMatch", { link = "Search" })
+  set_hl("NuntioHelpTitle", { link = "Title" })
+  set_hl("NuntioHelpSection", { link = "Identifier" })
+  set_hl("NuntioHelpKey", { link = "Special" })
+  set_hl("NuntioHelpDesc", { link = "Normal" })
+end
 
-  -- Pickers & Request Search
-  set_hl("NuntioPickerSelected", { fg = "#7aa2f7", bold = true })
-  set_hl("NuntioPickerMatch", { fg = "#e0af68", bold = true })
+--- Initialize all highlight groups and keep them synced across colorscheme changes
+function M.setup()
+  apply_highlights()
+
+  if not autocmd_registered then
+    autocmd_registered = true
+    local group = vim.api.nvim_create_augroup("NuntioHighlights", { clear = true })
+    vim.api.nvim_create_autocmd("ColorScheme", {
+      group = group,
+      callback = function()
+        apply_highlights()
+      end,
+    })
+  end
 end
 
 --- Get method highlight group
@@ -117,12 +200,14 @@ function M.get_method_hl(method)
   return "NuntioMethodPost"
 end
 
---- Get status highlight group
+--- Get HTTP status highlight group (separate from assertion outcomes)
 ---@param status number
 ---@return string
 function M.get_status_hl(status)
   status = tonumber(status) or 0
-  if status >= 200 and status < 300 then
+  if status >= 100 and status < 200 then
+    return "NuntioStatus1xx"
+  elseif status >= 200 and status < 300 then
     return "NuntioStatus2xx"
   elseif status >= 300 and status < 400 then
     return "NuntioStatus3xx"
@@ -131,7 +216,7 @@ function M.get_status_hl(status)
   elseif status >= 500 then
     return "NuntioStatus5xx"
   end
-  return "Comment"
+  return "NuntioStatusError"
 end
 
 --- Get latency highlight group

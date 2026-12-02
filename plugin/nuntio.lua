@@ -11,6 +11,18 @@ local subcommands = {
   run = function() require("nuntio").run() end,
   run_all = function() require("nuntio").run_all() end,
   replay = function() require("nuntio").replay() end,
+  open = function() require("nuntio").open() end,
+  close = function() require("nuntio").close() end,
+  toggle = function() require("nuntio").toggle() end,
+  focus = function() require("nuntio").focus() end,
+  response = function() require("nuntio").response() end,
+  last = function() require("nuntio").last() end,
+  view = function(name) require("nuntio").view(name) end,
+  history = function(scope) require("nuntio").history(scope) end,
+  diff = function() require("nuntio").diff() end,
+  filter = function() require("nuntio").filter() end,
+  filter_clear = function() require("nuntio").filter_clear() end,
+  help = function(ctx) require("nuntio").help(ctx) end,
   inspect = function() require("nuntio").inspect() end,
   curl = function() require("nuntio").copy_as_curl() end,
   from_curl = function() require("nuntio").from_curl() end,
@@ -20,18 +32,34 @@ local subcommands = {
   prev = function() require("nuntio").jump_prev() end,
   scratchpad = function() require("nuntio").scratchpad() end,
   cookies = function() require("nuntio").cookies() end,
-  history = function() require("nuntio.ui.history").open() end,
-  diff = function() require("nuntio.ui.history").diff_previous() end,
-  close = function() require("nuntio").close() end,
-  toggle_view = function() require("nuntio").toggle_view() end,
-  filter = function() require("nuntio").filter() end,
-  filter_clear = function() require("nuntio").filter_clear() end,
   format = function() require("nuntio").format() end,
   clear_history = function() require("nuntio").clear_history() end,
   lsp_restart = function() require("nuntio.lsp").restart() end,
   load = function(...) require("nuntio").load(...) end,
   cancel = function() require("nuntio").cancel() end,
+  -- Deprecated compatibility alias
+  toggle_view = function() require("nuntio").toggle_view() end,
 }
+
+local deprecated_subcommands = {
+  toggle_view = true,
+}
+
+--- Filter and sort completion candidates matching arglead
+---@param candidates string[]
+---@param arglead string
+---@return string[]
+local function filter_completions(candidates, arglead)
+  local prefix = (arglead or ""):lower()
+  local matched = {}
+  for _, c in ipairs(candidates) do
+    if prefix == "" or c:lower():sub(1, #prefix) == prefix then
+      table.insert(matched, c)
+    end
+  end
+  table.sort(matched)
+  return matched
+end
 
 vim.api.nvim_create_user_command("Nuntio", function(opts)
   local arg = opts.fargs[1] or "run"
@@ -43,18 +71,36 @@ vim.api.nvim_create_user_command("Nuntio", function(opts)
     end
     cmd(unpack(rest_args))
   else
-    vim.notify("nuntio: unknown subcommand: " .. arg, vim.log.levels.ERROR)
+    vim.notify("Nuntio: unknown subcommand '" .. arg .. "'. Run :Nuntio help for available commands.", vim.log.levels.ERROR)
   end
 end, {
   nargs = "*",
-  complete = function(_, line)
+  complete = function(arglead, line)
     local words = vim.split(vim.trim(line), "%s+")
-    if #words <= 1 or (#words == 2 and not line:match("%s$")) then
-      return vim.tbl_keys(subcommands)
-    elseif words[2] == "find" then
-      return { "buffer", "workspace" }
-    elseif words[2] == "load" then
-      return { "requests=", "concurrency=", "duration=", "timeout=" }
+    local trailing_space = line:match("%s$") ~= nil
+
+    if #words <= 1 or (#words == 2 and not trailing_space) then
+      local names = {}
+      for name in pairs(subcommands) do
+        if not deprecated_subcommands[name] or (arglead and arglead:match("^toggle_")) then
+          table.insert(names, name)
+        end
+      end
+      return filter_completions(names, arglead)
+    end
+
+    local sub = words[2]
+    if sub == "view" then
+      local avail = require("nuntio.ui.view").get_view_completion_names()
+      return filter_completions(avail, arglead)
+    elseif sub == "find" then
+      return filter_completions({ "buffer", "workspace" }, arglead)
+    elseif sub == "history" then
+      return filter_completions({ "all", "request" }, arglead)
+    elseif sub == "help" then
+      return filter_completions({ "response", "http", "load" }, arglead)
+    elseif sub == "load" then
+      return filter_completions({ "requests=", "iterations=", "concurrency=", "duration=", "timeout=" }, arglead)
     end
     return {}
   end,
