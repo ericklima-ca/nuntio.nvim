@@ -1,0 +1,48 @@
+README.md
+  h_e33e178e7fff6d 282-283
+doc/nuntio.txt
+  h_e33e178e7fff6d 223-224
+lua/lualine/components/nuntio.lua
+  h_e33e178e7fff6d 6,26
+lua/nuntio/init.lua
+  h_e33e178e7fff6d 235
+lua/nuntio/lsp/init.lua
+  h_e33e178e7fff6d 4,26,64-65,88-89
+lua/nuntio/lsp/server.lua
+  h_e33e178e7fff6d 36
+lua/nuntio/runner.lua
+  h_e33e178e7fff6d 231
+lua/nuntio/store.lua
+  h_e33e178e7fff6d 13
+lua/nuntio/transport/curl.lua
+  h_e33e178e7fff6d 14,66-67,69,74,77,104,106,119,121,328,344-347,371
+lua/nuntio/ui/dividers.lua
+  h_e33e178e7fff6d 8,331,387-390,406,475-476,481-483,518,552,554,565,580-581
+lua/nuntio/ui/filter.lua
+  h_e33e178e7fff6d 57-59
+lua/nuntio/ui/highlights.lua
+  h_e33e178e7fff6d 59,76,81,85-86,88,90,142,144,150
+lua/nuntio/ui/history.lua
+  h_e33e178e7fff6d 57,177
+lua/nuntio/ui/load_view.lua
+  h_e33e178e7fff6d 29
+lua/nuntio/ui/pickers.lua
+  h_e33e178e7fff6d 5,166,168,352,633,820
+lua/nuntio/ui/view.lua
+  h_e33e178e7fff6d 20-32,110,115-379,381-471,599-602,672-673,923,931,933-941,968-991,1096-1097,1113,1340,1345,1348-1351,1353,1355-1357,1362-1373,1377-1378,1380-1389,1391-1400,1433-1470,1479,1705
+lua/nuntio/utils.lua
+  h_e33e178e7fff6d 113-135,137-190,192-212,214-221,223-224,226-228,231-233,238,240-258,260-261
+tests/spec/ui_overhaul_spec.lua
+  h_e33e178e7fff6d 897,906-908,915-935,1025-1327
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "91533977c18c2c42ee04597f222622e5c00a1280",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
