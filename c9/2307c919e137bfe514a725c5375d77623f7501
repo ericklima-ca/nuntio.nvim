@@ -1,0 +1,16 @@
+lua/nuntio/test_gen.lua
+  h_e33e178e7fff6d 315-334,352-354,356,362,364-365,379-381,386-390,397,399-400
+tests/spec/test_gen_spec.lua
+  h_e33e178e7fff6d 13-20,22-28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c92307c919e137bfe514a725c5375d77623f7501",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
