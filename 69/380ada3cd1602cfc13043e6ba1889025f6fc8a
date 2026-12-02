@@ -1,0 +1,18 @@
+lua/nuntio/lsp/server.lua
+  h_e33e178e7fff6d 36
+lua/nuntio/ui/view.lua
+  h_e33e178e7fff6d 335-336,338,342-346
+tests/spec/ui_overhaul_spec.lua
+  h_e33e178e7fff6d 1218-1228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "69380ada3cd1602cfc13043e6ba1889025f6fc8a",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
