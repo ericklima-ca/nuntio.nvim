@@ -1215,6 +1215,17 @@ describe("UI Overhaul: Response Rendering, Lossless JSON, Mixed Highlighting & I
     assert_eq(vim.bo[buf].filetype, "nuntio_headers", "Headers view uses isolated nuntio_headers filetype")
     local hdr_marks = vim.api.nvim_buf_get_extmarks(buf, content_ns, 0, -1, { details = true })
     assert_true(#hdr_marks > 0, "Headers view receives semantic extmarks")
+    local found_proto_hl, found_status_hl = false, false
+    for _, m in ipairs(hdr_marks) do
+      local row, col, details = m[2], m[3], m[4]
+      if row == 0 and col == 0 and details.end_col == 6 and details.hl_group == "NuntioHelpSection" then
+        found_proto_hl = true
+      elseif row == 0 and col == 7 and details.hl_group == "NuntioStatus2xx" then
+        found_status_hl = true
+      end
+    end
+    assert_true(found_proto_hl, "Headers status line highlights HTTP/2 protocol at exact span")
+    assert_true(found_status_hl, "Headers status line highlights 200 status with NuntioStatus2xx (not NuntioStatusError)")
     View.switch_view("headers_body")
     assert_eq(vim.bo[buf].filetype, "nuntio_response", "All view uses isolated nuntio_response filetype")
 

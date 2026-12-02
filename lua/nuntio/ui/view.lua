@@ -332,21 +332,18 @@ local function apply_http_header_extmarks(buf, lines, start_row, end_row)
   for row = start_row, end_row do
     local line = lines[row + 1]
     if line and line ~= "" then
-      local proto_s, proto_e, code_str = line:find("^(HTTP/[%d%.]+)%s+(%d+)")
-      if proto_s then
+      local proto_s, proto_e, proto_str, code_str = line:find("^(HTTP/[%d%.]+)%s+(%d+)")
+      if proto_s and proto_str and code_str then
         pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, proto_s - 1, {
-          end_col = proto_e - #code_str - 1,
+          end_col = proto_s - 1 + #proto_str,
           hl_group = "NuntioHelpSection",
           priority = 125,
         })
-        local status_start = line:find("%d", proto_e - #code_str)
-        if status_start then
-          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, status_start - 1, {
-            end_col = #line,
-            hl_group = Highlights.get_status_hl(tonumber(code_str)),
-            priority = 125,
-          })
-        end
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, proto_e - #code_str, {
+          end_col = #line,
+          hl_group = Highlights.get_status_hl(tonumber(code_str)),
+          priority = 125,
+        })
       else
         local key = line:match("^([A-Za-z0-9_%-]+)%s*:")
         local colon_idx = key and line:find(":", 1, true)
