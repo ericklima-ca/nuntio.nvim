@@ -26,6 +26,7 @@ local function ensure_buffer()
     return M.bufnr
   end
   local buf = vim.api.nvim_create_buf(false, true)
+  vim.b[buf].nuntio_buffer_kind = "load"
   vim.api.nvim_set_option_value("buftype", "nofile", { buf = buf })
   vim.api.nvim_set_option_value("bufhidden", "hide", { buf = buf })
   vim.api.nvim_set_option_value("swapfile", false, { buf = buf })

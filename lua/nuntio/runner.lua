@@ -228,6 +228,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       url = resolved.url,
       status = raw_res.status,
       status_text = raw_res.status_text,
+      http_version = raw_res.http_version,
       headers = raw_res.headers,
       raw_headers = raw_res.raw_headers,
       cookies = raw_res.cookies,

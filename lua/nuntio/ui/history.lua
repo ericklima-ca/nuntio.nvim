@@ -54,8 +54,7 @@ end
 ---@return NuntioRequestRef|nil
 local function resolve_scope_request_ref()
   local bufnr = vim.api.nvim_get_current_buf()
-  local ft = vim.bo[bufnr].filetype
-  if ft == "http" or ft == "rest" then
+  if Utils.is_http_document(bufnr) then
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     local blocks = Document.parse_document(lines)
     local runnable = {}
@@ -175,10 +174,7 @@ end
 local function diff_lines_for(resp)
   local body = resp.body or ""
   if body ~= "" then
-    local ok, decoded = pcall(vim.json.decode, body)
-    if ok and type(decoded) == "table" then
-      body = Utils.json_encode(decoded, true)
-    end
+    body = Utils.format_json(body)
   end
   return Utils.split_lines(body)
 end

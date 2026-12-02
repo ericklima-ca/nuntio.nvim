@@ -232,6 +232,7 @@ function M.inspect()
   table.insert(lines, curl_str)
 
   local float_buf = vim.api.nvim_create_buf(false, true)
+  vim.b[float_buf].nuntio_buffer_kind = "inspect"
   vim.api.nvim_buf_set_lines(float_buf, 0, -1, false, lines)
   vim.api.nvim_set_option_value("filetype", "http", { buf = float_buf })
   vim.api.nvim_set_option_value("modifiable", false, { buf = float_buf })

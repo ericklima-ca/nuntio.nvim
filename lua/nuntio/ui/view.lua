@@ -17,6 +17,19 @@ local tests_ns = vim.api.nvim_create_namespace("nuntio_tests")
 local content_ns = vim.api.nvim_create_namespace("nuntio_view_content")
 local header_ns = vim.api.nvim_create_namespace("nuntio_response_header")
 
+--- Active embedded Tree-sitter highlighter & private LanguageTree per response buffer (for mixed-language All view)
+---@type table<integer, { tree: any, hl: any }>
+local embedded_ts = {}
+
+--- Filetypes eligible for embedded Tree-sitter / Vim syntax highlighting in the All view
+local EMBEDDED_BODY_LANGS = {
+  json = true,
+  xml = true,
+  html = true,
+  javascript = true,
+  css = true,
+}
+
 local resize_autocmd_registered = false
 local deprecated_toggle_warned = false
 
@@ -94,16 +107,368 @@ local function detect_filetype(headers, body)
   return "text"
 end
 
---- Format JSON body with 2 spaces indent (safely falls back to raw body on invalid JSON)
+--- Format JSON body losslessly (preserves key order, 64-bit integers, numeric forms, and escapes)
 ---@param body string
 ---@return string
 local function format_body(body)
   if not body or body == "" then return "" end
-  local ok, decoded = pcall(vim.json.decode, body)
-  if ok and type(decoded) == "table" then
-    return Utils.json_encode(decoded, true)
+  return Utils.format_json(body)
+end
+
+--- Detect the captured HTTP protocol version for a response without fabricating a default.
+---@param resp NuntioStoredResponse
+---@return string|nil
+local function detect_http_version(resp)
+  if not resp then return nil end
+  if resp.http_version and resp.http_version ~= "" then
+    return resp.http_version
   end
-  return body
+  if resp.raw_headers and resp.raw_headers ~= "" then
+    local last_proto = nil
+    for _, line in ipairs(Utils.split_lines(resp.raw_headers)) do
+      local proto = line:match("^%s*(HTTP/[%d%.]+)%s+%d+")
+      if proto then
+        last_proto = proto
+      end
+    end
+    if last_proto then
+      return last_proto
+    end
+  end
+  if resp.stats and resp.stats.http_version and resp.stats.http_version ~= "" and tostring(resp.stats.http_version) ~= "0" then
+    local hv = tostring(resp.stats.http_version)
+    return hv:match("^HTTP/") and hv or ("HTTP/" .. hv)
+  end
+  return nil
+end
+
+--- Extract final-response header lines (excluding HTTP status lines) from raw_headers or headers map.
+---@param resp NuntioStoredResponse
+---@return string[]
+local function extract_final_header_lines(resp)
+  local header_lines = {}
+  if resp.raw_headers and resp.raw_headers ~= "" then
+    local blocks = {}
+    local cur = {}
+    for _, raw_line in ipairs(Utils.split_lines(resp.raw_headers)) do
+      local trimmed = Utils.trim(raw_line)
+      if trimmed == "" then
+        if #cur > 0 then
+          table.insert(blocks, cur)
+          cur = {}
+        end
+      else
+        table.insert(cur, raw_line)
+      end
+    end
+    if #cur > 0 then
+      table.insert(blocks, cur)
+    end
+
+    local last_block = blocks[#blocks] or {}
+    for _, line in ipairs(last_block) do
+      if not line:match("^%s*HTTP/[%d%.]+") then
+        table.insert(header_lines, line)
+      end
+    end
+  end
+
+  if #header_lines == 0 and resp.headers and next(resp.headers) ~= nil then
+    local seen = {}
+    local entries = {}
+    for k, v in pairs(resp.headers) do
+      local low = k:lower()
+      -- Prefer original-cased header names over duplicate lowercase keys
+      if not seen[low] or k ~= low then
+        seen[low] = { key = k, val = tostring(v) }
+      end
+    end
+    for _, item in pairs(seen) do
+      table.insert(entries, item)
+    end
+    table.sort(entries, function(a, b) return a.key:lower() < b.key:lower() end)
+    for _, item in ipairs(entries) do
+      table.insert(header_lines, string.format("%s: %s", item.key, item.val))
+    end
+  end
+
+  return header_lines
+end
+
+---@class NuntioPreparedBody
+---@field lines string[]
+---@field filetype string
+---@field notice string|nil
+---@field is_binary boolean
+---@field is_empty boolean
+---@field is_filtered boolean
+---@field label string
+
+--- Unified body renderer shared by both `Body` and `All` views.
+--- Handles binary detection, empty/HEAD/204 responses, active JQ/JSONPath filters,
+--- max_size truncation, content-type detection, and lossless JSON formatting consistently.
+---@param resp NuntioStoredResponse
+---@param active_filter string
+---@param max_size integer
+---@return NuntioPreparedBody
+local function prepare_body(resp, active_filter, max_size)
+  local raw_body = resp.body or ""
+  local is_bin, bin_ct = Format.is_binary(raw_body, resp.headers)
+
+  if is_bin then
+    return {
+      lines = {
+        string.format("Binary response (%s, %s)", bin_ct or "application/octet-stream", Format.format_bytes(Format.response_size(resp))),
+        "",
+        "Binary payloads are not rendered as text.",
+        "Save to disk with `>>! ./output.bin` or press <Tab> to inspect headers.",
+      },
+      filetype = "text",
+      notice = nil,
+      is_binary = true,
+      is_empty = false,
+      is_filtered = false,
+      label = "BINARY",
+    }
+  end
+
+  if raw_body == "" then
+    local reason = resp.method == "HEAD"
+      and string.format("No response body (HEAD %s)", Format.format_status(resp, false))
+      or string.format("No response body (HTTP %s)", Format.format_status(resp, false))
+    return {
+      lines = {
+        reason,
+        "Switch to Headers with <Tab> or :Nuntio view headers.",
+      },
+      filetype = "text",
+      notice = nil,
+      is_binary = false,
+      is_empty = true,
+      is_filtered = false,
+      label = "EMPTY",
+    }
+  end
+
+  local notice = nil
+  if active_filter ~= "" then
+    local Filter = require("nuntio.ui.filter")
+    local ok, res = Filter.eval(raw_body, active_filter)
+    if ok then
+      local f_ft = detect_filetype({}, res)
+      local formatted = (f_ft == "json") and format_body(res) or res
+      local f_lines = Utils.split_lines(formatted)
+      if #f_lines == 0 then f_lines = { "" } end
+      return {
+        lines = f_lines,
+        filetype = f_ft,
+        notice = nil,
+        is_binary = false,
+        is_empty = false,
+        is_filtered = true,
+        label = f_ft:upper() .. " (FILTERED)",
+      }
+    else
+      notice = "Filter matched nothing: " .. active_filter
+    end
+  end
+
+  local body_ft = detect_filetype(resp.headers, raw_body)
+  local display_body = raw_body
+  if #display_body > max_size then
+    notice = string.format("Truncated: showing %s of %s (raw body preserved for copy/filter)",
+      Format.format_bytes(max_size), Format.format_bytes(#display_body))
+    display_body = display_body:sub(1, max_size)
+  elseif body_ft == "json" then
+    display_body = format_body(display_body)
+  end
+
+  local lines = Utils.split_lines(display_body)
+  if #lines == 0 then lines = { "" } end
+
+  return {
+    lines = lines,
+    filetype = body_ft,
+    notice = notice,
+    is_binary = false,
+    is_empty = false,
+    is_filtered = false,
+    label = body_ft:upper(),
+  }
+end
+
+--- Tear down any embedded Tree-sitter highlighter/LanguageTree and buffer-local syntax rules on `buf`.
+---@param buf integer
+local function clear_embedded_highlighting(buf)
+  local entry = embedded_ts[buf]
+  if entry then
+    pcall(function()
+      if entry.hl and entry.hl.destroy then
+        entry.hl:destroy()
+      end
+    end)
+    pcall(function()
+      if entry.tree and entry.tree.destroy then
+        entry.tree:destroy()
+      end
+    end)
+    embedded_ts[buf] = nil
+  end
+  if buf and vim.api.nvim_buf_is_valid(buf) then
+    pcall(vim.treesitter.stop, buf)
+    pcall(vim.api.nvim_buf_call, buf, function()
+      vim.cmd("silent! syntax clear")
+      vim.b.current_syntax = nil
+    end)
+  end
+end
+
+--- Apply semantic extmarks to HTTP status lines and `Key: Value` header lines.
+---@param buf integer
+---@param lines string[]
+---@param start_row integer 0-based inclusive
+---@param end_row integer 0-based inclusive
+local function apply_http_header_extmarks(buf, lines, start_row, end_row)
+  for row = start_row, end_row do
+    local line = lines[row + 1]
+    if line and line ~= "" then
+      local proto_s, proto_e, code_str = line:find("^(HTTP/[%d%.]+)%s+(%d+)")
+      if proto_s then
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, proto_s - 1, {
+          end_col = proto_e - #code_str - 1,
+          hl_group = "NuntioHelpSection",
+          priority = 125,
+        })
+        local status_start = line:find("%d", proto_e - #code_str)
+        if status_start then
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, status_start - 1, {
+            end_col = #line,
+            hl_group = Highlights.get_status_hl(tonumber(code_str)),
+            priority = 125,
+          })
+        end
+      else
+        local key = line:match("^([A-Za-z0-9_%-]+)%s*:")
+        local colon_idx = key and line:find(":", 1, true)
+        if key and colon_idx then
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+            end_col = #key,
+            hl_group = "NuntioHeaderKey",
+            priority = 125,
+          })
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, colon_idx - 1, {
+            end_col = colon_idx,
+            hl_group = "NuntioHeaderDelim",
+            priority = 125,
+          })
+          if #line > colon_idx then
+            pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, colon_idx, {
+              end_col = #line,
+              hl_group = "NuntioHeaderVal",
+              priority = 125,
+            })
+          end
+        elseif line:match("^%(No response headers") then
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+            end_col = #line,
+            hl_group = "Comment",
+            priority = 125,
+          })
+        end
+      end
+    end
+  end
+end
+
+--- Apply semantic extmarks to section heading lines like `RESPONSE HEADERS · HTTP/2` or `RESPONSE BODY · JSON`.
+---@param buf integer
+---@param row integer 0-based line index
+---@param line string
+local function apply_section_heading_extmark(buf, row, line)
+  local sep = Format.symbol("sep")
+  local sep_s, sep_e = line:find(sep, 1, true)
+  if sep_s then
+    pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+      end_col = sep_s - 1,
+      hl_group = "NuntioResponseSection",
+      priority = 130,
+    })
+    pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, sep_s - 1, {
+      end_col = sep_e,
+      hl_group = "NuntioWinbarSep",
+      priority = 130,
+    })
+    if #line > sep_e then
+      pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, sep_e, {
+        end_col = #line,
+        hl_group = "NuntioResponseEndpoint",
+        priority = 130,
+      })
+    end
+  else
+    pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+      end_col = #line,
+      hl_group = "NuntioResponseSection",
+      priority = 130,
+    })
+  end
+end
+
+--- Apply mixed-language syntax highlighting to the body region of the `All` view.
+--- Primary: private Tree-sitter LanguageTree restricted via `set_included_regions` (never pollutes Body parser).
+--- Fallback: Neovim runtime `:syntax include` restricted to the body line range (`syntax/<ft>.vim`).
+---@param buf integer
+---@param body_ft string
+---@param body_start_row integer 0-based start row of body payload
+---@param content_lines string[]
+---@return "treesitter"|"syntax"|"none"
+local function apply_embedded_body_highlighting(buf, body_ft, body_start_row, content_lines)
+  if not EMBEDDED_BODY_LANGS[body_ft] or body_start_row >= #content_lines then
+    return "none"
+  end
+
+  local end_row = #content_lines - 1
+  local end_col = #(content_lines[#content_lines] or "")
+
+  -- 1. Try Tree-sitter range highlighting with a private LanguageTree
+  local ts_lang = (vim.treesitter.language and vim.treesitter.language.get_lang and vim.treesitter.language.get_lang(body_ft)) or body_ft
+  local has_query = pcall(function()
+    local q = vim.treesitter.query.get(ts_lang, "highlights")
+    assert(q ~= nil)
+  end)
+
+  if has_query and vim.treesitter.languagetree and vim.treesitter.highlighter then
+    local ok_ts, entry = pcall(function()
+      local lt = vim.treesitter.languagetree.new(buf, ts_lang)
+      lt:set_included_regions({ { { body_start_row, 0, end_row, end_col } } })
+      lt:parse(true)
+      local hl = vim.treesitter.highlighter.new(lt)
+      return { tree = lt, hl = hl }
+    end)
+    if ok_ts and entry and entry.hl then
+      embedded_ts[buf] = entry
+      return "treesitter"
+    end
+  end
+
+  -- 2. Fallback to Neovim's built-in Vim syntax include restricted to body lines
+  local syn_files = vim.api.nvim_get_runtime_file("syntax/" .. body_ft .. ".vim", false)
+  if #syn_files > 0 then
+    local ok_syn = pcall(vim.api.nvim_buf_call, buf, function()
+      vim.cmd("silent! syntax clear")
+      vim.b.current_syntax = nil
+      local cluster = "@NuntioBody_" .. body_ft
+      vim.cmd("silent! syntax include " .. cluster .. " syntax/" .. body_ft .. ".vim")
+      vim.b.current_syntax = "nuntio_response"
+      vim.cmd(string.format("syntax region NuntioBodyRegion start=/\\%%%dl/ end=/\\%%$/ contains=%s", body_start_row + 1, cluster))
+      vim.cmd("syntax sync fromstart")
+    end)
+    if ok_syn then
+      return "syntax"
+    end
+  end
+
+  return "none"
 end
 
 --- Compute clean split/float dimensions from config fractions or fixed cell counts.
@@ -231,6 +596,10 @@ local function format_stats(resp)
   table.insert(lines, string.format("  %-18s %s", "Method:", resp.method or "GET"))
   table.insert(lines, string.format("  %-18s %s", "URL:", Format.sanitize_url(resp.url)))
   table.insert(lines, string.format("  %-18s %s", "Status:", Format.format_status(resp, false)))
+  local proto = detect_http_version(resp)
+  if proto then
+    table.insert(lines, string.format("  %-18s %s", "Protocol:", proto))
+  end
   table.insert(lines, string.format("  %-18s %s", "Duration:", Format.format_duration(resp.time or 0)))
   table.insert(lines, string.format("  %-18s %s", "Payload Size:", Format.format_bytes(Format.response_size(resp))))
   if resp.env and resp.env ~= "" then
@@ -300,6 +669,8 @@ local function apply_stats_highlights(buf, lines, resp)
             val_hl = "NuntioUrl"
           elseif key_name == "Status:" then
             val_hl = Highlights.get_status_hl(resp.status)
+          elseif key_name == "Protocol:" then
+            val_hl = "NuntioBadgeBlue"
           elseif key_name == "Duration:" then
             val_hl = Highlights.get_latency_hl(resp.time)
           elseif key_name == "Payload Size:" or key_name == "Download Size:" then
@@ -549,6 +920,7 @@ local function render_virtual_header(buf, resp, win_width, notice)
   local virt_lines = {}
 
   if show_header then
+    local winbar_enabled = wb_cfg.enabled ~= false
     local title = Format.request_title(resp)
     local method = (resp.method or "GET"):upper()
     local endpoint = Format.format_endpoint(resp.url)
@@ -556,16 +928,18 @@ local function render_virtual_header(buf, resp, win_width, notice)
       endpoint = Format.sanitize_url(resp.url)
     end
 
-    -- Line 1: Request Title (plus optional history/env metadata in detailed mode)
+    -- Show history/env suffix in virtual header only when not already displayed in the winbar
     local title_suffix = ""
-    if wb_cfg.show_history_position and #Store.history > 1 then
-      local idx = Store.index_of(resp)
-      if idx then
-        title_suffix = string.format(" [%d/%d]", idx, #Store.history)
+    if not winbar_enabled then
+      if wb_cfg.show_history_position and #Store.history > 1 then
+        local idx = Store.index_of(resp)
+        if idx then
+          title_suffix = string.format(" [%d/%d]", idx, #Store.history)
+        end
       end
-    end
-    if wb_cfg.show_env and resp.env and resp.env ~= "" then
-      title_suffix = title_suffix .. sep .. resp.env
+      if wb_cfg.show_env and resp.env and resp.env ~= "" then
+        title_suffix = title_suffix .. sep .. resp.env
+      end
     end
 
     local has_distinct_title = title ~= "" and title ~= (method .. " " .. endpoint)
@@ -591,28 +965,31 @@ local function render_virtual_header(buf, resp, win_width, notice)
     end
     table.insert(virt_lines, line2_chunks)
 
-    -- Line 3: Status · Duration · Size (· Assertions)
-    local s_icon = Format.status_icon(resp.status)
-    local meta_chunks = {
-      { " " .. s_icon .. Format.format_status(resp, avail_w < 30), Highlights.get_status_hl(resp.status) },
-    }
-    if resp.time ~= nil then
-      table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
-      table.insert(meta_chunks, { Format.metric_prefix("duration") .. Format.format_duration(resp.time), "NuntioResponseEndpoint" })
+    -- Metrics row (Status · Duration · Size · Assertions): rendered here ONLY when the winbar is disabled,
+    -- avoiding duplicate metrics when the winbar already displays them.
+    if not winbar_enabled then
+      local s_icon = Format.status_icon(resp.status)
+      local meta_chunks = {
+        { " " .. s_icon .. Format.format_status(resp, avail_w < 30), Highlights.get_status_hl(resp.status) },
+      }
+      if resp.time ~= nil then
+        table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
+        table.insert(meta_chunks, { Format.metric_prefix("duration") .. Format.format_duration(resp.time), "NuntioResponseEndpoint" })
+      end
+      if avail_w >= 26 then
+        table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
+        table.insert(meta_chunks, { Format.metric_prefix("size") .. Format.format_bytes(Format.response_size(resp)), "NuntioResponseEndpoint" })
+      end
+      if has_tests_data(resp) and avail_w >= 38 then
+        local t = resp.assertions
+        local ok = t.failed == 0
+        local sym = ok and Format.symbol("ok") or Format.symbol("fail")
+        local hl = ok and "NuntioAssertPass" or "NuntioAssertFail"
+        table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
+        table.insert(meta_chunks, { string.format("%s %d/%d", sym, t.passed, t.total), hl })
+      end
+      table.insert(virt_lines, meta_chunks)
     end
-    if avail_w >= 26 then
-      table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
-      table.insert(meta_chunks, { Format.metric_prefix("size") .. Format.format_bytes(Format.response_size(resp)), "NuntioResponseEndpoint" })
-    end
-    if has_tests_data(resp) and avail_w >= 38 then
-      local t = resp.assertions
-      local ok = t.failed == 0
-      local sym = ok and Format.symbol("ok") or Format.symbol("fail")
-      local hl = ok and "NuntioAssertPass" or "NuntioAssertFail"
-      table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
-      table.insert(meta_chunks, { string.format("%s %d/%d", sym, t.passed, t.total), hl })
-    end
-    table.insert(virt_lines, meta_chunks)
   end
 
   if filter_expr and filter_expr ~= "" then
@@ -716,6 +1093,8 @@ local function ensure_buffer()
   local buf = Session.state.bufnr
   if not buf or not vim.api.nvim_buf_is_valid(buf) then
     buf = vim.api.nvim_create_buf(false, true)
+    vim.b[buf].nuntio_response = true
+    vim.b[buf].nuntio_buffer_kind = "response"
     vim.api.nvim_set_option_value("buftype", "nofile", { buf = buf })
     vim.api.nvim_set_option_value("bufhidden", "hide", { buf = buf })
     vim.api.nvim_set_option_value("swapfile", false, { buf = buf })
@@ -731,6 +1110,7 @@ local function ensure_buffer()
       buffer = buf,
       once = true,
       callback = function()
+        clear_embedded_highlighting(buf)
         if Session.state.bufnr == buf then
           Session.state.bufnr = nil
           Session.state.displayed_id = nil
@@ -957,95 +1337,67 @@ local function render_view(resp, force)
   end
 
   vim.api.nvim_set_option_value("modifiable", true, { buf = buf })
+  clear_embedded_highlighting(buf)
 
   local content_lines = {}
   local ft = "text"
   local notice = nil
+  local all_layout = nil
 
   if view_id == "body" then
-    local raw_body = resp.body or ""
-    local is_bin, bin_ct = Format.is_binary(raw_body, resp.headers)
-
-    if is_bin then
-      ft = "text"
-      content_lines = {
-        string.format("Binary response (%s, %s)", bin_ct or "application/octet-stream", Format.format_bytes(Format.response_size(resp))),
-        "",
-        "Binary payloads are not rendered as text.",
-        "Save to disk with `>>! ./output.bin` or press <Tab> to inspect headers.",
-      }
-    elseif raw_body == "" then
-      ft = "text"
-      local reason = resp.method == "HEAD"
-        and string.format("No response body (HEAD %s)", Format.format_status(resp, false))
-        or string.format("No response body (HTTP %s)", Format.format_status(resp, false))
-      content_lines = {
-        reason,
-        "Switch to Headers with <Tab> or :Nuntio view headers.",
-      }
-    elseif active_filter ~= "" then
-      local Filter = require("nuntio.ui.filter")
-      local ok, res = Filter.eval(raw_body, active_filter)
-      if ok then
-        ft = "json"
-        content_lines = Utils.split_lines(res)
-      else
-        notice = "Filter matched nothing: " .. active_filter
-        ft = detect_filetype(resp.headers, raw_body)
-        local display_body = raw_body
-        if #display_body > max_size then
-          notice = string.format("Truncated: showing %s of %s", Format.format_bytes(max_size), Format.format_bytes(#display_body))
-          display_body = display_body:sub(1, max_size)
-        elseif ft == "json" then
-          display_body = format_body(display_body)
-        end
-        content_lines = Utils.split_lines(display_body)
-      end
-    else
-      ft = detect_filetype(resp.headers, raw_body)
-      local display_body = raw_body
-      if #display_body > max_size then
-        notice = string.format("Truncated: showing %s of %s (raw body preserved for copy/filter)",
-          Format.format_bytes(max_size), Format.format_bytes(#display_body))
-        display_body = display_body:sub(1, max_size)
-      elseif ft == "json" then
-        display_body = format_body(display_body)
-      end
-      content_lines = Utils.split_lines(display_body)
-    end
-
-    if #content_lines == 0 then
-      content_lines = { "" }
-    end
+    local prepared = prepare_body(resp, active_filter, max_size)
+    ft = prepared.filetype
+    content_lines = prepared.lines
+    notice = prepared.notice
   elseif view_id == "headers" then
-    ft = "http"
+    ft = "nuntio_headers"
     content_lines = Utils.split_lines(resp.raw_headers or "")
+    if #content_lines == 0 then
+      content_lines = extract_final_header_lines(resp)
+    end
     if #content_lines == 0 then
       content_lines = { "(No response headers captured)" }
     end
   elseif view_id == "headers_body" then
-    ft = "http"
-    table.insert(content_lines, string.format("### %s %s", resp.method or "GET", Format.sanitize_url(resp.url)))
-    table.insert(content_lines, string.format("HTTP/1.1 %s", Format.format_status(resp, false)))
-    for _, l in ipairs(Utils.split_lines(resp.raw_headers or "")) do
-      if not l:match("^HTTP/") then
-        table.insert(content_lines, l)
-      end
-    end
-    table.insert(content_lines, "")
-    local body_str = resp.body or ""
-    local is_bin, bin_ct = Format.is_binary(body_str, resp.headers)
-    if is_bin then
-      table.insert(content_lines, string.format("[Binary body omitted: %s, %s]", bin_ct or "binary", Format.format_bytes(Format.response_size(resp))))
+    ft = "nuntio_response"
+    local sep = Format.symbol("sep")
+    local proto = detect_http_version(resp)
+    local headers_heading = proto and ("RESPONSE HEADERS" .. sep .. proto) or "RESPONSE HEADERS"
+    table.insert(content_lines, headers_heading)
+
+    local header_lines = extract_final_header_lines(resp)
+    local headers_start_row = 1
+    if #header_lines == 0 then
+      table.insert(content_lines, "(No response headers captured)")
     else
-      if #body_str > max_size then
-        notice = string.format("Truncated: showing %s of %s", Format.format_bytes(max_size), Format.format_bytes(#body_str))
-        body_str = body_str:sub(1, max_size)
-      end
-      for _, l in ipairs(Utils.split_lines(body_str)) do
+      for _, l in ipairs(header_lines) do
         table.insert(content_lines, l)
       end
     end
+    local headers_end_row = #content_lines - 1
+
+    table.insert(content_lines, "")
+
+    local prepared = prepare_body(resp, active_filter, max_size)
+    notice = prepared.notice
+    local body_heading_row = #content_lines
+    local body_heading = "RESPONSE BODY" .. sep .. prepared.label
+    table.insert(content_lines, body_heading)
+
+    local body_start_row = #content_lines
+    for _, l in ipairs(prepared.lines) do
+      table.insert(content_lines, l)
+    end
+
+    all_layout = {
+      headers_heading_row = 0,
+      headers_start_row = headers_start_row,
+      headers_end_row = headers_end_row,
+      body_heading_row = body_heading_row,
+      body_start_row = body_start_row,
+      body_ft = prepared.filetype,
+      body_is_placeholder = prepared.is_binary or prepared.is_empty,
+    }
   elseif view_id == "chain" then
     ft = "text"
     content_lines = format_chain(resp)
@@ -1078,7 +1430,44 @@ local function render_view(resp, force)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, content_lines)
   vim.api.nvim_buf_clear_namespace(buf, tests_ns, 0, -1)
   vim.api.nvim_buf_clear_namespace(buf, content_ns, 0, -1)
-  if view_id == "tests" then
+  vim.api.nvim_set_option_value("filetype", ft, { buf = buf })
+
+  if view_id == "body" then
+    if EMBEDDED_BODY_LANGS[ft] and not (vim.treesitter.highlighter and vim.treesitter.highlighter.active[buf]) then
+      local ts_lang = (vim.treesitter.language and vim.treesitter.language.get_lang and vim.treesitter.language.get_lang(ft)) or ft
+      local has_query = pcall(function()
+        local q = vim.treesitter.query.get(ts_lang, "highlights")
+        assert(q ~= nil)
+      end)
+      if has_query then
+        if pcall(vim.treesitter.start, buf, ts_lang) then
+          local active_hl = vim.treesitter.highlighter and vim.treesitter.highlighter.active[buf]
+          if active_hl and active_hl.tree then
+            pcall(function() active_hl.tree:parse(true) end)
+          end
+        end
+      end
+    end
+  elseif view_id == "headers" then
+    apply_http_header_extmarks(buf, content_lines, 0, #content_lines - 1)
+  elseif view_id == "headers_body" and all_layout then
+    apply_section_heading_extmark(buf, all_layout.headers_heading_row, content_lines[all_layout.headers_heading_row + 1])
+    apply_http_header_extmarks(buf, content_lines, all_layout.headers_start_row, all_layout.headers_end_row)
+    apply_section_heading_extmark(buf, all_layout.body_heading_row, content_lines[all_layout.body_heading_row + 1])
+    if all_layout.body_is_placeholder then
+      for row = all_layout.body_start_row, #content_lines - 1 do
+        local line = content_lines[row + 1]
+        if line and line ~= "" then
+          pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+            end_col = #line,
+            hl_group = "Comment",
+          })
+        end
+      end
+    else
+      apply_embedded_body_highlighting(buf, all_layout.body_ft, all_layout.body_start_row, content_lines)
+    end
+  elseif view_id == "tests" then
     apply_tests_highlights(buf, content_lines)
   elseif view_id == "stats" then
     apply_stats_highlights(buf, content_lines, resp)
@@ -1087,7 +1476,7 @@ local function render_view(resp, force)
   elseif view_id == "verbose" then
     apply_verbose_highlights(buf, content_lines)
   end
-  vim.api.nvim_set_option_value("filetype", ft, { buf = buf })
+
   vim.api.nvim_set_option_value("modifiable", false, { buf = buf })
 
   Session.state.displayed_id = resp.id
@@ -1313,8 +1702,7 @@ end
 ---@return boolean shown
 function M.show_request_response(bufnr, lnum)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
-  local ft = vim.bo[bufnr].filetype
-  if ft ~= "http" and ft ~= "rest" then
+  if not Utils.is_http_document(bufnr) then
     vim.notify("Nuntio: move cursor to an HTTP request to inspect its response.", vim.log.levels.WARN)
     return false
   end

@@ -1,6 +1,7 @@
 local Config = require("nuntio.config")
 local Diagnostics = require("nuntio.lsp.diagnostics")
 local Server = require("nuntio.lsp.server")
+local Utils = require("nuntio.utils")
 
 local M = {}
 
@@ -22,10 +23,7 @@ end
 ---@return integer|nil client_id
 function M.attach(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
-  if not vim.api.nvim_buf_is_valid(bufnr) then return nil end
-
-  local ft = vim.api.nvim_get_option_value("filetype", { buf = bufnr })
-  if ft ~= "http" and ft ~= "rest" then return nil end
+  if not Utils.is_http_document(bufnr) then return nil end
 
   local cfg = Config.get()
   local lsp_cfg = cfg.lsp or {}
@@ -63,11 +61,8 @@ function M.restart()
   end
 
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(bufnr) then
-      local ft = vim.api.nvim_get_option_value("filetype", { buf = bufnr })
-      if ft == "http" or ft == "rest" then
-        M.attach(bufnr)
-      end
+    if vim.api.nvim_buf_is_loaded(bufnr) and Utils.is_http_document(bufnr) then
+      M.attach(bufnr)
     end
   end
   vim.notify("nuntio-lsp: restarted in-process language server", vim.log.levels.INFO)
@@ -90,11 +85,8 @@ function M.setup()
 
   -- Attach to any currently open buffers
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(bufnr) then
-      local ft = vim.api.nvim_get_option_value("filetype", { buf = bufnr })
-      if ft == "http" or ft == "rest" then
-        M.attach(bufnr)
-      end
+    if vim.api.nvim_buf_is_loaded(bufnr) and Utils.is_http_document(bufnr) then
+      M.attach(bufnr)
     end
   end
 end

@@ -110,62 +110,155 @@ function M.json_decode(str)
   return nil, res
 end
 
---- Pure Lua JSON / table pretty printer with 2 spaces indent
----@param val any
----@param indent? integer
----@return string
-local function pretty_format(val, indent)
-  indent = indent or 0
-  local pad = string.rep("  ", indent)
-  local inner_pad = string.rep("  ", indent + 1)
-
-  if type(val) == "table" then
-    local is_array = vim.islist and vim.islist(val) or (#val > 0 and next(val, #val) == nil)
-    if is_array then
-      if #val == 0 then return "[]" end
-      local items = {}
-      for _, v in ipairs(val) do
-        table.insert(items, inner_pad .. pretty_format(v, indent + 1))
-      end
-      return "[\n" .. table.concat(items, ",\n") .. "\n" .. pad .. "]"
+--- Skip JSON whitespace characters (space, tab, LF, CR)
+---@param str string
+---@param pos integer
+---@param len integer
+---@return integer
+local function skip_json_ws(str, pos, len)
+  while pos <= len do
+    local b = str:byte(pos)
+    if b == 32 or b == 9 or b == 10 or b == 13 then
+      pos = pos + 1
     else
-      local keys = vim.tbl_keys(val)
-      if #keys == 0 then return "{}" end
-      table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
-      local items = {}
-      for _, k in ipairs(keys) do
-        local k_str = string.format("%q", tostring(k))
-        table.insert(items, inner_pad .. k_str .. ": " .. pretty_format(val[k], indent + 1))
-      end
-      return "{\n" .. table.concat(items, ",\n") .. "\n" .. pad .. "}"
+      break
     end
-  elseif type(val) == "string" then
-    return string.format("%q", val)
-  elseif type(val) == "number" or type(val) == "boolean" then
-    return tostring(val)
-  elseif val == nil then
-    return "null"
   end
-  return tostring(val)
+  return pos
 end
 
---- JSON encode with pretty formatting option
+--- Lossless JSON pretty-printer that reformats whitespace only.
+--- Never decodes/re-encodes values, preserving key order, 64-bit integer precision,
+--- numeric lexical form (e.g. 1.00, 1e-5), null literals, and RFC 8259 string escapes.
+--- Safely returns `str` unchanged if it is not valid JSON.
+---@param str string
+---@param indent_unit? string Defaults to two spaces ("  ")
+---@return string
+function M.format_json(str, indent_unit)
+  if type(str) ~= "string" or str == "" then
+    return str or ""
+  end
+
+  -- Validate JSON syntax without using the decoded Lua representation
+  local ok = pcall(vim.json.decode, str)
+  if not ok then
+    return str
+  end
+
+  indent_unit = indent_unit or "  "
+  local n = #str
+  local i = 1
+  local depth = 0
+  local out = {}
+  local out_n = 0
+  local indent_cache = { [0] = "" }
+
+  local function get_indent(d)
+    local cached = indent_cache[d]
+    if not cached then
+      cached = string.rep(indent_unit, d)
+      indent_cache[d] = cached
+    end
+    return cached
+  end
+
+  local function emit(s)
+    out_n = out_n + 1
+    out[out_n] = s
+  end
+
+  while i <= n do
+    i = skip_json_ws(str, i, n)
+    if i > n then
+      break
+    end
+
+    local b = str:byte(i)
+    if b == 34 then -- '"' JSON string literal (copied verbatim)
+      local j = i + 1
+      while j <= n do
+        local s = str:find('["\\]', j)
+        if not s then
+          return str
+        end
+        if str:byte(s) == 92 then -- '\'
+          j = s + 2
+        else
+          emit(str:sub(i, s))
+          i = s + 1
+          break
+        end
+      end
+    elseif b == 123 or b == 91 then -- '{' or '['
+      local close_b = (b == 123) and 125 or 93
+      local next_i = skip_json_ws(str, i + 1, n)
+      if next_i <= n and str:byte(next_i) == close_b then
+        emit(b == 123 and "{}" or "[]")
+        i = next_i + 1
+      else
+        depth = depth + 1
+        emit((b == 123 and "{\n" or "[\n") .. get_indent(depth))
+        i = i + 1
+      end
+    elseif b == 125 or b == 93 then -- '}' or ']'
+      depth = math.max(0, depth - 1)
+      emit("\n" .. get_indent(depth) .. (b == 125 and "}" or "]"))
+      i = i + 1
+    elseif b == 58 then -- ':'
+      emit(": ")
+      i = i + 1
+    elseif b == 44 then -- ','
+      emit(",\n" .. get_indent(depth))
+      i = i + 1
+    else
+      -- Number, boolean, or null literal (copied verbatim)
+      local j = i
+      while j <= n do
+        local c = str:byte(j)
+        if c == 32 or c == 9 or c == 10 or c == 13 or c == 44 or c == 125 or c == 93 or c == 58 then
+          break
+        end
+        j = j + 1
+      end
+      emit(str:sub(i, j - 1))
+      i = j
+    end
+  end
+
+  return table.concat(out)
+end
+
+--- JSON encode a Lua value with optional pretty formatting.
+--- Uses Neovim's standards-compliant C JSON encoder (`vim.json.encode`) so `vim.NIL`,
+--- Unicode, and control-character escapes conform to RFC 8259, then applies lossless indentation.
 ---@param val any
 ---@param pretty? boolean
 ---@return string
 function M.json_encode(val, pretty)
+  local raw = vim.json.encode(val)
   if not pretty then
-    return vim.json.encode(val)
+    return raw
   end
-  -- Try jq if available for pretty print, fallback to pure Lua pretty formatter
-  if vim.fn.executable("jq") == 1 then
-    local raw = vim.json.encode(val)
-    local out = vim.fn.system({ "jq", "." }, raw)
-    if vim.v.shell_error == 0 and out and out ~= "" then
-      return M.trim(out)
-    end
+  return M.format_json(raw)
+end
+
+--- Return true only for editable HTTP request source buffers (never Nuntio UI, response, or preview buffers).
+---@param bufnr? integer
+---@return boolean
+function M.is_http_document(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return false
   end
-  return pretty_format(val, 0)
+  if vim.b[bufnr].nuntio_response or vim.b[bufnr].nuntio_buffer_kind ~= nil then
+    return false
+  end
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name:match("^nuntio://") then
+    return false
+  end
+  local ft = vim.bo[bufnr].filetype
+  return ft == "http" or ft == "rest"
 end
 
 --- Deep copy a table

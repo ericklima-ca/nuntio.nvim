@@ -279,8 +279,8 @@ Key groups you can customize in your colorscheme or `init.lua`:
 - **Status classes**: `NuntioStatus1xx`, `NuntioStatus2xx`, `NuntioStatus3xx`, `NuntioStatus4xx`, `NuntioStatus5xx`, `NuntioStatusError`
 - **Assertions**: `NuntioAssertPass`, `NuntioAssertFail`
 - **Methods**: `NuntioMethodGet`, `NuntioMethodPost`, `NuntioMethodPut`, `NuntioMethodPatch`, `NuntioMethodDelete`, `NuntioMethodHead`, `NuntioMethodOptions`
-- **Response chrome**: `NuntioWinbarActive`, `NuntioWinbarInactive`, `NuntioWinbarMeta`, `NuntioWinbarFilter`, `NuntioResponseTitle`, `NuntioResponseEndpoint`, `NuntioResponseRule`
-- **Document markers**: `NuntioSectionLine`, `NuntioDividerIcon`, `NuntioDividerText`, `NuntioSharedDelimiter`, `NuntioSharedKeyword`, `NuntioActiveRequest`, `NuntioDisplayedRequest`, `NuntioDivider`, `NuntioRunHint`, `NuntioInlayMeta`
+- **Response chrome**: `NuntioWinbarActive`, `NuntioWinbarInactive`, `NuntioWinbarMeta`, `NuntioWinbarFilter`, `NuntioResponseTitle`, `NuntioResponseSection`, `NuntioResponseEndpoint`, `NuntioResponseRule`
+- **Document markers**: `NuntioActiveSectionLine`, `NuntioDividerIcon`, `NuntioDividerText`, `NuntioSharedDelimiter`, `NuntioSharedKeyword`, `NuntioActiveRequest`, `NuntioDisplayedRequest`, `NuntioDivider`, `NuntioRunHint`, `NuntioInlayMeta`
 
 ---
 

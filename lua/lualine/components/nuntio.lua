@@ -3,8 +3,7 @@ if not ok then
   -- Standalone fallback when lualine_require is not in path
   local M = {}
   function M.update_status()
-    local ft = vim.bo.filetype
-    if ft == "http" or ft == "rest" then
+    if require("nuntio.utils").is_http_document(0) then
       return "nuntio: " .. require("nuntio").get_selected_env()
     end
     return ""
@@ -24,8 +23,7 @@ function Component:init(options)
 end
 
 function Component.update_status()
-  local ft = vim.bo.filetype
-  if ft == "http" or ft == "rest" then
+  if require("nuntio.utils").is_http_document(0) then
     local env = require("nuntio").get_selected_env()
     return env or "default"
   end

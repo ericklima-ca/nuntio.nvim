@@ -2,6 +2,7 @@ local Document = require("nuntio.parser.document")
 local Env = require("nuntio.env")
 local Format = require("nuntio.ui.format")
 local Highlights = require("nuntio.ui.highlights")
+local Utils = require("nuntio.utils")
 
 local M = {}
 
@@ -162,9 +163,9 @@ local function scan_workspace_files()
   local seen = {}
   local files = {}
 
-  -- 1. Check open buffers with filetype == "http"
+  -- 1. Check open HTTP source buffers (excludes Nuntio UI/response/preview buffers)
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(b) and vim.bo[b].filetype == "http" then
+    if Utils.is_http_document(b) then
       local name = vim.api.nvim_buf_get_name(b)
       if name ~= "" and not seen[name] then
         seen[name] = true
@@ -348,6 +349,7 @@ function M.pick_telescope(items, opts)
     title = "Request Preview",
     define_preview = function(self, entry)
       local it = entry.value
+      vim.b[self.state.bufnr].nuntio_buffer_kind = "preview"
       vim.api.nvim_buf_set_lines(self.state.bufnr, 0, -1, false, it.preview_lines or {})
       vim.bo[self.state.bufnr].filetype = "http"
     end,
@@ -628,6 +630,7 @@ function M.pick_builtin(initial_items, opts)
     vim.bo[prev_buf].modifiable = true
     if #filtered_items > 0 and filtered_items[selected_idx] then
       local cur = filtered_items[selected_idx]
+      vim.b[prev_buf].nuntio_buffer_kind = "preview"
       vim.api.nvim_buf_set_lines(prev_buf, 0, -1, false, cur.preview_lines)
       vim.bo[prev_buf].filetype = "http"
     else
@@ -814,7 +817,7 @@ function M.find(opts)
   local cfg = Config.get()
 
   local scope = opts.scope or (cfg.ui and cfg.ui.find_scope) or "buffer"
-  if scope ~= "workspace" and vim.bo[bufnr].filetype ~= "http" then
+  if scope ~= "workspace" and not Utils.is_http_document(bufnr) then
     scope = "workspace"
   end
   opts.scope = scope

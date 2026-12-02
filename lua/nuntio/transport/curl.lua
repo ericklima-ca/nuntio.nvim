@@ -11,6 +11,7 @@ local job_counter = 0
 ---@class NuntioRawResponse
 ---@field status number
 ---@field status_text string
+---@field http_version? string Captured HTTP protocol version (e.g. "HTTP/1.1", "HTTP/2", "HTTP/3")
 ---@field raw_headers string
 ---@field headers table<string, string>
 ---@field cookies table<string, table>
@@ -62,17 +63,18 @@ local function parse_cookie_file(cookie_file)
 end
 M.parse_cookie_file = parse_cookie_file
 
---- Parse HTTP raw headers into status, status_text, and headers map
---- Handles redirect chains by keeping the last header block
+--- Parse HTTP raw headers into status, status_text, headers map, and captured HTTP protocol version.
+--- Handles redirect chains by keeping the last header block.
 ---@param raw_headers string
----@return number status, string status_text, table<string, string> headers
+---@return number status, string status_text, table<string, string> headers, string|nil http_version
 local function parse_raw_headers(raw_headers)
   local headers = {}
   local status = 0
   local status_text = ""
+  local http_version = nil
 
   if not raw_headers or raw_headers == "" then
-    return status, status_text, headers
+    return status, status_text, headers, http_version
   end
 
   -- In redirect chains, curl appends multiple HTTP response header blocks separated by empty lines
@@ -99,8 +101,9 @@ local function parse_raw_headers(raw_headers)
 
   for i, line in ipairs(last_block) do
     if i == 1 and line:match("^HTTP/") then
-      local code, text = line:match("^HTTP/[%d%.]+%s+(%d+)%s*(.*)$")
+      local proto, code, text = line:match("^(HTTP/[%d%.]+)%s+(%d+)%s*(.*)$")
       if code then
+        http_version = proto
         status = tonumber(code) or 0
         status_text = text or ""
       end
@@ -113,8 +116,9 @@ local function parse_raw_headers(raw_headers)
     end
   end
 
-  return status, status_text, headers
+  return status, status_text, headers, http_version
 end
+M.parse_raw_headers = parse_raw_headers
 
 --- Build curl command line arguments
 ---@param request NuntioResolvedRequest
@@ -321,7 +325,7 @@ function M.execute(request, on_complete)
 
     vim.schedule(function()
       local raw_headers = Utils.read_file(headers_file) or ""
-      local status, status_text, headers = parse_raw_headers(raw_headers)
+      local status, status_text, headers, http_version = parse_raw_headers(raw_headers)
       local cookies = parse_cookie_file(get_cookie_jar_path())
 
       local body = Utils.read_file(resp_body_file) or ""
@@ -336,6 +340,10 @@ function M.execute(request, on_complete)
           stats = parsed
           if status == 0 and parsed.http_code then
             status = tonumber(parsed.http_code) or 0
+          end
+          if not http_version and parsed.http_version and parsed.http_version ~= "" and tostring(parsed.http_version) ~= "0" then
+            local hv = tostring(parsed.http_version)
+            http_version = hv:match("^HTTP/") and hv or ("HTTP/" .. hv)
           end
         end
       end
@@ -360,6 +368,7 @@ function M.execute(request, on_complete)
       local res = {
         status = status,
         status_text = status_text,
+        http_version = http_version,
         raw_headers = raw_headers,
         headers = headers,
         cookies = cookies,

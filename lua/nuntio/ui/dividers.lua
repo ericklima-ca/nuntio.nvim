@@ -5,6 +5,7 @@ local Highlights = require("nuntio.ui.highlights")
 local Inlay = require("nuntio.ui.inlay")
 local RequestId = require("nuntio.request_id")
 local Session = require("nuntio.ui.session")
+local Utils = require("nuntio.utils")
 
 local M = {}
 
@@ -327,7 +328,7 @@ end
 ---@param force? boolean
 function M.render_active(bufnr, force)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
-  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+  if not Utils.is_http_document(bufnr) then
     return
   end
 
@@ -383,6 +384,10 @@ function M.render_active(bufnr, force)
   if show_active_hl then
     opts.sign_text = Format.symbol("active")
     opts.sign_hl_group = "NuntioActiveRequest"
+    local heading_line = lines[target_row + 1] or ""
+    if heading_line:match("^%s*###") then
+      opts.line_hl_group = "NuntioActiveSectionLine"
+    end
   end
 
   -- Show subtle run hint only on the active request and only if no status badge is already there
@@ -398,7 +403,7 @@ end
 --- Explicitly distinct from the cursor-active request highlight.
 ---@param bufnr integer
 function M.render_displayed(bufnr)
-  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+  if not Utils.is_http_document(bufnr) then
     return
   end
   vim.api.nvim_buf_clear_namespace(bufnr, displayed_ns_id, 0, -1)
@@ -467,17 +472,15 @@ end
 --- Refresh displayed-response markers across all loaded HTTP buffers
 function M.refresh_displayed()
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
-      local ft = vim.bo[bufnr].filetype
-      if ft == "http" or ft == "rest" then
-        M.render_displayed(bufnr)
-      end
+    if vim.api.nvim_buf_is_loaded(bufnr) and Utils.is_http_document(bufnr) then
+      M.render_displayed(bufnr)
     end
   end
 end
 
---- Highlight `###` request section headings with priority above Tree-sitter `@comment`
---- so request boundaries stand out clearly from regular `#` comments in all colorschemes.
+--- Highlight `###` request section headings with foreground priority above Tree-sitter `@comment`
+--- so request boundaries stand out cleanly from regular `#` comments without full-line background bars.
+--- Only the active request heading receives a subtle line highlight (in `render_active`).
 ---@param bufnr integer
 ---@param lines string[]
 local function render_section_headings(bufnr, lines)
@@ -488,12 +491,6 @@ local function render_section_headings(bufnr, lines)
     local hash_start, hash_end = text:find("^%s*###")
     if hash_start then
       local is_shared = text:match("^%s*###%s+[Ss]hared") ~= nil
-
-      -- Subtle full-line section highlight across the heading row
-      pcall(vim.api.nvim_buf_set_extmark, bufnr, section_ns_id, lnum, 0, {
-        line_hl_group = "NuntioSectionLine",
-        priority = 115,
-      })
 
       -- Distinct `###` marker highlight (overrides tree-sitter @comment priority 100)
       pcall(vim.api.nvim_buf_set_extmark, bufnr, section_ns_id, lnum, hash_start - 1, {
@@ -518,7 +515,7 @@ end
 ---@param bufnr? integer
 function M.render(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
-  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+  if not Utils.is_http_document(bufnr) then
     return
   end
 
@@ -552,10 +549,9 @@ function M.setup()
   vim.api.nvim_create_autocmd({ "FileType", "BufEnter", "BufWinEnter", "TextChanged", "TextChangedI" }, {
     group = group,
     callback = function(args)
-      local ft = vim.bo[args.buf].filetype
-      if ft == "http" or ft == "rest" then
+      if Utils.is_http_document(args.buf) then
         vim.schedule(function()
-          if vim.api.nvim_buf_is_valid(args.buf) then
+          if Utils.is_http_document(args.buf) then
             M.render(args.buf)
           end
         end)
@@ -566,8 +562,7 @@ function M.setup()
   vim.api.nvim_create_autocmd("CursorMoved", {
     group = group,
     callback = function(args)
-      local ft = vim.bo[args.buf].filetype
-      if ft == "http" or ft == "rest" then
+      if Utils.is_http_document(args.buf) then
         M.render_active(args.buf, false)
       end
     end,
@@ -582,11 +577,8 @@ function M.setup()
 
   -- Refresh any currently open HTTP buffers
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
-      local ft = vim.bo[bufnr].filetype
-      if ft == "http" or ft == "rest" then
-        M.render(bufnr)
-      end
+    if vim.api.nvim_buf_is_loaded(bufnr) and Utils.is_http_document(bufnr) then
+      M.render(bufnr)
     end
   end
 end

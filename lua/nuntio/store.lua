@@ -10,6 +10,7 @@ local M = {}
 ---@field url string Final requested URL
 ---@field status number HTTP status code
 ---@field status_text? string Status text (e.g. OK)
+---@field http_version? string Captured HTTP protocol version (e.g. "HTTP/1.1", "HTTP/2", "HTTP/3")
 ---@field headers table<string, string> Case-insensitive headers table
 ---@field raw_headers string Raw headers string
 ---@field cookies table<string, table> Parsed cookies

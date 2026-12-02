@@ -56,6 +56,7 @@ local function apply_highlights()
   set_hl("NuntioWinbarKey", { link = "Identifier" })
   set_hl("NuntioWinbarHint", { link = "Comment" })
   set_hl("NuntioResponseTitle", { link = "Title" })
+  set_hl("NuntioResponseSection", { link = "Title" })
   set_hl("NuntioResponseEndpoint", { link = "Comment" })
   set_hl("NuntioResponseRule", { link = "FloatBorder" })
   set_hl("NuntioResponseNotice", { link = "DiagnosticInfo" })
@@ -72,19 +73,21 @@ local function apply_highlights()
   set_hl("NuntioBannerDoubleDivider", { link = "FloatBorder" })
   set_hl("NuntioDivider", { link = "NonText" })
   if title_hl.fg then
-    set_hl("NuntioDividerText", { fg = title_hl.fg, bg = cl_hl.bg, bold = true, nocombine = true })
+    set_hl("NuntioDividerText", { fg = title_hl.fg, bold = true, nocombine = true })
   else
     set_hl("NuntioDividerText", { link = "Title" })
   end
   if special_hl.fg then
-    set_hl("NuntioDividerIcon", { fg = special_hl.fg, bg = cl_hl.bg, bold = true, nocombine = true })
+    set_hl("NuntioDividerIcon", { fg = special_hl.fg, bold = true, nocombine = true })
   else
     set_hl("NuntioDividerIcon", { link = "Special" })
   end
+  -- Inactive request headings stay foreground-only; only the cursor-active request heading uses CursorLine bg
+  set_hl("NuntioSectionLine", {})
   if cl_hl.bg then
-    set_hl("NuntioSectionLine", { bg = cl_hl.bg })
+    set_hl("NuntioActiveSectionLine", { bg = cl_hl.bg })
   else
-    set_hl("NuntioSectionLine", {})
+    set_hl("NuntioActiveSectionLine", {})
   end
   set_hl("NuntioRunHint", { link = "Comment" })
   set_hl("NuntioActiveRequest", { link = "Title" })
@@ -136,15 +139,15 @@ local function apply_highlights()
   set_hl("NuntioUrl", { link = "Underlined" })
   set_hl("NuntioOperator", { link = "Operator" })
 
-  -- Shared Configuration Block
+  -- Shared Configuration Block (foreground-only, no full-line background)
   if special_hl.fg then
-    set_hl("NuntioSharedDelimiter", { fg = special_hl.fg, bg = cl_hl.bg, bold = true, nocombine = true })
+    set_hl("NuntioSharedDelimiter", { fg = special_hl.fg, bold = true, nocombine = true })
   else
     set_hl("NuntioSharedDelimiter", { link = "Special" })
   end
   local info_hl = vim.api.nvim_get_hl(0, { name = "DiagnosticInfo", link = false })
   if info_hl.fg then
-    set_hl("NuntioSharedKeyword", { fg = info_hl.fg, bg = cl_hl.bg, bold = true, nocombine = true })
+    set_hl("NuntioSharedKeyword", { fg = info_hl.fg, bold = true, nocombine = true })
   else
     set_hl("NuntioSharedKeyword", { link = "DiagnosticInfo" })
   end

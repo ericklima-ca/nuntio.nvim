@@ -894,7 +894,7 @@ describe("UI Overhaul: Commands, Completion & Configuration Presets", function()
 
     local sec_ns = vim.api.nvim_create_namespace("nuntio_sections")
     local sec_marks = vim.api.nvim_buf_get_extmarks(http_buf, sec_ns, 0, -1, { details = true })
-    local found_hash, found_title, found_line, found_shared = false, false, false, false
+    local found_hash, found_title, found_shared, found_inactive_bg = false, false, false, false
     for _, m in ipairs(sec_marks) do
       local row, details = m[2], m[4]
       if row == 0 and details.hl_group == "NuntioSharedKeyword" then
@@ -903,15 +903,36 @@ describe("UI Overhaul: Commands, Completion & Configuration Presets", function()
         found_hash = true
       elseif row == 4 and details.hl_group == "NuntioDividerText" and details.priority > 100 then
         found_title = true
-      elseif row == 4 and details.line_hl_group == "NuntioSectionLine" then
-        found_line = true
+      end
+      if details.line_hl_group then
+        found_inactive_bg = true
       end
       assert_true(row ~= 3, "regular # comment is not styled as a ### section heading")
     end
     assert_true(found_shared, "### Shared gets NuntioSharedKeyword highlight")
     assert_true(found_hash, "### gets NuntioDividerIcon highlight above tree-sitter priority")
     assert_true(found_title, "heading title gets NuntioDividerText highlight above tree-sitter priority")
-    assert_true(found_line, "heading row gets subtle NuntioSectionLine bar")
+    assert_true(not found_inactive_bg, "inactive ### headings have no full-line background bar")
+
+    -- Foreground-only highlights should not force a background color
+    local div_text_hl = vim.api.nvim_get_hl(0, { name = "NuntioDividerText", link = false })
+    local div_icon_hl = vim.api.nvim_get_hl(0, { name = "NuntioDividerIcon", link = false })
+    assert_nil(div_text_hl.bg, "NuntioDividerText has no forced background")
+    assert_nil(div_icon_hl.bg, "NuntioDividerIcon has no forced background")
+
+    -- Only the cursor-active request heading receives NuntioActiveSectionLine
+    vim.api.nvim_set_current_buf(http_buf)
+    vim.api.nvim_win_set_cursor(0, { 5, 0 })
+    Dividers.render_active(http_buf, true)
+    local active_ns = vim.api.nvim_create_namespace("nuntio_active_request")
+    local active_marks = vim.api.nvim_buf_get_extmarks(http_buf, active_ns, 0, -1, { details = true })
+    local found_active_line = false
+    for _, m in ipairs(active_marks) do
+      if m[2] == 4 and m[4].line_hl_group == "NuntioActiveSectionLine" then
+        found_active_line = true
+      end
+    end
+    assert_true(found_active_line, "active request heading receives NuntioActiveSectionLine")
 
     -- Verify :Nuntio user command registration & native cmdline completion
     dofile("plugin/nuntio.lua")
@@ -999,5 +1020,308 @@ describe("UI Overhaul: Commands, Completion & Configuration Presets", function()
     assert_eq(View.active_view, "headers", "legacy toggle_view switches body -> headers when open")
 
     reset_all()
+  end)
+end)
+
+describe("UI Overhaul: Response Rendering, Lossless JSON, Mixed Highlighting & Isolation", function()
+  it("formats JSON losslessly preserving key order, 64-bit ints, lexical numbers, nulls, and escapes", function()
+    local Utils = require("nuntio.utils")
+    local raw = '{"z_big":9007199254740993,"a_price":19.90,"sci":1e-5,"nil_val":null,"ok":true,"empty_obj":{},"empty_arr":[],"msg":"line1\\n\\"quoted\\"\\\\slash\\u00e9"}'
+    local formatted = Utils.format_json(raw)
+
+    local z_pos = formatted:find('"z_big": 9007199254740993', 1, true)
+    local a_pos = formatted:find('"a_price": 19.90', 1, true)
+    assert_true(z_pos ~= nil, "preserves 64-bit integer verbatim without float precision loss")
+    assert_true(a_pos ~= nil, "preserves trailing decimal zeros verbatim")
+    assert_true(z_pos < a_pos, "preserves original object key order instead of sorting")
+    assert_true(formatted:find('"sci": 1e-5', 1, true) ~= nil, "preserves scientific notation verbatim")
+    assert_true(formatted:find('"nil_val": null', 1, true) ~= nil, "preserves null literal")
+    assert_true(formatted:find('"empty_obj": {}', 1, true) ~= nil, "formats empty object cleanly")
+    assert_true(formatted:find('"empty_arr": []', 1, true) ~= nil, "formats empty array cleanly")
+    assert_true(formatted:find('"msg": "line1\\n\\"quoted\\"\\\\slash\\u00e9"', 1, true) ~= nil, "preserves RFC 8259 string escapes verbatim")
+
+    -- Standards-compliant Lua table encoding via Utils.json_encode (vim.NIL -> null, valid JSON escapes)
+    local encoded = Utils.json_encode({ empty = vim.NIL, text = 'a\nb"c\\d', flag = false }, true)
+    local decoded = vim.json.decode(encoded)
+    assert_eq(decoded.empty, vim.NIL, "vim.NIL round-trips as JSON null")
+    assert_eq(decoded.text, 'a\nb"c\\d', "strings with newlines/quotes/backslashes are valid JSON (no Lua %q bugs)")
+    assert_eq(decoded.flag, false)
+
+    -- Invalid / truncated JSON is returned unchanged without crashing
+    local bad = '{"unterminated": 123'
+    assert_eq(Utils.format_json(bad), bad, "invalid JSON returned unchanged")
+  end)
+
+  it("unifies Body and All rendering: formats JSON, applies filters, handles binary/empty/max_size, and avoids duplication", function()
+    reset_all()
+    local minified = '{"z_key":9007199254740993,"a_key":"hello","items":[{"id":1,"name":"Alpha"}]}'
+    local resp = make_resp({
+      name = "Simple search",
+      method = "GET",
+      url = "https://api.example.com/api/produtos/busca",
+      status = 200,
+      status_text = "OK",
+      http_version = "HTTP/2",
+      time = 1630,
+      headers = { ["content-type"] = "application/json", ["content-length"] = tostring(#minified) },
+      raw_headers = "HTTP/2 200\nContent-Type: application/json\nCache-Control: private\n\n",
+      body = minified,
+    })
+    Store.add_response(resp)
+
+    -- Compare Body and All view formatted payloads
+    View.active_view = "body"
+    View.display(resp)
+    local body_lines = vim.api.nvim_buf_get_lines(View.bufnr, 0, -1, false)
+    assert_true(#body_lines > 4, "Body view formats minified JSON across multiple lines")
+    assert_eq(body_lines[1], "{")
+
+    View.switch_view("headers_body")
+    local all_lines = vim.api.nvim_buf_get_lines(View.bufnr, 0, -1, false)
+    local all_text = table.concat(all_lines, "\n")
+
+    -- All view displays clean structured sections with real captured protocol and NO fabricated HTTP/1.1 or ### method/url
+    assert_true(all_lines[1]:find("RESPONSE HEADERS", 1, true) ~= nil, "All view starts with RESPONSE HEADERS")
+    assert_true(all_lines[1]:find("HTTP/2", 1, true) ~= nil, "All view preserves captured HTTP/2 protocol")
+    assert_true(all_text:find("HTTP/1.1", 1, true) == nil, "All view does NOT fabricate HTTP/1.1")
+    assert_true(all_text:find("### GET", 1, true) == nil, "All view does NOT repeat ### METHOD URL")
+    assert_true(all_text:find("RESPONSE BODY", 1, true) ~= nil and all_text:find("JSON", 1, true) ~= nil, "All view labels JSON body section")
+
+    -- Body section inside All view matches Body view line-for-line
+    local body_start_idx = nil
+    for i, l in ipairs(all_lines) do
+      if l:find("RESPONSE BODY", 1, true) then
+        body_start_idx = i + 1
+        break
+      end
+    end
+    assert_true(body_start_idx ~= nil, "located body section start")
+    local all_body_slice = {}
+    for i = body_start_idx, #all_lines do
+      table.insert(all_body_slice, all_lines[i])
+    end
+    assert_eq(#all_body_slice, #body_lines, "All view body has same line count as Body view")
+    for i = 1, #body_lines do
+      assert_eq(all_body_slice[i], body_lines[i], "All view body line " .. i .. " matches Body view")
+    end
+
+    -- Active filter applies consistently in All view too
+    Session.set_filter("$.items[0]", resp)
+    View.refresh(true)
+    local filtered_all = table.concat(vim.api.nvim_buf_get_lines(View.bufnr, 0, -1, false), "\n")
+    assert_true(filtered_all:find("FILTERED", 1, true) ~= nil, "All view indicates filtered body")
+    assert_true(filtered_all:find('"name": "Alpha"', 1, true) ~= nil, "All view renders filtered JSON body")
+    assert_true(filtered_all:find("z_key", 1, true) == nil, "All view excludes unfiltered fields")
+    Session.clear_filter(resp)
+
+    -- Response without captured protocol omits protocol instead of fabricating HTTP/1.1
+    local no_proto_resp = make_resp({
+      name = "No proto",
+      raw_headers = "Content-Type: application/json\n",
+      body = '{"ok":true}',
+    })
+    Store.add_response(no_proto_resp)
+    View.select_response(no_proto_resp, { open = true, force = true })
+    local no_proto_line1 = vim.api.nvim_buf_get_lines(View.bufnr, 0, 1, false)[1]
+    assert_eq(no_proto_line1, "RESPONSE HEADERS", "omits protocol when uncaptured")
+    assert_true(no_proto_line1:find("HTTP/1.1", 1, true) == nil, "never fabricates HTTP/1.1")
+
+    -- Binary response handled consistently in All view
+    local bin_resp = make_resp({
+      name = "Binary PNG",
+      headers = { ["content-type"] = "image/png" },
+      raw_headers = "HTTP/3 200\nContent-Type: image/png\n",
+      body = "\137PNG\r\n\26\n\0\0\0\rIHDR",
+    })
+    Store.add_response(bin_resp)
+    View.select_response(bin_resp, { open = true, force = true })
+    local bin_text = table.concat(vim.api.nvim_buf_get_lines(View.bufnr, 0, -1, false), "\n")
+    assert_true(bin_text:find("RESPONSE HEADERS", 1, true) ~= nil and bin_text:find("HTTP/3", 1, true) ~= nil, "preserves HTTP/3")
+    assert_true(bin_text:find("RESPONSE BODY", 1, true) ~= nil and bin_text:find("BINARY", 1, true) ~= nil, "labels binary body")
+    assert_true(bin_text:find("Binary response", 1, true) ~= nil, "shows unified binary notice")
+
+    -- Stats view displays captured protocol when present
+    View.switch_view("stats")
+    local stats_text = table.concat(vim.api.nvim_buf_get_lines(View.bufnr, 0, -1, false), "\n")
+    assert_true(stats_text:find("Protocol:", 1, true) ~= nil and stats_text:find("HTTP/3", 1, true) ~= nil, "Stats view shows captured protocol")
+
+    reset_all()
+  end)
+
+  it("highlights headers and body independently in All view without bleed or stale syntax on tab switches", function()
+    reset_all()
+    vim.cmd("syntax enable")
+
+    local resp = make_resp({
+      name = "Mixed Highlight Test",
+      http_version = "HTTP/2",
+      headers = { ["content-type"] = "application/json" },
+      raw_headers = "HTTP/2 200\nContent-Type: application/json\nCache-Control: private\n\n",
+      body = '{"name":"Alice","count":42,"active":true,"empty":null}',
+    })
+    Store.add_response(resp)
+
+    View.active_view = "headers_body"
+    View.display(resp)
+    local buf = View.bufnr
+    local win = View.winid
+
+    -- Headers have semantic extmarks in nuntio_view_content
+    local content_ns = vim.api.nvim_create_namespace("nuntio_view_content")
+    local marks = vim.api.nvim_buf_get_extmarks(buf, content_ns, 0, -1, { details = true })
+    local hls = {}
+    for _, m in ipairs(marks) do
+      if m[4] and m[4].hl_group then
+        hls[m[4].hl_group] = true
+      end
+    end
+    assert_true(hls["NuntioResponseSection"], "section headings highlighted")
+    assert_true(hls["NuntioHeaderKey"], "header keys highlighted")
+    assert_true(hls["NuntioHeaderDelim"], "header delimiter highlighted")
+    assert_true(hls["NuntioHeaderVal"], "header values highlighted")
+
+    -- Find the line containing `"name": "Alice"` and verify body language highlighting (Tree-sitter or Vim syntax)
+    local all_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local name_lnum = nil
+    for i, l in ipairs(all_lines) do
+      if l:find('"name"', 1, true) then
+        name_lnum = i
+        break
+      end
+    end
+    assert_true(name_lnum ~= nil, "found formatted JSON key line")
+
+    local has_ts = vim.treesitter.highlighter and vim.treesitter.highlighter.active[buf] ~= nil
+    if has_ts then
+      local ts_body = vim.inspect_pos(buf, name_lnum - 1, 3).treesitter
+      local ts_hdr = vim.inspect_pos(buf, 1, 2).treesitter
+      assert_true(#ts_body > 0, "Tree-sitter highlights JSON body region")
+      assert_eq(#ts_hdr, 0, "Tree-sitter does not bleed into HTTP header lines")
+    else
+      local syn_hdr = vim.api.nvim_win_call(win, function()
+        return vim.fn.synIDattr(vim.fn.synID(2, 1, 1), "name")
+      end)
+      local syn_key = vim.api.nvim_win_call(win, function()
+        return vim.fn.synIDattr(vim.fn.synID(name_lnum, 4, 1), "name")
+      end)
+      assert_eq(syn_hdr, "", "Vim JSON syntax does not bleed into HTTP header lines")
+      assert_true(syn_key:match("json") ~= nil, "Vim syntax fallback highlights JSON body region (got: " .. syn_key .. ")")
+    end
+
+    -- Switch to Body -> Headers -> Stats -> All to ensure clean teardown and no errors
+    View.switch_view("body")
+    assert_eq(vim.bo[buf].filetype, "json", "Body view restores pure json filetype")
+    View.switch_view("headers")
+    assert_eq(vim.bo[buf].filetype, "nuntio_headers", "Headers view uses isolated nuntio_headers filetype")
+    local hdr_marks = vim.api.nvim_buf_get_extmarks(buf, content_ns, 0, -1, { details = true })
+    assert_true(#hdr_marks > 0, "Headers view receives semantic extmarks")
+    View.switch_view("headers_body")
+    assert_eq(vim.bo[buf].filetype, "nuntio_response", "All view uses isolated nuntio_response filetype")
+
+    reset_all()
+  end)
+
+  it("isolates response buffers from document decorations, LSP attachment, and HTTP source detection", function()
+    reset_all()
+    local Utils = require("nuntio.utils")
+    local Lsp = require("nuntio.lsp")
+
+    local resp = make_resp({
+      name = "Isolation Check",
+      raw_headers = "HTTP/2 200\nContent-Type: application/json\n\n",
+      body = '{"ok":true}',
+    })
+    Store.add_response(resp)
+    View.display(resp)
+    local buf = View.bufnr
+
+    for _, view_id in ipairs({ "body", "headers", "headers_body", "stats", "verbose" }) do
+      View.switch_view(view_id)
+      assert_true(not Utils.is_http_document(buf), "response buffer is never treated as HTTP source document in view=" .. view_id)
+      local ft = vim.bo[buf].filetype
+      assert_true(ft ~= "http" and ft ~= "rest", "response buffer never uses http/rest filetype in view=" .. view_id .. " (got: " .. ft .. ")")
+
+      -- Attempting to render document decorations or attach LSP must be a strict no-op
+      Dividers.render(buf)
+      local sec_marks = vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_create_namespace("nuntio_sections"), 0, -1, {})
+      local act_marks = vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_create_namespace("nuntio_active_request"), 0, -1, {})
+      assert_eq(#sec_marks, 0, "no document section extmarks on response buffer")
+      assert_eq(#act_marks, 0, "no active-request document markers on response buffer")
+      assert_nil(Lsp.attach(buf), "LSP never attaches to response buffer")
+    end
+
+    reset_all()
+  end)
+
+  it("removes duplicated response metrics from virtual header when winbar is enabled, and restores them when winbar is disabled", function()
+    reset_all()
+    local resp = make_resp({
+      name = "Search products",
+      method = "GET",
+      url = "https://api.example.com/api/products",
+      status = 200,
+      status_text = "OK",
+      time = 1630,
+      stats = { size_download = 6100 },
+      body = '{"items":[]}',
+    })
+    Store.add_response(resp)
+
+    local function header_virt_text(buf)
+      local ns = vim.api.nvim_create_namespace("nuntio_response_header")
+      local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+      local lines = {}
+      for _, m in ipairs(marks) do
+        if m[4] and m[4].virt_lines then
+          for _, vl in ipairs(m[4].virt_lines) do
+            local parts = {}
+            for _, chunk in ipairs(vl) do
+              table.insert(parts, chunk[1])
+            end
+            table.insert(lines, table.concat(parts))
+          end
+        end
+      end
+      return table.concat(lines, "\n")
+    end
+
+    -- 1. Winbar enabled (default): virtual header has title + method/endpoint, NOT duplicated status/duration/size
+    Config.setup({ ui = { preset = "minimal" } })
+    View.display(resp)
+    local text_with_wb = header_virt_text(View.bufnr)
+    assert_true(text_with_wb:find("Search products", 1, true) ~= nil, "virtual header keeps request title")
+    assert_true(text_with_wb:find("GET", 1, true) ~= nil and text_with_wb:find("/api/products", 1, true) ~= nil, "virtual header keeps method and endpoint")
+    assert_true(text_with_wb:find("200 OK", 1, true) == nil, "virtual header does not duplicate status shown in winbar")
+    assert_true(text_with_wb:find("1.63s", 1, true) == nil, "virtual header does not duplicate duration shown in winbar")
+    assert_true(text_with_wb:find("6.1 KB", 1, true) == nil, "virtual header does not duplicate size shown in winbar")
+
+    -- 2. Winbar disabled: virtual header restores status/duration/size so metrics remain visible
+    Config.setup({ ui = { winbar = { enabled = false } } })
+    View.refresh(true)
+    local text_no_wb = header_virt_text(View.bufnr)
+    assert_true(text_no_wb:find("200 OK", 1, true) ~= nil, "virtual header shows status when winbar is disabled")
+    assert_true(text_no_wb:find("1.63s", 1, true) ~= nil, "virtual header shows duration when winbar is disabled")
+    assert_true(text_no_wb:find("6.1 KB", 1, true) ~= nil, "virtual header shows size when winbar is disabled")
+
+    reset_all()
+  end)
+
+  it("captures actual HTTP protocol versions including HTTP/2, HTTP/3, and redirect chains in Curl.parse_raw_headers", function()
+    local Curl = require("nuntio.transport.curl")
+
+    local s1, st1, h1, p1 = Curl.parse_raw_headers("HTTP/2 200\r\ncontent-type: application/json\r\n\r\n")
+    assert_eq(s1, 200)
+    assert_eq(st1, "")
+    assert_eq(p1, "HTTP/2")
+    assert_eq(h1["content-type"], "application/json")
+
+    local s2, st2, _, p2 = Curl.parse_raw_headers("HTTP/1.1 301 Moved Permanently\r\nLocation: https://ex.com\r\n\r\nHTTP/3 200\r\nContent-Type: text/plain\r\n\r\n")
+    assert_eq(s2, 200)
+    assert_eq(st2, "")
+    assert_eq(p2, "HTTP/3", "preserves final response protocol across redirect chain")
+
+    local s3, _, _, p3 = Curl.parse_raw_headers("Content-Type: text/plain\n")
+    assert_eq(s3, 0)
+    assert_nil(p3, "returns nil when no HTTP status line is present")
   end)
 end)

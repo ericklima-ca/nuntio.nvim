@@ -220,8 +220,8 @@ without clobbering user overrides:
   NuntioAssertPass / NuntioAssertFail  Assertion outcomes (distinct from HTTP)
   NuntioMethodGet .. NuntioMethodOptions
   NuntioWinbarActive / NuntioWinbarInactive / NuntioWinbarMeta
-  NuntioWinbarFilter / NuntioResponseTitle / NuntioResponseEndpoint
-  NuntioSectionLine / NuntioDividerIcon / NuntioDividerText
+  NuntioWinbarFilter / NuntioResponseTitle / NuntioResponseSection / NuntioResponseEndpoint
+  NuntioActiveSectionLine / NuntioDividerIcon / NuntioDividerText
   NuntioActiveRequest / NuntioDisplayedRequest / NuntioDivider
 
 Set `ui.icons = false` for plain-text fallback without Nerd Fonts.

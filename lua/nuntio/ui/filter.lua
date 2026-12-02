@@ -54,7 +54,9 @@ function M.eval(data_str, query)
 
   local val = JSONPath.extract(data_str, jp_query)
   if val ~= nil then
-    if type(val) == "table" then
+    if val == vim.NIL then
+      return true, "null"
+    elseif type(val) == "table" then
       return true, Utils.json_encode(val, true)
     else
       return true, tostring(val)
