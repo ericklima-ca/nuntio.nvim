@@ -233,6 +233,12 @@ Tab completion is supported for subcommands, view names (`:Nuntio view <Tab>`), 
 | `:Nuntio diff` | Compare the selected response against the previous response |
 | `:Nuntio filter` | Open interactive live response filter (JQ / JSONPath) |
 | `:Nuntio filter_clear` | Clear active filter on the selected response |
+| `:Nuntio explore` | Open contextual JSON Explorer actions at cursor (or tree view) |
+| `:Nuntio json_tree` | Open interactive collapsible JSON Tree Explorer |
+| `:Nuntio json_path` | Copy JSONPath under cursor to clipboard |
+| `:Nuntio generate_tests` | Generate smart `# @assert` checks from the active response |
+| `:Nuntio endpoints [spec]` | Browse OpenAPI endpoints grouped by tag and insert/run requests |
+| `:Nuntio openapi [arg]` | Load, reload, inspect (`status`), or `clear` OpenAPI specification |
 | `:Nuntio help` | Open contextual help popup for the current buffer |
 | `:Nuntio inspect` | Preview resolved request and cURL command without sending |
 | `:Nuntio curl` | Copy request under cursor as an executable `curl` command |
@@ -262,6 +268,9 @@ Inside the response buffer (`nuntio://response`), standard Vim navigation (`h/j/
 | `gy` | Copy complete response body (filtered when a filter is active) |
 | `gh` | Copy response headers |
 | `gY` | Copy originating request as cURL |
+| `gJ` | Open JSON Explorer actions / tree at cursor |
+| `gp` | Copy JSONPath at cursor |
+| `gA` | Generate `# @assert` tests from response |
 | `gH` | Open response history |
 | `gD` | Compare selected response against previous |
 | `gR` | Replay latest request |
@@ -303,6 +312,32 @@ Existing v1.0 configurations continue to work through automatic compatibility al
 ---
 
 ## Interactive Tools
+
+### OpenAPI Integration (`:Nuntio endpoints`, `:Nuntio openapi`)
+
+Discover, browse, and validate against OpenAPI 3.x and Swagger 2.0 specifications (`openapi.json`, `openapi.yaml`, `openapi.yml`, `swagger.json`, or live `https://.../openapi.json` URLs):
+
+- **Auto-discovery & directives**: Automatically discovers specs in the workspace (`opts.openapi.auto_discover = true`), or attach a specific file/URL per buffer with `# @openapi ./openapi.yaml` or `:Nuntio openapi https://api.example.com/openapi.json`.
+- **Interactive endpoint browser (`:Nuntio endpoints`)**: Grouped by tag with fuzzy filtering, live generated request preview (`<C-p>`), `<CR>` to insert a ready-to-run `.http` request (with `{param}` -> `{{param}}`, required headers/auth, and schema-generated JSON body), `<C-r>` to run immediately, and `<C-y>` to copy.
+- **Schema-aware LSP**: Endpoint path completion, query/header parameter completion, JSON request-body property & enum completion, rich Markdown hover docs on endpoints and body fields, and non-intrusive schema diagnostics (deprecated notices, missing required params/fields, type & enum validation).
+- **Zero mandatory dependencies**: JSON specs parse natively; YAML specs use `yq`, `python3` (PyYAML), or `ruby` when available and fall back to a built-in pure-Lua YAML parser.
+
+### Interactive JSON Explorer (`gJ`, `gp`, `:Nuntio explore`, `:Nuntio json_tree`)
+
+Inspect and act on JSON fields directly from both **Body** and **All** views:
+
+- **Live JSONPath breadcrumb**: Moving the cursor inside a JSON response displays the exact JSONPath (`$.items[0].price`) in the response statusline.
+- **Contextual actions (`gJ`)**: Copy JSONPath (`y`), copy raw/formatted value (`v`), insert `# @assert` into the originating request (`a`), extract `# @env-json-key` + export to session (`e`), copy chain reference `{{req.response.body.$.path}}` (`c`), filter to field or array projection (`f`), or launch the collapsible **JSON Tree Explorer** (`t`).
+- **Quick copy (`gp` / `:Nuntio json_path`)**: Copy the exact JSONPath under the cursor directly to your clipboard.
+
+### Automatic Assertion Generation (`gA`, `:Nuntio generate_tests`)
+
+Turn successful API responses into executable `# @assert` regression checks:
+
+- Suggests `status == <code>`, `header Content-Type contains <mime>`, and structural JSON `exists` checks (including representative array items and stable boolean/status flags).
+- Automatically recognizes volatile values (UUIDs, ISO/epoch timestamps, JWTs, hashes, tokens, request IDs) so it never embeds brittle values or sensitive secrets in generated assertions.
+- Performance thresholds (`duration < <ms>`) are explicitly **opt-in** (unchecked by default) and editable (`e`) before inserting.
+- Interactive checklist (`<Space>` toggle, `e` edit, `a`/`n`/`d` selection controls, `<CR>` insert deduplicated assertions directly above the originating request, `y` copy).
 
 ### Fuzzy Request Picker
 

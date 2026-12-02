@@ -68,6 +68,17 @@ function M.check()
   else
     vim.health.info("In-process LSP server disabled via config (opts.lsp.enable = false)")
   end
+
+  -- 7. OpenAPI YAML/JSON support check
+  local ok_yaml, Yaml = pcall(require, "nuntio.openapi.yaml")
+  if ok_yaml then
+    local backend = Yaml.available_backend()
+    if backend == "lua" then
+      vim.health.info("OpenAPI JSON supported natively; YAML uses built-in pure-Lua fallback (install yq, python3-yaml, or ruby for full YAML 1.2).")
+    else
+      vim.health.ok(string.format("OpenAPI JSON supported natively; YAML loader using '%s' backend.", backend))
+    end
+  end
 end
 
 return M

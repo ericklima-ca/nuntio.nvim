@@ -2,6 +2,8 @@ local Document = require("nuntio.parser.document")
 local Dynamic = require("nuntio.parser.dynamic")
 local Env = require("nuntio.env")
 local JsonPath = require("nuntio.parser.jsonpath")
+local OpenApi = require("nuntio.openapi")
+local OpenApiSpec = require("nuntio.openapi.spec")
 local Sources = require("nuntio.lsp.sources")
 local Store = require("nuntio.store")
 
@@ -219,9 +221,26 @@ function M.get_hover(bufnr, lnum, col)
     end
   end
 
-  -- 4. Check for HTTP Method at cursor
-  local method = line:match("^%s*([A-Z]+)%s")
+  -- 4. Check for HTTP request line (method word vs OpenAPI endpoint URL)
+  local m_start, m_end, method, url_part = line:find("^%s*([A-Z]+)%s+(.*)$")
   if method then
+    local c = col + 1
+    -- If cursor is past the method keyword on the URL/path, prefer OpenAPI endpoint docs when available
+    if c > (m_start + #method) and url_part and url_part ~= "" then
+      local oa_spec = OpenApi.get_for_buffer(bufnr)
+      if oa_spec then
+        local ep = OpenApiSpec.match_request(oa_spec, method, url_part)
+        if ep then
+          return {
+            contents = {
+              kind = "markdown",
+              value = OpenApiSpec.format_endpoint_markdown(ep),
+            },
+          }
+        end
+      end
+    end
+
     for _, m in ipairs(Sources.methods) do
       if m.name == method then
         return {
@@ -245,6 +264,49 @@ function M.get_hover(bufnr, lnum, col)
             value = "### HTTP Header: `" .. h.name .. "`\n\n" .. h.doc,
           },
         }
+      end
+    end
+  end
+
+  -- 6. Check for OpenAPI JSON request-body property hover
+  local json_key = line:match('^%s*"([%w_%-]+)"%s*:')
+  if json_key then
+    local oa_spec = OpenApi.get_for_buffer(bufnr)
+    if oa_spec then
+      local blocks = Document.parse_document(lines)
+      local block = Document.get_block_at_line(blocks, lnum + 1)
+      if block and not block.is_shared then
+        local ep = OpenApiSpec.match_request(oa_spec, block.method, block.url)
+        local sch = ep and ep.request_body and ep.request_body.schema
+        local prop = sch and sch.properties and sch.properties[json_key]
+        if prop then
+          local is_req = false
+          for _, r in ipairs(sch.required or {}) do
+            if r == json_key then is_req = true; break end
+          end
+          local doc_lines = {
+            string.format("### Schema Field: `%s`", json_key),
+            string.format("- **Endpoint**: `%s %s`", ep.method, ep.path),
+            string.format("- **Type**: `%s`", OpenApiSpec.describe_type(prop)),
+            string.format("- **Required**: %s", is_req and "Yes" or "No"),
+          }
+          if prop.default ~= nil and prop.default ~= vim.NIL then
+            table.insert(doc_lines, "- **Default**: `" .. tostring(prop.default) .. "`")
+          end
+          if prop.example ~= nil and prop.example ~= vim.NIL then
+            table.insert(doc_lines, "- **Example**: `" .. tostring(prop.example) .. "`")
+          end
+          if prop.description and prop.description ~= "" then
+            table.insert(doc_lines, "")
+            table.insert(doc_lines, prop.description)
+          end
+          return {
+            contents = {
+              kind = "markdown",
+              value = table.concat(doc_lines, "\n"),
+            },
+          }
+        end
       end
     end
   end

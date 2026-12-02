@@ -471,4 +471,36 @@ function M.lsp_restart()
   require("nuntio.lsp").restart()
 end
 
+--- Browse OpenAPI endpoints grouped by tag and insert or run generated requests
+---@param source? string Optional OpenAPI file path or URL
+function M.endpoints(source)
+  require("nuntio.ui.endpoints").open(source)
+end
+
+--- Load, reload, inspect, or clear active OpenAPI specification
+---@param arg? string File path, URL, "status", "reload", or "clear"
+function M.openapi(arg)
+  require("nuntio.openapi").command(arg)
+end
+
+--- Open contextual JSON Explorer actions at cursor (or tree explorer outside JSON body)
+function M.explore()
+  require("nuntio.ui.json_explorer").open_actions()
+end
+
+--- Open interactive collapsible JSON Tree Explorer for the selected response
+function M.json_tree()
+  require("nuntio.ui.json_explorer").open_tree()
+end
+
+--- Copy the JSONPath under cursor in the response window
+function M.json_path()
+  require("nuntio.ui.json_explorer").copy_path_at_cursor()
+end
+
+--- Open interactive `# @assert` generator for the selected or cursor request's response
+function M.generate_tests()
+  require("nuntio.ui.test_gen_view").open()
+end
+
 return M

@@ -12,6 +12,26 @@ import http.server, socketserver, threading, time, json
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/openapi.json":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            spec = {
+                "openapi": "3.0.3",
+                "info": {"title": "Live Test API", "version": "1.2.0"},
+                "servers": [{"url": "http://127.0.0.1:19877"}],
+                "paths": {
+                    "/user": {
+                        "get": {
+                            "tags": ["users"],
+                            "summary": "Fetch test user",
+                            "responses": {"200": {"description": "OK"}}
+                        }
+                    }
+                }
+            }
+            self.wfile.write(json.dumps(spec).encode("utf-8"))
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("X-Server", "nuntio-test-server")
@@ -445,6 +465,25 @@ GET http://127.0.0.1:19877/after
     assert_nil(state)
     assert_true(err:find("unknown request 'nowhere'", 1, true) ~= nil, err)
     assert_nil(Load.active)
+  end)
+
+  it("fetches and parses a live OpenAPI specification over HTTP", function()
+    local OpenApi = require("nuntio.openapi")
+    OpenApi.clear()
+    local done, loaded_spec, load_err = false, nil, nil
+    OpenApi.load("http://127.0.0.1:19877/openapi.json", function(sp, err)
+      done = true
+      loaded_spec = sp
+      load_err = err
+    end, { force = true })
+    vim.wait(3000, function() return done end, 50)
+    assert_true(done, "OpenAPI URL fetch finished")
+    assert_nil(load_err, "no fetch error: " .. tostring(load_err))
+    assert_not_nil(loaded_spec, "spec loaded")
+    assert_eq(loaded_spec.title, "Live Test API")
+    assert_eq(#loaded_spec.endpoints, 1)
+    assert_eq(loaded_spec.endpoints[1].path, "/user")
+    OpenApi.clear()
   end)
 
   -- Terminate background server

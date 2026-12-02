@@ -1,8 +1,11 @@
 local Assertions = require("nuntio.assertions")
+local Config = require("nuntio.config")
 local Document = require("nuntio.parser.document")
 local Env = require("nuntio.env")
 local Load = require("nuntio.load")
 local LoadData = require("nuntio.load.data")
+local OpenApi = require("nuntio.openapi")
+local OpenApiSpec = require("nuntio.openapi.spec")
 local Scenario = require("nuntio.load.scenario")
 
 local M = {}
@@ -180,6 +183,20 @@ function M.check(bufnr)
       end
     end
 
+    -- 0c. Validate `# @openapi` directive (check missing local spec files)
+    local oa_col, oa_expr = directive(line, "openapi")
+    if oa_col then
+      local oa_target = vim.trim(oa_expr or "")
+      if oa_target == "" then
+        flag(l_idx, line, oa_col, "Invalid @openapi: specify a local file path or HTTP(S) URL")
+      elseif not OpenApi.is_url(oa_target) then
+        local abs_spec = OpenApi.resolve_path(oa_target, buf_dir)
+        if not vim.uv.fs_stat(abs_spec) then
+          flag(l_idx, line, oa_col, "Invalid @openapi: specification file not found: '" .. oa_target .. "'")
+        end
+      end
+    end
+
     -- 0b. Validate `# @assert` syntax (comment lines are skipped below)
     local assert_col, assert_expr = line:match("^%s*#%s*@assert()(.*)$")
     if assert_col and (assert_expr == "" or assert_expr:match("^%s")) then
@@ -276,6 +293,34 @@ function M.check(bufnr)
           source = "nuntio",
           message = "Missing target URL for HTTP " .. m_word .. " request",
         })
+      end
+    end
+  end
+
+  -- 4. Schema-aware OpenAPI diagnostics (when a spec is active and diagnostics are enabled)
+  local oa_cfg = Config.get().openapi or {}
+  if oa_cfg.diagnostics ~= false then
+    local oa_spec = OpenApi.get_for_buffer(bufnr)
+    if oa_spec then
+      for _, b in ipairs(blocks) do
+        if not b.is_shared and b.url and b.url ~= "" then
+          local ep = OpenApiSpec.match_request(oa_spec, b.method, b.url)
+          if ep then
+            local issues = OpenApiSpec.validate_block(ep, b, lines)
+            for _, iss in ipairs(issues) do
+              table.insert(diagnostics, {
+                bufnr = bufnr,
+                lnum = iss.lnum,
+                end_lnum = iss.lnum,
+                col = iss.col,
+                end_col = iss.end_col,
+                severity = iss.severity,
+                source = "nuntio-openapi",
+                message = iss.message,
+              })
+            end
+          end
+        end
       end
     end
   end

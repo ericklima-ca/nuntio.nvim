@@ -21,6 +21,12 @@ local header_ns = vim.api.nvim_create_namespace("nuntio_response_header")
 ---@type table<integer, { tree: any, hl: any }>
 local embedded_ts = {}
 
+--- Active JSON body region context for cursor-aware JSON Explorer (Body and All views)
+---@type { buf: integer, view_id: string, body_start_row: integer, json_str: string, cache_key: string, resp: NuntioStoredResponse }|nil
+local last_json_context = nil
+---@type string|nil
+local last_statusline_breadcrumb = nil
+
 --- Filetypes eligible for embedded Tree-sitter / Vim syntax highlighting in the All view
 local EMBEDDED_BODY_LANGS = {
   json = true,
@@ -1022,14 +1028,31 @@ local function render_virtual_header(buf, resp, win_width, notice)
 end
 
 --- Render a restrained, width-aware window-local statusline for split response windows.
+--- Displays the live JSONPath breadcrumb on the left when cursor is inside a JSON payload.
 ---@param win_width integer
+---@param breadcrumb? string
 ---@return string
-local function render_statusline(win_width)
+local function render_statusline(win_width, breadcrumb)
   local sep = Format.symbol("sep")
   local close_k = Keymaps.get_key("close")
   local filter_k = Keymaps.get_key("filter")
+  local explore_k = Keymaps.get_key("json_explore")
   local help_k = Keymaps.get_key("help")
   local next_k = Keymaps.get_key("next_view")
+
+  if breadcrumb and breadcrumb ~= "" then
+    local right_parts = {}
+    if explore_k then table.insert(right_parts, explore_k .. " Explore") end
+    if help_k and win_width >= 48 then table.insert(right_parts, help_k .. " Help") end
+    local right_text = table.concat(right_parts, sep)
+    local right_w = vim.fn.strdisplaywidth(right_text)
+    local path_budget = math.max(8, win_width - (right_w > 0 and (right_w + 4) or 2))
+    local short_path = Format.truncate_display(breadcrumb, path_budget, "middle")
+    if right_w > 0 and vim.fn.strdisplaywidth(short_path) + right_w + 4 <= win_width then
+      return " %#NuntioExplorerPath#" .. Format.escape_statusline(short_path) .. "%*%=%#NuntioStatuslineMuted#" .. Format.escape_statusline(right_text) .. "%* "
+    end
+    return " %#NuntioExplorerPath#" .. Format.escape_statusline(Format.truncate_display(breadcrumb, math.max(8, win_width - 2), "middle")) .. "%* "
+  end
 
   local parts = {}
   if close_k then table.insert(parts, close_k .. " Close") end
@@ -1049,6 +1072,42 @@ local function render_statusline(win_width)
   end
 
   return " %#NuntioStatuslineMuted#" .. Format.escape_statusline(text) .. "%*"
+end
+
+--- Update the response statusline JSONPath breadcrumb when cursor moves in a JSON view.
+local function update_cursor_statusline()
+  if not last_json_context then return end
+  local win = Session.state.winid
+  if not win or not vim.api.nvim_win_is_valid(win) or Session.state.panel_mode ~= "response" then
+    return
+  end
+  if vim.api.nvim_win_get_config(win).relative ~= "" then
+    return
+  end
+  local ok, explorer = pcall(require, "nuntio.ui.json_explorer")
+  if not ok then return end
+  local bc = explorer.get_cursor_breadcrumb()
+  if bc == last_statusline_breadcrumb then
+    return
+  end
+  last_statusline_breadcrumb = bc
+  local win_w = vim.api.nvim_win_get_width(win)
+  vim.api.nvim_set_option_value("statusline", render_statusline(win_w, bc), { scope = "local", win = win })
+end
+
+--- Return the active JSON body context (buffer, body_start_row, json_str, resp) for JSON Explorer,
+--- or nil if the currently rendered response view does not contain JSON.
+---@return { buf: integer, view_id: string, body_start_row: integer, json_str: string, cache_key: string, resp: NuntioStoredResponse }|nil
+function M.get_json_body_context()
+  if not last_json_context then return nil end
+  local buf = last_json_context.buf
+  if not buf or not vim.api.nvim_buf_is_valid(buf) or buf ~= Session.state.bufnr then
+    return nil
+  end
+  if Session.state.displayed_id ~= last_json_context.resp.id then
+    return nil
+  end
+  return last_json_context
 end
 
 --- Register resize autocmds once so winbar, virtual header, and float geometry adapt cleanly.
@@ -1102,12 +1161,23 @@ local function ensure_buffer()
     Keymaps.apply_response_keymaps(buf)
 
     local group = vim.api.nvim_create_augroup("NuntioResponseBuf_" .. buf, { clear = true })
+    vim.api.nvim_create_autocmd("CursorMoved", {
+      group = group,
+      buffer = buf,
+      callback = function()
+        update_cursor_statusline()
+      end,
+    })
     vim.api.nvim_create_autocmd({ "BufWipeout", "BufDelete" }, {
       group = group,
       buffer = buf,
       once = true,
       callback = function()
         clear_embedded_highlighting(buf)
+        last_json_context = nil
+        last_statusline_breadcrumb = nil
+        local ok_exp, exp = pcall(require, "nuntio.ui.json_explorer")
+        if ok_exp and exp.clear_cache then exp.clear_cache() end
         if Session.state.bufnr == buf then
           Session.state.bufnr = nil
           Session.state.displayed_id = nil
@@ -1299,7 +1369,15 @@ function M.refresh_chrome(notice)
         title = " " .. title_text .. " ",
       })
     else
-      vim.api.nvim_set_option_value("statusline", render_statusline(win_w), { scope = "local", win = win })
+      local bc = nil
+      if last_json_context and last_json_context.buf == buf then
+        local ok_exp, exp = pcall(require, "nuntio.ui.json_explorer")
+        if ok_exp then
+          bc = exp.get_cursor_breadcrumb()
+        end
+      end
+      last_statusline_breadcrumb = bc
+      vim.api.nvim_set_option_value("statusline", render_statusline(win_w, bc), { scope = "local", win = win })
     end
 
     -- Reveal virtual header lines above line 1 when viewport is anchored at the top
@@ -1478,6 +1556,33 @@ local function render_view(resp, force)
 
   Session.state.displayed_id = resp.id
   Session.state.last_render_sig = render_sig
+
+  -- Update JSON Explorer context for Body & All JSON views
+  last_json_context = nil
+  last_statusline_breadcrumb = nil
+  if view_id == "body" and ft == "json" then
+    last_json_context = {
+      buf = buf,
+      view_id = view_id,
+      body_start_row = 0,
+      json_str = table.concat(content_lines, "\n"),
+      cache_key = render_sig,
+      resp = resp,
+    }
+  elseif view_id == "headers_body" and all_layout and all_layout.body_ft == "json" and not all_layout.body_is_placeholder then
+    local body_slice = {}
+    for i = all_layout.body_start_row + 1, #content_lines do
+      table.insert(body_slice, content_lines[i])
+    end
+    last_json_context = {
+      buf = buf,
+      view_id = view_id,
+      body_start_row = all_layout.body_start_row,
+      json_str = table.concat(body_slice, "\n"),
+      cache_key = render_sig,
+      resp = resp,
+    }
+  end
 
   M.refresh_chrome(notice)
   notify_document_markers()

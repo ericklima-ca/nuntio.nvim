@@ -74,6 +74,9 @@ local test_files = {
   "tests/spec/curl_import_spec.lua",
   "tests/spec/ui_spec.lua",
   "tests/spec/ui_overhaul_spec.lua",
+  "tests/spec/json_explorer_spec.lua",
+  "tests/spec/test_gen_spec.lua",
+  "tests/spec/openapi_spec.lua",
   "tests/spec/integration_spec.lua",
   "tests/spec/lsp_spec.lua",
 }

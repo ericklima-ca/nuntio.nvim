@@ -162,13 +162,21 @@ local function apply_highlights()
   set_hl("NuntioChainVal", { link = "String" })
   set_hl("NuntioChainSummary", { link = "Title" })
 
-  -- Pickers & Help
+  -- Pickers, Help, JSON Explorer, Assertion Generator & OpenAPI
   set_hl("NuntioPickerSelected", { link = "Title" })
   set_hl("NuntioPickerMatch", { link = "Search" })
   set_hl("NuntioHelpTitle", { link = "Title" })
   set_hl("NuntioHelpSection", { link = "Identifier" })
   set_hl("NuntioHelpKey", { link = "Special" })
   set_hl("NuntioHelpDesc", { link = "Normal" })
+  set_hl("NuntioExplorerPath", { link = "Special" })
+  set_hl("NuntioExplorerType", { link = "Type" })
+  set_hl("NuntioExplorerKey", { link = "Identifier" })
+  set_hl("NuntioTag", { link = "Title" })
+  set_hl("NuntioDeprecated", { link = "DiagnosticWarn" })
+  set_hl("NuntioRequired", { link = "DiagnosticError" })
+  set_hl("NuntioCheckboxChecked", { link = "DiagnosticOk" })
+  set_hl("NuntioCheckboxUnchecked", { link = "Comment" })
 end
 
 --- Initialize all highlight groups and keep them synced across colorscheme changes

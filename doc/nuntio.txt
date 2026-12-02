@@ -19,6 +19,9 @@ CONTENTS                                                     *nuntio-contents*
   14. Health Check .......................................... |nuntio-health|
   15. Response Assertions ................................... |nuntio-assertions|
   16. Load Testing .......................................... |nuntio-load|
+  17. OpenAPI Integration ................................... |nuntio-openapi|
+  18. Interactive JSON Explorer ............................. |nuntio-json-explorer|
+  19. Automatic Assertion Generation ........................ |nuntio-generate-tests|
 
 ==============================================================================
 1. OVERVIEW                                                  *nuntio-overview*
@@ -170,6 +173,12 @@ COMMANDS                                                *nuntio-commands-list*
 :Nuntio diff             Compare selected response against previous
 :Nuntio filter           Open interactive live response filter (JQ/JSONPath)
 :Nuntio filter_clear     Clear active filter on selected response
+:Nuntio explore          Open contextual JSON Explorer actions (or tree)
+:Nuntio json_tree        Open interactive collapsible JSON Tree Explorer
+:Nuntio json_path        Copy JSONPath under cursor to clipboard
+:Nuntio generate_tests   Generate smart # @assert tests from active response
+:Nuntio endpoints [src]  Browse OpenAPI endpoints grouped by tag
+:Nuntio openapi [arg]    Load, reload, inspect (status), or clear OpenAPI spec
 :Nuntio help             Open contextual help for current buffer
 :Nuntio inspect          Preview resolved request and curl command
 :Nuntio curl             Copy request at cursor as cURL command
@@ -202,6 +211,9 @@ individually disableable under `ui.keymaps`:
   gy                Copy response body (filtered if a filter is active)
   gh                Copy response headers
   gY                Copy originating request as cURL
+  gJ                Open JSON Explorer actions / tree at cursor
+  gp                Copy JSONPath at cursor
+  gA                Generate # @assert tests from response
   gH                Open response history picker
   gD                Compare selected response against previous
   gR                Replay latest request
@@ -458,5 +470,57 @@ LIMITS:                                                  *nuntio-load-limits*
   load.curl.max_duration      300 (seconds)
 Client-bound overhead (>30% local time) is flagged on completion; use oha,
 vegeta, or k6 for multi-thousand req/s throughput.
+
+==============================================================================
+17. OPENAPI INTEGRATION                                       *nuntio-openapi*
+
+Nuntio discovers and loads OpenAPI 3.x and Swagger 2.0 specifications from
+local JSON/YAML files or live HTTP(S) URLs.
+
+DISCOVERY PRIORITY:
+  1. Buffer directive: `# @openapi ./openapi.yaml` or `# @openapi https://...`
+  2. Manual load:      `:Nuntio openapi <path|url>`
+  3. Config:           `opts.openapi.spec = "path/or/url"`
+  4. Auto-discovery:   `openapi.{json,yaml,yml}`, `swagger.{json,yaml,yml}`
+                       (controlled by `opts.openapi.auto_discover`)
+
+ENDPOINTS PICKER:
+Run `:Nuntio endpoints [path|url]` to browse endpoints grouped by tag:
+  <CR>    Insert generated .http request into active buffer
+  <C-r>   Run endpoint immediately
+  <C-p>   Toggle generated request preview pane
+  <C-y>   Copy generated request to clipboard
+
+SCHEMA-AWARE LSP:
+When a specification is active, `nuntio-lsp` provides endpoint path
+completions, query/header parameter completions, JSON request-body property
+and enum completions, Markdown hover documentation, and non-intrusive schema
+diagnostics (controlled by `opts.openapi.diagnostics`).
+
+==============================================================================
+18. INTERACTIVE JSON EXPLORER                           *nuntio-json-explorer*
+
+Inspect and act on JSON fields directly in both `Body` and `All` views:
+- Moving the cursor inside a JSON response displays the live JSONPath
+  breadcrumb (`$.items[0].price`) in the response statusline.
+- Press `gp` (or `:Nuntio json_path`) to copy the JSONPath at cursor.
+- Press `gJ` (or `:Nuntio explore`) to open contextual actions:
+    y  Copy JSONPath               v  Copy field value
+    a  Create # @assert            e  Extract # @env-json-key variable
+    c  Copy chain reference        f  Filter response (field / array items)
+    t  Open collapsible JSON Tree Explorer (`:Nuntio json_tree`)
+
+==============================================================================
+19. AUTOMATIC ASSERTION GENERATION                     *nuntio-generate-tests*
+
+Run `:Nuntio generate_tests` (or press `gA` in the response window) to turn a
+response into `# @assert` directives:
+- Suggests status, base Content-Type, and structural JSON `exists` checks.
+- Automatically detects volatile fields (UUIDs, timestamps, JWTs, hashes,
+  tokens, request IDs) and never embeds sensitive values.
+- Performance thresholds (`duration < N`) are opt-in (unchecked by default)
+  and editable (`e`) before inserting.
+- Press `<Space>` to toggle items, `<CR>` to insert deduplicated directives
+  directly above the originating request, or `y` to copy to clipboard.
 
 vim:tw=78:ts=8:ft=help:norl:

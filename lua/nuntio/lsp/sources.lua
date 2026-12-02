@@ -299,6 +299,12 @@ M.directives = {
     doc = "# @secret <variable> [prompt_message]\n\nPrompts the user interactively with a masked password input before running the request. Never stored on disk.",
   },
   {
+    name = "@openapi",
+    insert_text = "@openapi ",
+    detail = "Attach OpenAPI / Swagger specification",
+    doc = "# @openapi <path_or_url>\n\nAttaches an OpenAPI 3.x or Swagger 2.0 specification (`.json`, `.yaml`, `.yml`, or live `https://.../openapi.json` URL) to this buffer for `:Nuntio endpoints`, schema-aware completions, hover docs, and request validation.",
+  },
+  {
     name = "@assert",
     insert_text = "@assert ",
     detail = "Assert on the response",

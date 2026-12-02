@@ -33,11 +33,11 @@ function M.create_server()
       return {
         serverInfo = {
           name = "nuntio-lsp",
-          version = "1.1.2",
+          version = "1.2.0",
         },
         capabilities = {
           completionProvider = {
-            triggerCharacters = { "@", "#", "{", "$", ":", "<", "/", ".", "-" },
+            triggerCharacters = { "@", "#", "{", "$", ":", "<", "/", ".", "-", "?", "&", '"' },
             resolveProvider = false,
           },
           hoverProvider = true,

@@ -77,6 +77,24 @@ function M.response_definitions()
       fn = function() require("nuntio.ui.view").copy_as_curl() end,
     },
     {
+      id = "json_explore",
+      group = "Actions",
+      desc = "JSON Explorer / actions at cursor",
+      fn = function() require("nuntio.ui.json_explorer").open_actions() end,
+    },
+    {
+      id = "copy_jsonpath",
+      group = "Actions",
+      desc = "Copy JSONPath at cursor",
+      fn = function() require("nuntio.ui.json_explorer").copy_path_at_cursor() end,
+    },
+    {
+      id = "generate_tests",
+      group = "Actions",
+      desc = "Generate # @assert tests",
+      fn = function() require("nuntio.ui.test_gen_view").open() end,
+    },
+    {
       id = "history",
       group = "Actions",
       desc = "Open response history",

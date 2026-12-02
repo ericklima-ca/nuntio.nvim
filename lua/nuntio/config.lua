@@ -46,6 +46,9 @@ local M = {}
 ---@field copy_body? string|false
 ---@field copy_headers? string|false
 ---@field copy_curl? string|false
+---@field copy_jsonpath? string|false
+---@field json_explore? string|false
+---@field generate_tests? string|false
 ---@field replay? string|false
 
 ---@class NuntioUIConfig
@@ -77,6 +80,12 @@ local M = {}
 ---@field curl? { max_concurrency?: integer, max_requests?: integer, max_duration?: integer }
 ---@field client_bound_threshold? number
 
+---@class NuntioOpenApiConfig
+---@field auto_discover? boolean Automatically discover openapi.{json,yaml,yml} / swagger.{json,yaml,yml} in workspace
+---@field spec? string|string[] Explicit OpenAPI file path(s) or HTTP(S) URL(s)
+---@field base_url_var? string Variable name used in generated requests (e.g. "BASE" -> {{BASE}})
+---@field diagnostics? boolean Enable schema-aware OpenAPI LSP diagnostics when a spec is active
+
 ---@class NuntioConfig
 ---@field default_env? string
 ---@field environment_scope? "b"|"g"
@@ -90,6 +99,7 @@ local M = {}
 ---@field lsp? NuntioLspConfig
 ---@field ui? NuntioUIConfig
 ---@field load? NuntioLoadConfig
+---@field openapi? NuntioOpenApiConfig
 
 local VALID_VIEWS = {
   body = "body",
@@ -272,6 +282,9 @@ M.defaults = {
       copy_body = "gy",
       copy_headers = "gh",
       copy_curl = "gY",
+      copy_jsonpath = "gp",
+      json_explore = "gJ",
+      generate_tests = "gA",
       replay = "gR",
     },
     picker = "auto",
@@ -295,6 +308,12 @@ M.defaults = {
       max_duration = 300,
     },
     client_bound_threshold = 0.3,
+  },
+  openapi = {
+    auto_discover = true,
+    spec = nil,
+    base_url_var = "BASE",
+    diagnostics = true,
   },
 }
 

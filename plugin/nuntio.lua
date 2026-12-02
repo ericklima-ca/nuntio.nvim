@@ -22,6 +22,12 @@ local subcommands = {
   diff = function() require("nuntio").diff() end,
   filter = function() require("nuntio").filter() end,
   filter_clear = function() require("nuntio").filter_clear() end,
+  explore = function() require("nuntio").explore() end,
+  json_tree = function() require("nuntio").json_tree() end,
+  json_path = function() require("nuntio").json_path() end,
+  generate_tests = function() require("nuntio").generate_tests() end,
+  endpoints = function(src) require("nuntio").endpoints(src) end,
+  openapi = function(arg) require("nuntio").openapi(arg) end,
   help = function(ctx) require("nuntio").help(ctx) end,
   inspect = function() require("nuntio").inspect() end,
   curl = function() require("nuntio").copy_as_curl() end,
@@ -99,6 +105,8 @@ end, {
       return filter_completions({ "all", "request" }, arglead)
     elseif sub == "help" then
       return filter_completions({ "response", "http", "load" }, arglead)
+    elseif sub == "openapi" then
+      return filter_completions({ "status", "reload", "clear" }, arglead)
     elseif sub == "load" then
       return filter_completions({ "requests=", "iterations=", "concurrency=", "duration=", "timeout=" }, arglead)
     end
