@@ -83,8 +83,12 @@ local M = {}
 ---@class NuntioOpenApiConfig
 ---@field auto_discover? boolean Automatically discover openapi.{json,yaml,yml} / swagger.{json,yaml,yml} in workspace
 ---@field spec? string|string[] Explicit OpenAPI file path(s) or HTTP(S) URL(s)
+---@field sources? table<string, NuntioOpenApiSourceConfig> Per-URL or per-origin OpenAPI auth & transport settings
 ---@field base_url_var? string Variable name used in generated requests (e.g. "BASE" -> {{BASE}})
 ---@field diagnostics? boolean Enable schema-aware OpenAPI LSP diagnostics when a spec is active
+---@field allow_insecure_http? boolean Allow sending OpenAPI spec auth over plain http:// (default false; local dev only)
+---@field auto_fetch_remote? boolean Automatically fetch untrusted `# @openapi https://...` directives in background (default false)
+---@field trust_localhost? boolean Trust localhost/127.0.0.1 remote OpenAPI directives automatically (default true)
 
 ---@class NuntioConfig
 ---@field default_env? string
@@ -312,8 +316,12 @@ M.defaults = {
   openapi = {
     auto_discover = true,
     spec = nil,
+    sources = {},
     base_url_var = "BASE",
     diagnostics = true,
+    allow_insecure_http = false,
+    auto_fetch_remote = false,
+    trust_localhost = true,
   },
 }
 

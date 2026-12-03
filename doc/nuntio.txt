@@ -178,7 +178,8 @@ COMMANDS                                                *nuntio-commands-list*
 :Nuntio json_path        Copy JSONPath under cursor to clipboard
 :Nuntio generate_tests   Generate smart # @assert tests from active response
 :Nuntio endpoints [src]  Browse OpenAPI endpoints grouped by tag
-:Nuntio openapi [arg]    Load, reload, inspect (status), or clear OpenAPI spec
+:Nuntio openapi [arg]    Load, status, reload, clear, auth [url], or trust [url]
+                         OpenAPI spec
 :Nuntio help             Open contextual help for current buffer
 :Nuntio inspect          Preview resolved request and curl command
 :Nuntio curl             Copy request at cursor as cURL command
@@ -483,6 +484,33 @@ DISCOVERY PRIORITY:
   3. Config:           `opts.openapi.spec = "path/or/url"`
   4. Auto-discovery:   `openapi.{json,yaml,yml}`, `swagger.{json,yaml,yml}`
                        (controlled by `opts.openapi.auto_discover`)
+
+AUTHENTICATED SPEC RETRIEVAL & SECURITY:
+Protected OpenAPI endpoints are configured separately from `.http` API request
+credentials via `opts.openapi.sources` (keyed by exact URL or origin) using
+OS environment variables (`vim.env`) only: >lua
+  openapi = {
+    sources = {
+      ["https://api.example.com/openapi.json"] = {
+        auth = { type = "bearer", env = "DOCS_TOKEN" },
+      },
+      ["https://docs.example.com"] = {
+        auth = { type = "header", name = "X-Docs-Token", env = "DOCS_KEY" },
+      },
+    },
+  }
+<
+Supported `auth.type` values: `"bearer"` (`env`), `"header"` (`name`, `env`,
+optional `prefix`), and `"basic"` (`user_env`, `pass_env`).
+- Run `:Nuntio openapi auth [url]` to enter masked in-memory credentials for
+  the current Neovim session (never persisted; wiped by `:Nuntio openapi clear`).
+- Run `:Nuntio openapi trust [url]` (or `:Nuntio endpoints`) to trust a remote
+  `# @openapi https://...` directive before background LSP fetching.
+- Credentials require HTTPS by default (`allow_insecure_http = false`), are
+  passed via `curl -q -sS -K -` stdin (never argv), and are never forwarded
+  across origins or over HTTPS->HTTP redirects.
+- HTTP 401/403 and HTML SSO login pages are detected before parsing and cached
+  until `:Nuntio openapi reload`, `:Nuntio openapi auth`, or `:Nuntio openapi clear`.
 
 ENDPOINTS PICKER:
 Run `:Nuntio endpoints [path|url]` to browse endpoints grouped by tag:

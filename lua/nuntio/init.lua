@@ -477,10 +477,10 @@ function M.endpoints(source)
   require("nuntio.ui.endpoints").open(source)
 end
 
---- Load, reload, inspect, or clear active OpenAPI specification
----@param arg? string File path, URL, "status", "reload", or "clear"
-function M.openapi(arg)
-  require("nuntio.openapi").command(arg)
+--- Load, reload, inspect, authenticate, trust, or clear active OpenAPI specification
+---@param ... string File path, URL, "status", "reload", "clear", "auth [url]", or "trust [url]"
+function M.openapi(...)
+  require("nuntio.openapi").command(...)
 end
 
 --- Open contextual JSON Explorer actions at cursor (or tree explorer outside JSON body)

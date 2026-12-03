@@ -77,6 +77,7 @@ local test_files = {
   "tests/spec/json_explorer_spec.lua",
   "tests/spec/test_gen_spec.lua",
   "tests/spec/openapi_spec.lua",
+  "tests/spec/openapi_auth_spec.lua",
   "tests/spec/integration_spec.lua",
   "tests/spec/lsp_spec.lua",
 }

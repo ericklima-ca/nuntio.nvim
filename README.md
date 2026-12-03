@@ -188,6 +188,25 @@ require("nuntio").setup({
     curl = { max_concurrency = 50, max_requests = 5000, max_duration = 300 },
     client_bound_threshold = 0.3,
   },
+
+  -- OpenAPI integration (:Nuntio endpoints, :Nuntio openapi)
+  openapi = {
+    auto_discover = true,
+    spec = nil,                   -- Optional path, URL, or list of paths/URLs
+    base_url_var = "BASE",
+    diagnostics = true,
+    allow_insecure_http = false,  -- Refuse sending spec credentials over http:// unless opted in
+    auto_fetch_remote = false,    -- Require explicit trust/config before background fetching remote # @openapi URLs
+    trust_localhost = true,       -- Automatically trust localhost / 127.0.0.1 OpenAPI URLs
+    sources = {
+      -- Per-URL or per-origin OpenAPI spec credentials (strictly OS env vars, separate from API request creds)
+      -- ["https://api.example.com/openapi.json"] = {
+      --   auth = { type = "bearer", env = "DOCS_TOKEN" },
+      --   -- Or custom header: { type = "header", name = "X-Docs-Token", env = "DOCS_TOKEN" }
+      --   -- Or basic auth:    { type = "basic", user_env = "DOCS_USER", pass_env = "DOCS_PASS" }
+      -- },
+    },
+  },
 })
 ```
 
@@ -238,7 +257,7 @@ Tab completion is supported for subcommands, view names (`:Nuntio view <Tab>`), 
 | `:Nuntio json_path` | Copy JSONPath under cursor to clipboard |
 | `:Nuntio generate_tests` | Generate smart `# @assert` checks from the active response |
 | `:Nuntio endpoints [spec]` | Browse OpenAPI endpoints grouped by tag and insert/run requests |
-| `:Nuntio openapi [arg]` | Load, reload, inspect (`status`), or `clear` OpenAPI specification |
+| `:Nuntio openapi [arg]` | Load, `status`, `reload`, `clear`, `auth [url]`, or `trust [url]` OpenAPI specification |
 | `:Nuntio help` | Open contextual help popup for the current buffer |
 | `:Nuntio inspect` | Preview resolved request and cURL command without sending |
 | `:Nuntio curl` | Copy request under cursor as an executable `curl` command |
@@ -318,6 +337,8 @@ Existing v1.0 configurations continue to work through automatic compatibility al
 Discover, browse, and validate against OpenAPI 3.x and Swagger 2.0 specifications (`openapi.json`, `openapi.yaml`, `openapi.yml`, `swagger.json`, or live `https://.../openapi.json` URLs):
 
 - **Auto-discovery & directives**: Automatically discovers specs in the workspace (`opts.openapi.auto_discover = true`), or attach a specific file/URL per buffer with `# @openapi ./openapi.yaml` or `:Nuntio openapi https://api.example.com/openapi.json`.
+- **Authenticated spec retrieval**: Configure per-URL or per-origin credentials in `opts.openapi.sources` using OS environment variables (`bearer`, custom `header`, `basic`, or `headers` map), or set in-memory session credentials on demand via `:Nuntio openapi auth [url]`. Spec credentials are strictly isolated from `.http` request variables and never written to disk or passed in `curl` CLI arguments.
+- **Hardened transport & diagnostics**: Runs `curl -q -sS -K -` (credentials via stdin, `.curlrc` disabled), validates HTTP `401`/`403` and HTML SSO login pages before parsing, blocks HTTPS-to-HTTP redirect downgrades, never forwards auth headers across origins, caches failed fetches to prevent LSP retry storms, and requires trust (`:Nuntio openapi trust`, `:Nuntio endpoints`, or `opts.openapi.sources`) before background-fetching remote `# @openapi` URLs.
 - **Interactive endpoint browser (`:Nuntio endpoints`)**: Grouped by tag with fuzzy filtering, live generated request preview (`<C-p>`), `<CR>` to insert a ready-to-run `.http` request (with `{param}` -> `{{param}}`, required headers/auth, and schema-generated JSON body), `<C-r>` to run immediately, and `<C-y>` to copy.
 - **Schema-aware LSP**: Endpoint path completion, query/header parameter completion, JSON request-body property & enum completion, rich Markdown hover docs on endpoints and body fields, and non-intrusive schema diagnostics (deprecated notices, missing required params/fields, type & enum validation).
 - **Zero mandatory dependencies**: JSON specs parse natively; YAML specs use `yq`, `python3` (PyYAML), or `ruby` when available and fall back to a built-in pure-Lua YAML parser.

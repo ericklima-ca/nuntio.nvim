@@ -159,7 +159,7 @@ function M.build_lines(context)
 
     add("Navigation & Tools", "NuntioHelpSection")
     add_kv(":Nuntio endpoints [spec]", "Browse OpenAPI endpoints and insert/run requests")
-    add_kv(":Nuntio openapi [arg]", "Load, reload, inspect, or clear OpenAPI specification")
+    add_kv(":Nuntio openapi [arg]", "Load, status, reload, clear, auth [url], or trust [url] OpenAPI spec")
     add_kv(":Nuntio explore", "Interactive JSON Explorer (actions & collapsible tree)")
     add_kv(":Nuntio generate_tests", "Generate smart # @assert tests from a response")
     add_kv(":Nuntio find [scope]", "Fuzzy-search requests (buffer / workspace)")

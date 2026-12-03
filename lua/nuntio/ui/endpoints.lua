@@ -538,6 +538,16 @@ function M.open_picker(spec, target_buf)
   vim.cmd("startinsert")
 end
 
+--- Format an OpenAPI error message cleanly without duplicating the `OpenAPI:` prefix.
+---@param err any
+---@return string
+local function format_openapi_err(err)
+  local msg = tostring(err or "failed to load specification")
+  if msg:match("^Nuntio%s") then return msg end
+  if msg:match("^OpenAPI:") then return "Nuntio " .. msg end
+  return "Nuntio OpenAPI: " .. msg
+end
+
 --- Entry point for `:Nuntio endpoints [spec_path_or_url]`.
 ---@param source_override? string Optional path or URL to load directly
 function M.open(source_override)
@@ -550,28 +560,46 @@ function M.open(source_override)
       if spec then
         M.open_picker(spec, target_buf)
       else
-        vim.notify("Nuntio OpenAPI: " .. tostring(err or "failed to load specification"), vim.log.levels.ERROR)
+        vim.notify(format_openapi_err(err), vim.log.levels.ERROR)
       end
     end, { base_dir = base_dir })
     return
   end
 
-  local spec, pending = OpenApi.get_for_buffer(target_buf)
+  local spec, pending, meta = OpenApi.get_for_buffer(target_buf)
   if spec then
     M.open_picker(spec, target_buf)
     return
   end
 
-  if pending and pending:match("^fetching ") then
-    local url = pending:gsub("^fetching ", "")
-    vim.notify("Nuntio OpenAPI: fetching " .. url .. "...", vim.log.levels.INFO)
+  if meta and meta.kind == "untrusted" and meta.raw_url then
+    -- Explicit user invocation of `:Nuntio endpoints` trusts & fetches the buffer's `# @openapi` URL
+    vim.notify("Nuntio OpenAPI: fetching " .. Format.sanitize_url(meta.raw_url) .. "...", vim.log.levels.INFO)
+    OpenApi.load_url(meta.raw_url, function(loaded, err)
+      if loaded then
+        M.open_picker(loaded, target_buf)
+      else
+        vim.notify(format_openapi_err(err), vim.log.levels.ERROR)
+      end
+    end, { trust = true })
+    return
+  end
+
+  if (meta and meta.kind == "fetching" and meta.raw_url) or (pending and pending:match("^fetching ")) then
+    local url = (meta and meta.raw_url) or pending:gsub("^fetching ", "")
+    vim.notify("Nuntio OpenAPI: fetching " .. Format.sanitize_url(url) .. "...", vim.log.levels.INFO)
     OpenApi.load_url(url, function(loaded, err)
       if loaded then
         M.open_picker(loaded, target_buf)
       else
-        vim.notify("Nuntio OpenAPI: " .. tostring(err or "failed to fetch spec"), vim.log.levels.ERROR)
+        vim.notify(format_openapi_err(err), vim.log.levels.ERROR)
       end
     end)
+    return
+  end
+
+  if meta and meta.kind and meta.kind ~= "fetching" and meta.kind ~= "untrusted" then
+    vim.notify(format_openapi_err(pending or meta.message), vim.log.levels.ERROR)
     return
   end
 
@@ -582,13 +610,13 @@ function M.open(source_override)
     local src = Utils.trim(input or "")
     if src == "" then return end
     if OpenApi.is_url(src) then
-      vim.notify("Nuntio OpenAPI: fetching " .. src .. "...", vim.log.levels.INFO)
+      vim.notify("Nuntio OpenAPI: fetching " .. Format.sanitize_url(src) .. "...", vim.log.levels.INFO)
     end
     OpenApi.load(src, function(loaded, err)
       if loaded then
         M.open_picker(loaded, target_buf)
       else
-        vim.notify("Nuntio OpenAPI: " .. tostring(err or "failed to load specification"), vim.log.levels.ERROR)
+        vim.notify(format_openapi_err(err), vim.log.levels.ERROR)
       end
     end, { base_dir = base_dir })
   end)

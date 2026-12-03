@@ -5,6 +5,7 @@ local Env = require("nuntio.env")
 local Load = require("nuntio.load")
 local LoadData = require("nuntio.load.data")
 local OpenApi = require("nuntio.openapi")
+local OpenApiAuth = require("nuntio.openapi.auth")
 local OpenApiSpec = require("nuntio.openapi.spec")
 local Scenario = require("nuntio.load.scenario")
 
@@ -67,6 +68,7 @@ function M.check(bufnr)
   local named_requests = get_named_requests(blocks)
   local has_data = false
   local scenario_names = {}
+  local oa_url_directive = nil
   for _, list in ipairs({ blocks, plans }) do
     for _, b in ipairs(list) do
       if b.metadata and b.metadata["data"] then
@@ -183,13 +185,29 @@ function M.check(bufnr)
       end
     end
 
-    -- 0c. Validate `# @openapi` directive (check missing local spec files)
+    -- 0c. Validate `# @openapi` directive (missing local files, malformed URLs, or remote auth/trust state)
     local oa_col, oa_expr = directive(line, "openapi")
     if oa_col then
       local oa_target = vim.trim(oa_expr or "")
       if oa_target == "" then
         flag(l_idx, line, oa_col, "Invalid @openapi: specify a local file path or HTTP(S) URL")
-      elseif not OpenApi.is_url(oa_target) then
+      elseif OpenApi.is_url(oa_target) then
+        local parsed_oa, url_err = OpenApiAuth.parse_url(oa_target)
+        if not parsed_oa then
+          table.insert(diagnostics, {
+            bufnr = bufnr,
+            lnum = l_idx,
+            end_lnum = l_idx,
+            col = oa_col - 1,
+            end_col = #line,
+            severity = vim.diagnostic.severity.WARN,
+            source = "nuntio-openapi",
+            message = "Invalid @openapi URL: " .. tostring(url_err),
+          })
+        elseif not oa_url_directive then
+          oa_url_directive = { l_idx = l_idx, line = line, col = oa_col, url = oa_target }
+        end
+      else
         local abs_spec = OpenApi.resolve_path(oa_target, buf_dir)
         if not vim.uv.fs_stat(abs_spec) then
           flag(l_idx, line, oa_col, "Invalid @openapi: specification file not found: '" .. oa_target .. "'")
@@ -300,7 +318,7 @@ function M.check(bufnr)
   -- 4. Schema-aware OpenAPI diagnostics (when a spec is active and diagnostics are enabled)
   local oa_cfg = Config.get().openapi or {}
   if oa_cfg.diagnostics ~= false then
-    local oa_spec = OpenApi.get_for_buffer(bufnr)
+    local oa_spec, _, oa_meta = OpenApi.get_for_buffer(bufnr)
     if oa_spec then
       for _, b in ipairs(blocks) do
         if not b.is_shared and b.url and b.url ~= "" then
@@ -321,6 +339,23 @@ function M.check(bufnr)
             end
           end
         end
+      end
+    elseif oa_url_directive then
+      local oa_issue = OpenApi.get_error_for_url(oa_url_directive.url)
+        or (oa_meta and oa_meta.kind ~= "fetching" and oa_meta or nil)
+      if oa_issue and oa_issue.message then
+        table.insert(diagnostics, {
+          bufnr = bufnr,
+          lnum = oa_url_directive.l_idx,
+          end_lnum = oa_url_directive.l_idx,
+          col = oa_url_directive.col - 1,
+          end_col = #oa_url_directive.line,
+          severity = oa_issue.kind == "untrusted"
+            and vim.diagnostic.severity.HINT
+            or vim.diagnostic.severity.WARN,
+          source = "nuntio-openapi",
+          message = oa_issue.message,
+        })
       end
     end
   end
