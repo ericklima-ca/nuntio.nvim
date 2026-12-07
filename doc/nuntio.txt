@@ -449,9 +449,11 @@ unique_by, min_by and max_by can supply output structure to later stages.
 because group membership cannot be inferred structurally. Arbitrary functions,
 dynamic paths, generator overloads and complex output expressions are not
 inferred. Such contexts produce no structural suggestions, but can still be
-evaluated by jq. Token and nesting limits bound inference in addition to the
-configured response, sample and candidate limits. Incomplete jq input keeps
-the last valid preview.
+evaluated by jq. After sorting, deduplication or filtering can change array
+positions, completion still samples element properties but does not infer a
+specific index. Object values that may emit multiple results are not inferred.
+Token and nesting limits bound inference in addition to the configured response,
+sample and candidate limits. Incomplete jq input keeps the last valid preview.
 
 ==============================================================================
 13. ADVANCED FUZZY REQUEST PICKER                             *nuntio-picker*

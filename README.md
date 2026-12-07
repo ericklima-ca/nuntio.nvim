@@ -410,7 +410,10 @@ subsequent stages. `group_by` argument completion is supported, but its output
 shape is deliberately unknown because group membership cannot be recovered
 structurally. Dynamic paths, arbitrary functions, generator overloads, and
 complex output expressions are not inferred; unsupported contexts yield no
-structural suggestions and do not limit jq evaluation. Completion respects
+structural suggestions and do not limit jq evaluation. After sorting,
+deduplication, or filtering changes an array's possible positions, completion
+still samples element properties but does not infer a specific index. Object
+values that may emit multiple results are not inferred. Completion respects
 `filter.completion` settings (`enabled`, `auto_trigger`, `max_items`,
 `max_array_samples`, `max_response_bytes`, preview and masking options);
 token and nesting limits additionally bound inference. Incomplete jq input

@@ -2,9 +2,9 @@
 return {
   map = { argument = "values", output = "map" },
   map_values = { argument = "values" },
-  select = { argument = "identity", output = "identity" },
-  sort_by = { argument = "elements", output = "identity" },
-  unique_by = { argument = "elements", output = "identity" },
+  select = { argument = "identity", output = "filter" },
+  sort_by = { argument = "elements", output = "unordered" },
+  unique_by = { argument = "elements", output = "unordered" },
   group_by = { argument = "elements", output = "groups" },
   min_by = { argument = "elements", output = "elements" },
   max_by = { argument = "elements", output = "elements" },

@@ -178,7 +178,7 @@ local function resolve_nodes(tree, tokens, max_samples, initial_nodes)
       if token.kind == "key" and node.kind == "object" then
         local child = child_by_key(node, token.value)
         if child then next_nodes[#next_nodes + 1] = child end
-      elseif token.kind == "index" and node.kind == "array" then
+      elseif token.kind == "index" and node.kind == "array" and not node.positions_unknown then
         local child = node.children[token.value + 1]
         if child then next_nodes[#next_nodes + 1] = child end
       elseif token.kind == "wildcard" then
@@ -420,10 +420,12 @@ function M.complete(opts)
       if inferred.kind == "indices" then
         for _, node in ipairs(inferred.nodes) do
           if node.kind == "array" then
-            for idx = 0, math.min(#node.children, settings.max_array_samples) - 1 do
-              if tostring(idx):sub(1, #inferred.partial) == inferred.partial then
-                local label = "[" .. idx .. "]"
-                candidates[#candidates + 1] = make_candidate(label, label, node.children[idx + 1], nil, settings)
+            if not node.positions_unknown then
+              for idx = 0, math.min(#node.children, settings.max_array_samples) - 1 do
+                if tostring(idx):sub(1, #inferred.partial) == inferred.partial then
+                  local label = "[" .. idx .. "]"
+                  candidates[#candidates + 1] = make_candidate(label, label, node.children[idx + 1], nil, settings)
+                end
               end
             end
             candidates[#candidates + 1] = make_candidate("[]", "[]", nil, nil, settings)
@@ -432,7 +434,7 @@ function M.complete(opts)
       elseif inferred.kind == "key_argument" then
         for _, candidate in ipairs(candidates) do candidate.insert_text = vim.json.encode(candidate.label) end
         for _, node in ipairs(inferred.nodes) do
-          if node.kind == "array" and not inferred.quoted then
+          if node.kind == "array" and not node.positions_unknown and not inferred.quoted then
             for idx = 0, math.min(#node.children, settings.max_array_samples) - 1 do
               local label = tostring(idx)
               if label:sub(1, #inferred.partial) == inferred.partial then

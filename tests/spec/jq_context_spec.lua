@@ -136,6 +136,78 @@ describe("jq contextual completion", function()
     end
   end)
 
+  it("does not infer positions after sorting, deduplication, or filtering", function()
+    local json = '{"items":[{"price":20,"expensive":true},{"price":10,"cheap":true}]}'
+    local source = Completion.get_tree(json)
+    local function candidates(query)
+      return labels(Completion.complete({ tree = source, expression = query, dialect = "jq" }))
+    end
+    for _, query in ipairs({
+      ".items | sort_by(.price) | .[0].",
+      ".items | unique_by(.price) | .[0].",
+      ".items | map(select(.price < 15)) | .[0].",
+      ".items | map(select(.price < 15) | {price, cheap}) | .[0].",
+      ".items | sort_by(.price) | map(.) | .[0].",
+      ".items | map(select(.price < 15)) | map(.) | .[0].",
+      ".items | sort_by(.price) | getpath([0]).",
+      ".items | map(.values[]) | .[0].",
+    }) do
+      assert_eq(next(candidates(query)), nil, query)
+    end
+    local indices = candidates(".items | sort_by(.price) | .[")
+    assert_nil(indices["[0]"])
+    assert_not_nil(indices["[]"])
+    assert_nil(candidates(".items | sort_by(.price) | has(")["0"])
+    assert_nil(candidates(".items | sort_by(.price) | getpath([")["0"])
+    local keys = candidates(".items | sort_by(.price) | .[] | .")
+    assert_not_nil(keys.expensive)
+    assert_not_nil(keys.cheap)
+    assert_not_nil(candidates(".items | map(select(.price < 15)) | map({").price)
+    assert_not_nil(candidates(".items[0].").expensive, "source tree must remain unchanged")
+    assert_not_nil(candidates(".items | map({price}) | .[0].").price, "stable map positions remain available")
+    if vim.fn.executable("jq") == 1 then
+      for _, query in ipairs({
+        ".items | sort_by(.price) | .[0].cheap",
+        ".items | map(select(.price < 15)) | .[0].cheap",
+      }) do
+        local output = vim.fn.system({ "jq", "-c", query }, json)
+        assert_eq(vim.v.shell_error, 0, output)
+        assert_eq(vim.trim(output), "true", query)
+      end
+    end
+  end)
+
+  it("declines output inference for object values with uncertain cardinality", function()
+    local json = '{"items":[{"values":[{"first":1},{"second":2}]}]}'
+    local source = Completion.get_tree(json)
+    for _, query in ipairs({
+      ".items | map({value: .values[]}) | .[0].value.",
+      ".items | map({value: (.values[] | select(.first))}) | .[0].value.",
+      ".items | map({value: .missing}) | .[0].",
+    }) do
+      local result = Completion.complete({ tree = source, expression = query, dialect = "jq" })
+      assert_eq(#result.candidates, 0, query)
+    end
+    if vim.fn.executable("jq") == 1 then
+      local output = vim.fn.system({ "jq", "-c", ".items | map({value: .values[]}) | .[1].value.second" }, json)
+      assert_eq(vim.v.shell_error, 0, output)
+      assert_eq(vim.trim(output), "2")
+    end
+  end)
+
+  it("preserves element suggestions but not positions for expanding map arguments", function()
+    local json = '{"items":[{"values":[{"first":1},{"second":2}]}]}'
+    local source = Completion.get_tree(json)
+    local function candidates(query)
+      return labels(Completion.complete({ tree = source, expression = query, dialect = "jq" }))
+    end
+    assert_nil(next(candidates(".items | map(.values[]) | .[0].")))
+    local elements = candidates(".items | map(.values[]) | .[] | .")
+    assert_not_nil(elements.first)
+    assert_not_nil(elements.second)
+    assert_nil(next(candidates(".items | map(.values | sort_by(.first)) | .[0][0].")))
+  end)
+
   it("preserves separate map output streams and declines unknown group membership", function()
     local streamed = Completion.get_tree('{"groups":[[{"first":1}],[{"second":2},{"second_only":3}]]}')
     local query = ".groups[] | map(.) | .[1]."

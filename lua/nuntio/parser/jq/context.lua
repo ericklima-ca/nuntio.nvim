@@ -40,8 +40,8 @@ local function concat(t, a, b)
   return table.concat(parts)
 end
 
-local function array(children)
-  return { kind = "array", children = children, raw = "", path = nil }
+local function array(children, positions_unknown)
+  return { kind = "array", children = children, raw = "", path = nil, positions_unknown = positions_unknown }
 end
 
 local function copy_key(node, key)
@@ -109,19 +109,26 @@ local function generator_overload(tokens, open_start)
   return false
 end
 
+-- The second return value indicates exactly one output per input, not its value.
 local infer
 infer = function(t, a, b, nodes, api, depth)
   if depth > MAX_DEPTH or a > b or not nodes then return nil end
+  api.work = (api.work or 0) + #nodes + 1
+  if api.work > 10000 then return nil end
   local separators, stack = scan(t, a, b, { ["|"] = true })
   if not separators or #stack > 0 then return nil end
   if #separators > 0 then
-    local start = a
+    local start, single = a, true
     for _, pos in ipairs(separators) do
-      nodes = infer(t, start, pos - 1, nodes, api, depth + 1)
+      local stage_single
+      nodes, stage_single = infer(t, start, pos - 1, nodes, api, depth + 1)
       if not nodes then return nil end
+      single = single and stage_single
       start = pos + 1
     end
-    return infer(t, start, b, nodes, api, depth + 1)
+    local output, stage_single = infer(t, start, b, nodes, api, depth + 1)
+    if not output then return nil end
+    return output, single and stage_single
   end
   if t[a].text == "(" and t[b].text == ")" then
     return infer(t, a + 1, b - 1, nodes, api, depth + 1)
@@ -129,7 +136,13 @@ infer = function(t, a, b, nodes, api, depth)
   if t[a].text == "." then
     local path = path_tokens(t, a, b, api.parse_path)
     if not path then return nil end
-    return api.resolve(nil, path, api.max_samples, nodes)
+    local single = true
+    for _, token in ipairs(path) do
+      if token.kind == "wildcard" then single = false end
+    end
+    local output = api.resolve(nil, path, api.max_samples, nodes)
+    if #output ~= #nodes then single = false end
+    return output, single
   end
   if t[a].text == "{" and t[b].text == "}" then
     local entries = parts(t, a + 1, b - 1)
@@ -142,10 +155,11 @@ infer = function(t, a, b, nodes, api, depth)
         if x <= y then
           local colon, nested = scan(t, x, y, { [":"] = true })
           if not colon or #nested > 0 or #colon > 1 then return nil end
-          local key, values
+          local key, values, single
           if #colon == 0 and x == y and t[x].kind == "identifier" then
             key = t[x].text
             values = api.resolve(nil, { { kind = "key", value = key } }, api.max_samples, { input })
+            single = #values == 1
           elseif #colon == 1 and colon[1] == x + 1 then
             if t[x].kind == "identifier" then key = t[x].text
             elseif t[x].kind == "string" then
@@ -153,17 +167,17 @@ infer = function(t, a, b, nodes, api, depth)
               if ok then key = decoded end
             end
             if not key then return nil end
-            values = infer(t, colon[1] + 1, y, { input }, api, depth + 1)
+            values, single = infer(t, colon[1] + 1, y, { input }, api, depth + 1)
           else
             return nil
           end
-          if not values then return nil end
-          if values[1] then children[#children + 1] = copy_key(values[1], key) end
+          if not values or not single or #values ~= 1 then return nil end
+          children[#children + 1] = copy_key(values[1], key)
         end
       end
       objects[#objects + 1] = { kind = "object", children = children, raw = "", path = nil }
     end
-    return objects
+    return objects, true
   end
   if t[a].kind == "identifier" and t[a + 1] and t[a + 1].text == "(" and t[b].text == ")" then
     local name = t[a].text
@@ -175,18 +189,33 @@ infer = function(t, a, b, nodes, api, depth)
     if not spec or not spec.output or not arguments or #arguments ~= 1 then return nil end
     local inputs = argument_nodes(name, nodes, api.resolve, api.max_samples)
     if not inputs then return nil end
-    if spec.output == "identity" then return nodes end
-    if spec.output == "elements" then return inputs end
+    if spec.output == "filter" then return nodes, false end
+    if spec.output == "unordered" then
+      local outputs = {}
+      for _, node in ipairs(nodes) do
+        local copy = {}
+        for key, value in pairs(node) do copy[key] = value end
+        copy.positions_unknown = true
+        outputs[#outputs + 1] = copy
+      end
+      return outputs, true
+    end
+    if spec.output == "elements" then return inputs, false end
     if spec.output == "groups" then return nil end
     local outputs = {}
     for _, input in ipairs(nodes) do
       local input_nodes = argument_nodes(name, { input }, api.resolve, api.max_samples)
       if not input_nodes then return nil end
-      local mapped = infer(t, a + 2, b - 1, input_nodes, api, depth + 1)
-      if not mapped then return nil end
-      outputs[#outputs + 1] = array(mapped)
+      local mapped, positions_unknown = {}, input.positions_unknown
+      for _, element in ipairs(input_nodes) do
+        local values, single = infer(t, a + 2, b - 1, { element }, api, depth + 1)
+        if not values then return nil end
+        if not single or #values ~= 1 then positions_unknown = true end
+        for _, value in ipairs(values) do mapped[#mapped + 1] = value end
+      end
+      outputs[#outputs + 1] = array(mapped, positions_unknown)
     end
-    return outputs
+    return outputs, true
   end
   return nil
 end
