@@ -143,16 +143,11 @@ function M.parse(path)
   return parse_path(path)
 end
 
---- Evaluate supported JSONPath syntax. Array indices are strictly zero-based.
---- Wildcards project arrays/objects in source order (object keys sorted); missing
---- properties are skipped, nulls are retained, and an empty projection has no matches.
----@param data table|string|any
+--- Evaluate against an already decoded JSON value.
+---@param target any
 ---@param path string
 ---@return { status: "matched"|"no_matches"|"incomplete"|"invalid"|"unsupported", value?: any }
-function M.evaluate(data, path)
-  local target, decode_err = decode(data)
-  if decode_err then return { status = decode_err } end
-
+function M.evaluate_value(target, path)
   local tokens, path_status = parse_path(path)
   if not tokens then return { status = path_status } end
 
@@ -186,6 +181,17 @@ function M.evaluate(data, path)
 
   if projected then return { status = "matched", value = values } end
   return { status = "matched", value = values[1] }
+end
+
+--- Evaluate supported JSONPath syntax against a raw JSON string or decoded non-string value.
+--- Wildcards project in source order and array indices are zero-based.
+---@param data any
+---@param path string
+---@return table
+function M.evaluate(data, path)
+  local target, decode_err = decode(data)
+  if decode_err then return { status = decode_err } end
+  return M.evaluate_value(target, path)
 end
 
 --- Extract a JSON value, preserving the historical nil-on-failure API.

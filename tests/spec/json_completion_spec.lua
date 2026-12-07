@@ -124,6 +124,25 @@ describe("JSON completion", function()
     assert_nil(chained.id)
   end)
 
+  it("replaces only the final jq pipeline stage including quoted pipe keys", function()
+    local special_tree = JsonCursor.parse_tree('{"items":[{"manufacturer":{"name":"A"},"a|b":{"name":"B"}}]}')
+    for _, query in ipairs({ ".items[] | .manufacturer | .na", '.items[] | .["a|b"] | .na' }) do
+      local result = JsonCompletion.complete({ tree = special_tree, expression = query, cursor_col = #query, dialect = "jq" })
+      assert_eq(#result.candidates, 1)
+      assert_eq(result.candidates[1].label, "name")
+      local applied = query:sub(1, result.replace_start) .. result.candidates[1].insert_text .. query:sub(result.replace_end + 1)
+      assert_eq(applied, query:sub(1, -3) .. "name")
+    end
+  end)
+
+  it("samples nested wildcard stages without exhausting later stages", function()
+    local nested_tree = JsonCursor.parse_tree('{"orders":[{"items":[{"id":1},{"id":2}]},{"items":[{"id":3}]}]}')
+    local query = "$.orders[*].items[*]."
+    local result = labels(JsonCompletion.complete({ tree = nested_tree, expression = query, cursor_col = #query, max_array_samples = 2 }))
+    assert_not_nil(result.id)
+    assert_true(result.id.detail:find("2/2 sampled of 3", 1, true) ~= nil, result.id.detail)
+  end)
+
   it("does not turn invalid contexts into root suggestions", function()
     local invalid = JsonCompletion.complete({
       tree = tree,

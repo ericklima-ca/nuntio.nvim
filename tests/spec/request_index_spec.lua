@@ -219,6 +219,48 @@ GET /former-peer
     Store.clear_history()
   end)
 
+  it("does not reuse a removed duplicate's response for local variables or identical declarations", function()
+    Store.clear_history()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    local text = "### First\n# @name same\n@host = first\nGET /{{host}}\n\n"
+      .. "### Second\n# @name same\n@host = second\nGET /{{host}}"
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, Utils.split_lines(text))
+    local blocks, doc_vars = parse(text)
+    local first_alone = parse("### First\n# @name same\n@host = first\nGET /{{host}}")
+    local prior_unique = RequestId.from_block(first_alone[1], bufnr, first_alone)
+    local old_execute, calls, completed = Curl.execute, 0, false
+    Curl.execute = function(request, callback)
+      calls = calls + 1
+      callback({ status = 200, status_text = "OK", headers = {}, raw_headers = "",
+        cookies = {}, body = '{"id":"old"}', duration_ms = 1, stats = {} })
+    end
+    Runner.run_block(blocks[1], doc_vars, bufnr, vim.uv.cwd(), nil, function(success) completed = success end, blocks)
+    Curl.execute = old_execute
+    assert_eq(calls, 1)
+    assert_true(completed)
+    local remaining = parse("### Second\n# @name same\n@host = second\nGET /{{host}}")
+    local source_key, filepath, rel_path = RequestId.source_for_buffer(bufnr)
+    local ctx = { index = RequestIndex.build(remaining, source_key), all_blocks = remaining, bufnr = bufnr,
+      source = { source_key = source_key, filepath = filepath, rel_path = rel_path } }
+    assert_nil(RequestVars.resolve("same.response.body.$.id", nil, ctx))
+    local remaining_ref = RequestId.from_block(remaining[1], bufnr, remaining)
+    assert_eq(prior_unique.fingerprint, remaining_ref.fingerprint, "historical navigation keeps its fingerprint")
+    assert_true(not RequestId.same_semantic_identity(prior_unique, remaining_ref), "local variables change semantic identity")
+
+    local same_content = parse("### Second\n# @name same\n@host = first\nGET /{{host}}")
+    ctx.index, ctx.all_blocks = RequestIndex.build(same_content, source_key), same_content
+    assert_nil(RequestVars.resolve("same.response.body.$.id", nil, ctx),
+      "a response created while declarations conflicted must not be reused")
+    Store.add_response({ id = "fresh", name = "same", status = 200, body = '{"id":"fresh"}',
+      headers = {}, request_ref = RequestId.from_block(same_content[1], bufnr, same_content) })
+    assert_eq(RequestVars.resolve("same.response.body.$.id", nil, ctx), "fresh")
+    local headings = parse("### Shared label\n# @name one\nGET /one\n\n### Shared label\n# @name two\nGET /two")
+    local heading_ref = RequestId.from_block(headings[1], bufnr, headings)
+    assert_true(RequestId.same_semantic_identity(heading_ref, heading_ref), "duplicate headings do not invalidate unique explicit names")
+    Store.clear_history()
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+  end)
+
   it("discovers indirect document-variable references and blocks invalid transport", function()
     local text = [[
 @nested = {{collision.response.body.id}}

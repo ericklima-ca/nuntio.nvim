@@ -389,7 +389,7 @@ function M.open()
       local normalized = query == "." and "$" or (query:sub(1, 1) == "." and "$" .. query or query)
       local evaluated
       if M.original_json ~= nil then
-        evaluated = JSONPath.evaluate(M.original_json, normalized)
+        evaluated = JSONPath.evaluate_value(M.original_json, normalized)
       else
         evaluated = JSONPath.evaluate(M.original_body, normalized)
       end

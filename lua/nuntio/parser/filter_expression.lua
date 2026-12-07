@@ -36,6 +36,8 @@ local function has_jq_syntax(text)
       return true
     elseif ch == "[" and text:sub(i + 1, i + 1) == "]" then
       return true
+    elseif ch == "*" and text:sub(i - 1, i - 1) == "[" and text:sub(i + 1, i + 1) == "]" then
+      -- A native JSONPath wildcard is not jq multiplication.
     elseif ch == "=" or ch == "+" or ch == "*" or ch == "/" then
       return true
     elseif (ch == "!" or ch == "<" or ch == ">") and text:sub(i + 1, i + 1) == "=" then
@@ -52,6 +54,11 @@ end
 function M.classify(expression)
   local query = vim.trim(expression or "")
   if query == "" then return "empty" end
+  if query:sub(1, 1) == "$" then
+    local _, status = JsonPath.parse(query)
+    if status == "complete" or status == "incomplete" then return "jsonpath" end
+    return "invalid"
+  end
   if has_jq_syntax(query) then return "jq" end
   if jq_builtins[query] or query:match("^[%a_][%w_]*%s*%(") then return "jq" end
   if query == "true" or query == "false" or query == "null"

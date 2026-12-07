@@ -442,6 +442,62 @@ describe("Modern UI and Chain View", function()
     end
   end)
 
+  it("evaluates native wildcard completion without jq, including nested and quoted paths", function()
+    local Filter = require("nuntio.ui.filter")
+    local Expression = require("nuntio.parser.filter_expression")
+    local Completion = require("nuntio.parser.json_completion")
+    local body = '{"items":[{"id":1},{"id":2}],"orders":[{"items":[{"id":3}]}],"a*|+":7}'
+    assert_eq(Expression.classify("$.items[*].id"), "jsonpath")
+    assert_eq(Expression.classify("$['a*|+']"), "jsonpath")
+    local query = "$.items["
+    local result = Completion.complete({ tree = Completion.get_tree(body, "wildcard-regression"), expression = query, cursor_col = #query })
+    local wildcard
+    for _, candidate in ipairs(result.candidates) do if candidate.label == "[*]" then wildcard = candidate end end
+    assert_not_nil(wildcard)
+    local completed = query:sub(1, result.replace_start) .. wildcard.insert_text .. ".id"
+    local old_path = vim.env.PATH
+    vim.env.PATH = ""
+    local ok, value = Filter.eval(body, completed)
+    local nested_ok, nested = Filter.eval(body, "$.orders[*].items[*].id")
+    local quoted_ok, quoted = Filter.eval(body, "$['a*|+']")
+    vim.env.PATH = old_path
+    assert_true(ok)
+    assert_eq(vim.inspect(vim.json.decode(value)), vim.inspect({ 1, 2 }))
+    assert_true(nested_ok)
+    assert_eq(vim.inspect(vim.json.decode(nested)), vim.inspect({ 3 }))
+    assert_true(quoted_ok)
+    assert_eq(quoted, "7")
+    Completion.invalidate("wildcard-regression")
+  end)
+
+  it("previews root JSON values consistently with committed evaluation", function()
+    local Filter = require("nuntio.ui.filter")
+    local Session = require("nuntio.ui.session")
+    local results = {}
+    for index, body in ipairs({ '"hello"', '12', 'true', 'false', 'null', '{"a":1}', '[1,2]' }) do
+      local response = { id = "root-preview-" .. index, method = "GET", url = "/", status = 200,
+        headers = { ["content-type"] = "application/json" }, body = body, raw_headers = "" }
+      Store.add_response(response)
+      View.display(response)
+      Filter.open()
+      vim.api.nvim_buf_set_lines(Filter.filter_bufnr, 0, -1, false, { "$" })
+      vim.api.nvim_exec_autocmds("TextChanged", { buffer = Filter.filter_bufnr })
+      vim.wait(350, function()
+        return Filter.live_timer == nil
+      end, 10)
+      local preview = table.concat(vim.api.nvim_buf_get_lines(Session.state.bufnr, 0, -1, false), "\n")
+      local ok, committed = Filter.eval(body, "$")
+      results[#results + 1] = { body = body, ok = ok, preview = preview, committed = committed }
+      vim.api.nvim_buf_delete(Filter.filter_bufnr, { force = true })
+      View.close()
+      Store.clear_history()
+    end
+    for _, result in ipairs(results) do
+      assert_true(result.ok, result.body)
+      assert_eq(result.preview, result.committed, result.body)
+    end
+  end)
+
   it("keeps successful empty filters empty in rendering, copy, and response navigation", function()
     local View = require("nuntio.ui.view")
     local Store = require("nuntio.store")

@@ -377,7 +377,9 @@ to the unfiltered response. Completion traverses at most
 `filter.completion.max_array_samples` array elements when inferring wildcard
 properties. The array wildcard remains available even when the candidate limit
 is small. Standalone jq functions such as `length`, `keys`, and `type` use the
-optional `jq` executable.
+optional `jq` executable. Nested wildcards sample at most the configured limit
+at each stage; coverage describes the last sampled stage among the sampled
+parent nodes.
 
 ### Document Formatter
 
@@ -454,8 +456,10 @@ only when referenced. Explicit names and headings share one namespace, so a
 collision between different requests is also ambiguous. Identical names in
 separate documents are independent, and rerunning a request replaces only that
 request's response. Reusing an earlier response for chaining requires an exact
-match to the current declaration; edits that change its content or location
-require re-executing it. Historical response browsing retains its separate,
+match to the current declaration, including block-local variables; edits that
+change its content or location require re-executing it. Responses produced
+while a declaration's effective name conflicted must also be re-executed after
+the conflict is removed. Historical response browsing retains its separate,
 best-effort matching behavior.
 
 ### 4. Simplified Multipart Form-Data

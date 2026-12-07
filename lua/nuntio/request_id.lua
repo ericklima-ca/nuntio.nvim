@@ -1,5 +1,6 @@
 local Format = require("nuntio.ui.format")
 local Utils = require("nuntio.utils")
+local RequestIndex = require("nuntio.parser.request_index")
 
 local M = {}
 
@@ -17,6 +18,8 @@ local M = {}
 ---@field url? string Final resolved URL (populated at execution time)
 ---@field sanitized_url? string Sanitized final URL for safe display
 ---@field fingerprint string Content fingerprint (method + raw url + sorted headers + raw body/file)
+---@field semantic_fingerprint? string Content and block-local variable identity for dependency lookup
+---@field semantic_conflicting? boolean Effective name was ambiguous at execution time
 ---@field ordinal integer 1-based index among runnable blocks in source
 ---@field same_fp_index integer 1-based occurrence index among identical (name, fingerprint) blocks
 ---@field same_name_count integer Number of blocks sharing explicit_name (or heading) in source
@@ -88,6 +91,15 @@ function M.fingerprint(block)
   return vim.fn.sha256(payload):sub(1, 16)
 end
 
+local function semantic_fingerprint(block, fingerprint)
+  local vars = {}
+  for key, value in pairs(block.variables or {}) do
+    vars[#vars + 1] = { key = tostring(key), value = tostring(value) }
+  end
+  table.sort(vars, function(a, b) return a.key < b.key end)
+  return vim.fn.sha256(vim.json.encode({ fingerprint, vars }))
+end
+
 --- Build a NuntioRequestRef for `block` within `bufnr` and its sibling `all_blocks`.
 ---@param block NuntioBlock
 ---@param bufnr? integer
@@ -110,6 +122,11 @@ function M.from_block(block, bufnr, all_blocks, resolved_url, source_context)
   local explicit = block.explicit_name
   local heading = block.heading
   local effective_name = block.name
+  local conflicting = false
+  if all_blocks and effective_name and effective_name ~= "" then
+    local index = RequestIndex.build(all_blocks)
+    conflicting = RequestIndex.resolve(index, effective_name).status == "ambiguous"
+  end
 
   if all_blocks and #all_blocks > 0 then
     local seen_fp = 0
@@ -162,6 +179,8 @@ function M.from_block(block, bufnr, all_blocks, resolved_url, source_context)
     url = final_url,
     sanitized_url = Format.sanitize_url(final_url),
     fingerprint = fp,
+    semantic_fingerprint = semantic_fingerprint(block, fp),
+    semantic_conflicting = conflicting,
     ordinal = ordinal,
     same_fp_index = same_fp_index,
     same_name_count = same_name_count,
@@ -203,7 +222,10 @@ function M.same_semantic_identity(target, previous)
     and previous ~= nil
     and M.same_source(target, previous)
     and target.start_line == previous.start_line
-    and target.fingerprint == previous.fingerprint
+    and not target.semantic_conflicting
+    and not previous.semantic_conflicting
+    and target.semantic_fingerprint ~= nil
+    and target.semantic_fingerprint == previous.semantic_fingerprint
     and (target.name or "") == (previous.name or "")
     and (target.explicit_name or "") == (previous.explicit_name or "")
     and ((target.explicit_name or "") ~= "" or (target.heading or "") == (previous.heading or ""))

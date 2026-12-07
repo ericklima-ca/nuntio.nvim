@@ -172,6 +172,7 @@ local function resolve_nodes(tree, tokens, max_samples, initial_nodes)
   max_samples = math.max(1, max_samples or DEFAULT_ARRAY_SAMPLES)
   for _, token in ipairs(tokens or {}) do
     local next_nodes = {}
+    local stage_sample = { total = 0, sampled = 0, used = false }
     for _, node in ipairs(nodes) do
       if token.kind == "key" and node.kind == "object" then
         local child = child_by_key(node, token.value)
@@ -181,17 +182,18 @@ local function resolve_nodes(tree, tokens, max_samples, initial_nodes)
         if child and child.index == token.value then next_nodes[#next_nodes + 1] = child end
       elseif token.kind == "wildcard" then
         local children = node.children or {}
-        sample.used = true
-        sample.total = sample.total + #children
-        local remaining = max_samples - sample.sampled
+        stage_sample.used = true
+        stage_sample.total = stage_sample.total + #children
+        local remaining = max_samples - stage_sample.sampled
         local count = math.min(#children, math.max(0, remaining))
         for idx = 1, count do
           local child = children[idx]
           next_nodes[#next_nodes + 1] = child
-          sample.sampled = sample.sampled + 1
+          stage_sample.sampled = stage_sample.sampled + 1
         end
       end
     end
+    if stage_sample.used then sample = stage_sample end
     nodes = next_nodes
     if #nodes == 0 then break end
   end
@@ -349,44 +351,8 @@ local function jsonpath_context(expression, cursor_col)
   return nil
 end
 
-local function jq_context(expression, cursor_col)
-  local before = expression:sub(1, cursor_col)
-  local partial_start, partial_end, partial = word_range(expression, cursor_col)
-  local lhs, rhs = before:match("^(.*)|%s*(.*)$")
-  local rhs_start
-  if lhs then
-    rhs_start = before:find("|", 1, true) + 1
-    while before:sub(rhs_start, rhs_start):match("%s") do rhs_start = rhs_start + 1 end
-    local select_prefix, select_rhs = (rhs or ""):match("^(select%(%s*)(.*)$")
-    if select_prefix then
-      rhs = select_rhs
-      rhs_start = rhs_start + #select_prefix
-    end
-  else
-    local select_start, select_rhs = before:match("^(.*select%(%s*)(.*)$")
-    if select_start then
-      lhs = select_start:match("^(.*)|%s*") or "."
-      rhs = select_rhs
-      rhs_start = #select_start + 1
-    else
-      rhs = before
-      rhs_start = 1
-    end
-  end
-  if not lhs and before:match("|%s*$") then
-    return "functions", nil, partial, partial_start, partial_end
-  end
-  rhs = vim.trim(rhs or "")
-  local dot_pos = rhs:match("^.*()%.")
-  if not dot_pos then return nil end
-  local base = rhs:sub(1, dot_pos - 1)
-  if base == "" then base = "." end
-  local replace_start = rhs_start + dot_pos - 2
-  return "properties", base, partial, replace_start, partial_end, lhs and vim.trim(lhs) or nil
-end
-
 local function split_pipeline(expression)
-  local stages, start = {}, 1
+  local stages, starts, start = {}, {}, 1
   local quote, escaped = nil, false
   for pos = 1, #expression do
     local ch = expression:sub(pos, pos)
@@ -400,11 +366,35 @@ local function split_pipeline(expression)
       quote = ch
     elseif ch == "|" then
       stages[#stages + 1] = vim.trim(expression:sub(start, pos - 1))
+      starts[#starts + 1] = start
       start = pos + 1
     end
   end
   stages[#stages + 1] = vim.trim(expression:sub(start))
-  return stages
+  starts[#starts + 1] = start
+  return stages, starts
+end
+
+local function jq_context(expression, cursor_col)
+  local before = expression:sub(1, cursor_col)
+  local _, partial_end, partial = word_range(expression, cursor_col)
+  local stages, starts = split_pipeline(before)
+  local rhs_start = starts[#starts]
+  while before:sub(rhs_start, rhs_start):match("%s") do rhs_start = rhs_start + 1 end
+  local rhs = before:sub(rhs_start)
+  local lhs = #stages > 1 and vim.trim(before:sub(1, starts[#starts] - 2)) or nil
+  local select_prefix = rhs:match("^(select%(%s*)")
+  if select_prefix then
+    rhs_start = rhs_start + #select_prefix
+    rhs = rhs:sub(#select_prefix + 1)
+    lhs = lhs or "."
+  end
+  local dot_pos = rhs:match("^.*()%.")
+  if not dot_pos then return nil end
+  local base = rhs:sub(1, dot_pos - 1)
+  if base == "" then base = "." end
+  local replace_start = rhs_start + dot_pos - 2
+  return "properties", base, partial, replace_start, partial_end, lhs
 end
 
 local function resolve_jq_pipeline(tree, expression, max_samples)
@@ -416,9 +406,7 @@ local function resolve_jq_pipeline(tree, expression, max_samples)
     local next_nodes, stage_sample = resolve_nodes(nil, tokens, max_samples, nodes)
     nodes = next_nodes
     if stage_sample.used then
-      sample.used = true
-      sample.total = sample.total + stage_sample.total
-      sample.sampled = sample.sampled + stage_sample.sampled
+      sample = stage_sample
     end
     if #nodes == 0 then break end
   end
@@ -473,7 +461,8 @@ function M.complete(opts)
 
   if dialect == "jq" then
     local before = expression:sub(1, cursor_col)
-    local pipeline_text = before:match("^.*|%s*(.*)$")
+    local stages = split_pipeline(before)
+    local pipeline_text = #stages > 1 and stages[#stages] or nil
     if pipeline_text and pipeline_text:match("^[%w_]*$") then
       local candidates = {}
       local s, e = word_range(expression, cursor_col)
@@ -512,11 +501,7 @@ function M.complete(opts)
       return { candidates = {}, replace_start = replace_start or cursor_col, replace_end = replace_end or cursor_col, status = "unsupported" }
     end
     parent_nodes, sample = resolve_nodes(nil, rhs_tokens, settings.max_array_samples, pipe_nodes)
-    if pipe_sample.used then
-      sample.used = true
-      sample.total = sample.total + pipe_sample.total
-      sample.sampled = sample.sampled + pipe_sample.sampled
-    end
+    if pipe_sample.used and not sample.used then sample = pipe_sample end
   else
     local tokens = parse_path(parent_path, base_dialect)
     if not tokens then
