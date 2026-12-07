@@ -67,6 +67,7 @@ local test_files = {
   "tests/spec/jsonpath_spec.lua",
   "tests/spec/request_index_spec.lua",
   "tests/spec/json_completion_spec.lua",
+  "tests/spec/jq_context_spec.lua",
   "tests/spec/assertions_spec.lua",
   "tests/spec/load_spec.lua",
   "tests/spec/secrets_spec.lua",

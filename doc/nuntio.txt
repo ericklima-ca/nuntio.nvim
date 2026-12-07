@@ -425,6 +425,31 @@ sampled stage among the sampled parent nodes.
 Standalone jq functions such as `length`, `keys`, and `type` are supported when
 the optional `jq` executable is installed. Other non-native expressions also
 fall back to jq, independently of whether structural completion supports them.
+Jq evaluation uses the real jq executable; completion uses a lightweight
+structural inference engine and does not require or run jq.
+
+Completion follows the current input through supported nested pipelines: >
+  .itens | map({
+  .itens | sort_by(.
+  .itens | map({name: .
+  .itens |= map({
+<
+Constructors suggest shorthand keys, escaping special names, and omit already
+selected shorthand keys. Nested constructors retain the current input. For
+updates, `|=` supplies the selected value; `=` supplies the original input.
+Literal `has()` and `getpath([...])` arguments, array indices and iterators
+also have completion. Automatic completion opens in applicable contexts such
+as `.`, `{`, `,`, `(`, `:`, and `[`, but not inside ordinary strings.
+
+Argument contexts are supported for `map`, `map_values`, `select`, `sort_by`,
+`group_by`, `unique_by`, `min_by`, `max_by`, and the single-argument array
+forms of `any` and `all`. Simple map object constructors, select, sort_by,
+unique_by, group_by, min_by and max_by can supply output structure to later
+stages. Arbitrary functions, dynamic paths, generator overloads and complex
+output expressions are not inferred. Such contexts produce no structural
+suggestions, but can still be evaluated by jq. Token and nesting limits bound
+inference in addition to the configured response, sample and candidate limits.
+Incomplete jq input keeps the last valid preview.
 
 ==============================================================================
 13. ADVANCED FUZZY REQUEST PICKER                             *nuntio-picker*
