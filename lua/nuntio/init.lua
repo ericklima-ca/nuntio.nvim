@@ -37,13 +37,11 @@ local function parse_current(bufnr)
   local lines = get_buffer_lines(bufnr)
   local blocks, doc_vars, plans = Document.parse_document(lines)
 
-  local shared_block = nil
+  local shared_block = Document.find_shared_block(blocks)
   local runnable_blocks = {}
 
   for _, b in ipairs(blocks) do
-    if b.is_shared then
-      shared_block = b
-    else
+    if not b.is_shared then
       table.insert(runnable_blocks, b)
     end
   end

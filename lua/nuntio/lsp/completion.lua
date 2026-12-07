@@ -99,30 +99,81 @@ local function encode_query_name(name)
   return (name:gsub("[&=#?+%%%s]", function(ch) return string.format("%%%02X", ch:byte()) end))
 end
 
+--- Split a list-valued header into members, honoring quoted strings
+--- (RFC 9110 §5.6.4): commas and semicolons inside `"..."` (with `\`
+--- escapes) do not separate anything.
+---@param line string
+---@param value_start integer 0-based column where the header value begins
+---@return { s: integer, e: integer }[] members 0-based `[s, e)` spans
+---@return { s: integer, e: integer|nil }[] quotes 0-based quoted spans (`e` nil if unterminated)
+local function scan_list(line, value_start)
+  local members, quotes = {}, {}
+  local member_start, in_quote, escaped = value_start, false, false
+  for i = value_start + 1, #line do
+    local ch = line:sub(i, i)
+    if in_quote then
+      if escaped then
+        escaped = false
+      elseif ch == "\\" then
+        escaped = true
+      elseif ch == '"' then
+        in_quote = false
+        quotes[#quotes].e = i -- exclusive end, just after the closing quote
+      end
+    elseif ch == '"' then
+      in_quote = true
+      quotes[#quotes + 1] = { s = i - 1 }
+    elseif ch == "," then
+      members[#members + 1] = { s = member_start, e = i - 1 }
+      member_start = i
+    end
+  end
+  members[#members + 1] = { s = member_start, e = #line }
+  return members, quotes
+end
+
+local function in_quotes(quotes, pos)
+  for _, q in ipairs(quotes) do
+    if pos > q.s and (q.e == nil or pos < q.e) then return true end
+  end
+  return false
+end
+
 --- Replacement range of the active member of a comma-separated header value:
---- from after the previous `,` to before the next `,` or `;` (parameters such
---- as `;q=0.9` belong to the member and are kept).
+--- from after the previous `,` to before the next `,` or `;` outside quotes
+--- (parameters such as `;q=0.9` belong to the member and are kept).
 ---@param line string
 ---@param value_start integer 0-based column where the header value begins
 ---@param col integer 0-based cursor column
----@return integer start, integer finish, string[] others Other members (lowercase, without parameters)
+---@return integer|nil start nil when the cursor is inside a quoted string
+---@return integer finish
+---@return string[] others Other members (lowercase, without parameters)
 local function list_member_range(line, value_start, col)
-  local before = line:sub(value_start + 1, col)
-  local last_comma = before:match("^.*(),")
-  local start = last_comma and (value_start + last_comma) or value_start
+  local members, quotes = scan_list(line, value_start)
+  if in_quotes(quotes, col) then return nil, col, {} end
+  local active
+  for _, m in ipairs(members) do
+    if col >= m.s and col <= m.e then active = m break end
+  end
+  active = active or members[#members]
+  local start = active.s
   while start < col and line:sub(start + 1, start + 1):match("%s") do start = start + 1 end
-  local finish = ResponseCompletion.token_end(line, col, "[^,;]")
+  local finish = active.e
+  for pos = col + 1, active.e do
+    if line:sub(pos, pos) == ";" and not in_quotes(quotes, pos - 1) then
+      finish = pos - 1
+      break
+    end
+  end
   while finish > col and line:sub(finish, finish):match("%s") do finish = finish - 1 end
   local others = {}
-  local value = line:sub(value_start + 1)
-  local pos = value_start
-  for member in (value .. ","):gmatch("([^,]*),") do
-    local m_start, m_end = pos, pos + #member
-    if m_end < start or m_start > finish then
-      local bare = vim.trim((member:gsub(";.*$", ""))):lower()
+  for _, m in ipairs(members) do
+    if m ~= active then
+      local text = line:sub(m.s + 1, m.e)
+      local cut = text:find(";", 1, true)
+      local bare = vim.trim(cut and text:sub(1, cut - 1) or text):lower()
       if bare ~= "" then others[#others + 1] = bare end
     end
-    pos = m_end + 1
   end
   return start, finish, others
 end
@@ -368,6 +419,10 @@ function M.get_completions(bufnr, lnum, col)
       -- `Accept: application/json, text/ht|ml` completes only the active member
       local others
       value_start, value_end, others = list_member_range(line, value_start, col)
+      if not value_start then
+        -- Inside a quoted string: there is no member to complete
+        return { isIncomplete = false, items = {} }
+      end
       for _, m in ipairs(others) do present[m] = true end
     else
       -- Replace the whole value under the cursor, up to a `;` parameter or the

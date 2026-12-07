@@ -427,11 +427,11 @@ HEADER & QUERY COMPLETION:                         *nuntio-lsp-header-values*
   request URLs in the workspace and URLs sent from it during this session,
   merged with OpenAPI parameters and enums when a spec is active.
 - Values are only offered from requests targeting the same concrete API
-  origin (`scheme://host[:port]`). A leading `{{baseUrl}}` is resolved in its
-  own document and environment (block and document variables, globals, then
-  the active environment), so files whose `{{BASE}}` points at different
-  hosts never share values. If an origin cannot be resolved, no values are
-  reused.
+  origin (`scheme://host[:port]`). URLs are resolved exactly as request
+  execution resolves them (request, `### Shared` and document variables,
+  then globals and the document's active environment), so files whose
+  `{{BASE}}` points at different hosts never share values. If an origin
+  cannot be resolved, no values are reused.
 - Query parameter names are matched and inserted exactly as written: case is
   preserved and percent-encoding is kept (`category%26type` is never turned
   into `category&type`); the decoded form is shown only in the item detail.
@@ -445,7 +445,9 @@ HEADER & QUERY COMPLETION:                         *nuntio-lsp-header-values*
 - List-valued headers (`Accept`, `Accept-Encoding`, `Accept-Language`,
   `Cache-Control`, `Prefer`, ...) complete only the member under the cursor,
   keep its parameters (`;q=0.8`) and the other members, and offer only
-  members that are not already listed.
+  members that are not already listed. Commas and semicolons inside quoted
+  strings (`example="a,b"`) do not separate members; inside a quoted string
+  no completion is offered.
 
 POSITION ENCODING:
 The server negotiates UTF-8 positions with Nuntio's own client and falls back

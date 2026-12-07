@@ -284,6 +284,17 @@ function M.parse_document(lines)
   return blocks, doc_variables, plans
 end
 
+--- The `### Shared` block applied when running requests (the last one wins).
+---@param blocks NuntioBlock[]
+---@return NuntioBlock|nil
+function M.find_shared_block(blocks)
+  local shared
+  for _, b in ipairs(blocks or {}) do
+    if b.is_shared then shared = b end
+  end
+  return shared
+end
+
 --- Get request block at cursor line
 ---@param blocks NuntioBlock[]
 ---@param lnum integer 1-based line number

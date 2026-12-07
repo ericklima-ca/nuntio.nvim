@@ -530,9 +530,9 @@ describe("Editor intelligence: workspace and origin scoping", function()
     assert_nil(UsageIndex.origin_of("{{ baseUrl }}/products"), "a variable name is not an origin")
     assert_nil(UsageIndex.origin_of("https://{{host}}/x"), "templated authority")
     assert_nil(UsageIndex.origin_of("/relative"))
-    local lookup = function(name) return ({ BASE = "{{HOST}}/v1", HOST = "https://Api.Test" })[name] end
-    assert_equal(UsageIndex.resolve_origin("{{BASE}}/products", lookup), "https://api.test")
-    assert_nil(UsageIndex.resolve_origin("{{MISSING}}/products", lookup))
+    local scope = { doc_vars = { BASE = "{{HOST}}/v1", HOST = "https://Api.Test" }, env = function() return {} end }
+    assert_equal(UsageIndex.resolve_origin({ url = "{{BASE}}/products", variables = {} }, scope), "https://api.test")
+    assert_nil(UsageIndex.resolve_origin({ url = "{{MISSING}}/products", variables = {} }, scope))
   end)
 
   for _, b in ipairs({ current, sibling, foreign }) do vim.api.nvim_buf_delete(b, { force = true }) end
@@ -961,6 +961,85 @@ describe("Editor intelligence: list-valued header members", function()
   it("still replaces whole single-value headers", function()
     set_line(buf, 2, "Content-Type: application/json, extra")
     assert_equal(accept(buf, 2, #"Content-Type: appl", "text/plain"), "Content-Type: text/plain")
+  end)
+
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
+describe("Editor intelligence: origin resolution matches request execution", function()
+  local Request = require("nuntio.request")
+  local root = vim.fn.tempname()
+  vim.fn.mkdir(root .. "/.git", "p")
+  local function named_buf(path, lines)
+    local buf = new_buf(lines)
+    vim.api.nvim_buf_set_name(buf, path)
+    return buf
+  end
+
+  -- The trailing block-local `@BASE` makes the document-level value "dev",
+  -- while the Shared block's "prod" wins for requests without their own.
+  local main = named_buf(root .. "/main.http", {
+    "### Shared",
+    "@BASE = https://prod.example.com",
+    "",
+    "### Products",
+    "GET {{BASE}}/products",
+    "X-Tenant: ",
+    "",
+    "### Legacy",
+    "@BASE = https://dev.example.com",
+    "GET {{BASE}}/legacy",
+    "",
+  })
+  local prod_values = named_buf(root .. "/prod.http", {
+    "### Prod",
+    "GET https://prod.example.com/x",
+    "X-Tenant: prod-tenant",
+    "",
+  })
+  local dev_values = named_buf(root .. "/dev.http", {
+    "### Dev",
+    "GET https://dev.example.com/x",
+    "X-Tenant: dev-tenant",
+    "",
+  })
+
+  it("applies Shared-block variables with runtime precedence", function()
+    local lines = vim.api.nvim_buf_get_lines(main, 0, -1, false)
+    local blocks, doc_vars = Document.parse_document(lines)
+    local products
+    for _, b in ipairs(blocks) do if b.name == "Products" then products = b end end
+    local runtime = Request.resolve(products, doc_vars, root, main, Document.find_shared_block(blocks))
+    assert_equal(UsageIndex.origin_of(runtime.url), "https://prod.example.com", "runtime uses the Shared value")
+    assert_equal(UsageIndex.current_origin(main, lines, 5), "https://prod.example.com", "completion agrees with runtime")
+
+    local items = complete(main, 5)
+    assert_not_nil(items["prod-tenant"])
+    assert_nil(items["dev-tenant"], "the document-level value must not decide the origin")
+  end)
+
+  for _, b in ipairs({ main, prod_values, dev_values }) do vim.api.nvim_buf_delete(b, { force = true }) end
+  vim.fn.delete(root, "rf")
+end)
+
+describe("Editor intelligence: quoted strings in list headers", function()
+  local buf = new_buf({
+    "### Request",
+    "GET https://api.test/items",
+    'Prefer: example="a,b;c", return=repr',
+    "",
+  })
+
+  it("does not split members on commas or semicolons inside quotes", function()
+    assert_equal(accept(buf, 2, nil, "return=representation"), 'Prefer: example="a,b;c", return=representation')
+    set_line(buf, 2, 'Prefer: retu, x="q,r"')
+    assert_equal(accept(buf, 2, #"Prefer: retu", "return=minimal"), 'Prefer: return=minimal, x="q,r"')
+  end)
+
+  it("declines completion inside a quoted string", function()
+    set_line(buf, 2, 'Prefer: example="a,b", return=minimal')
+    local _, list = complete(buf, 2, #'Prefer: example="a,')
+    assert_equal(#list, 0)
   end)
 
   vim.api.nvim_buf_delete(buf, { force = true })
