@@ -1,6 +1,7 @@
 local Format = require("nuntio.ui.format")
 local JSONPath = require("nuntio.parser.jsonpath")
 local JsonCompletion = require("nuntio.parser.json_completion")
+local FilterExpression = require("nuntio.parser.filter_expression")
 local Session = require("nuntio.ui.session")
 local Utils = require("nuntio.utils")
 
@@ -35,62 +36,37 @@ local ns_id = vim.api.nvim_create_namespace("nuntio_filter_prompt")
 ---@return string result Formatted output string or error message
 function M.eval(data_str, query)
   if not query or query == "" then
-    return true, data_str
+    return true, data_str, "empty"
   end
   query = vim.trim(query)
-
-  -- 1. Try JQ if available and query uses jq syntax (.prop, pipe |, array iterator [])
-  local is_jq_syntax = query:find("|") ~= nil
-    or query:find("%[%]") ~= nil
-    or query:find("{") ~= nil
-    or (query:sub(1, 1) == "." and not query:sub(1, 2):match("^%$.") and not query:match("^%.%w+$"))
-
-  if is_jq_syntax and vim.fn.executable("jq") == 1 then
-    local res = vim.fn.system({ "jq", query }, data_str)
-    if vim.v.shell_error == 0 and res ~= "" then
-      return true, res
+  if query == "" then return true, data_str, "empty" end
+  local dialect = FilterExpression.classify(query)
+  if dialect == "jq" then
+    if vim.fn.executable("jq") ~= 1 then
+      return false, "jq is unavailable", "unavailable"
     end
+    local res = vim.fn.system({ "jq", query }, data_str)
+    if vim.v.shell_error ~= 0 then return false, vim.trim(res), "invalid" end
+    if vim.trim(res) == "" then return true, "[]", "no_matches" end
+    return true, res, "matched"
+  end
+  if dialect ~= "jsonpath" then
+    return false, "Invalid expression: " .. query, "invalid"
   end
 
-  -- 2. Try native pure-Lua JSONPath engine
-  local jp_query = query
-  if jp_query:sub(1, 1) == "." and not jp_query:sub(1, 2):match("^%$.") then
-    jp_query = "$" .. jp_query
-  end
-
+  local jp_query = query == "." and "$" or (query:sub(1, 1) == "." and "$" .. query or query)
   local evaluated = JSONPath.evaluate(data_str, jp_query)
   if evaluated.status == "matched" then
-    local val = evaluated.value
-    if val == vim.NIL then
-      return true, "null"
-    elseif type(val) == "table" then
-      return true, Utils.json_encode(val, true)
-    else
-      return true, tostring(val)
-    end
+    local value = evaluated.value
+    if value == vim.NIL then return true, "null", "matched" end
+    if type(value) == "table" then return true, Utils.json_encode(value, true), "matched" end
+    return true, tostring(value), "matched"
+  elseif evaluated.status == "no_matches" then
+    return true, "[]", "no_matches"
   elseif evaluated.status == "incomplete" then
     return false, "Incomplete expression", "incomplete"
-  elseif evaluated.status == "invalid" or evaluated.status == "unsupported" then
-    return false, "Invalid expression", evaluated.status
-  elseif evaluated.status == "no_matches" then
-    return false, "No matches for query: " .. query, "no_matches"
   end
-
-  -- 3. If native JSONPath had no match, fallback to CLI jq if executable
-  if vim.fn.executable("jq") == 1 then
-    local jq_query = query
-    if jq_query:sub(1, 2) == "$." then
-      jq_query = "." .. jq_query:sub(3)
-    elseif jq_query:sub(1, 1) == "$" then
-      jq_query = "." .. jq_query:sub(2)
-    end
-    local res = vim.fn.system({ "jq", jq_query }, data_str)
-    if vim.v.shell_error == 0 and res ~= "" and vim.trim(res) ~= "null" then
-      return true, res
-    end
-  end
-
-  return false, "Invalid expression: " .. query, "invalid"
+  return false, "Invalid expression: " .. query, evaluated.status
 end
 
 --- Get the active filter expression for the given (or currently selected) response
@@ -295,8 +271,8 @@ function M.open()
     end
     if not manual and vim.fn.mode(1):sub(1, 1) ~= "i" then return end
     local query = vim.api.nvim_buf_get_lines(M.filter_bufnr, 0, 1, false)[1] or ""
-    local jq_mode = query:find("|", 1, true) or query:find("%[%]") or query:find("select%(")
-    local dialect = jq_mode and "jq" or "jsonpath"
+    local dialect = FilterExpression.classify(query)
+    if dialect == "invalid" or dialect == "empty" then return end
     if dialect == "jq" and vim.fn.executable("jq") ~= 1 then return end
     local cursor = vim.api.nvim_win_get_cursor(M.filter_winid)
     local result = JsonCompletion.complete({
@@ -365,14 +341,10 @@ function M.open()
         return
       end
 
-      local jq_mode = query:find("|", 1, true) or query:find("%[%]") or query:find("{")
-      if jq_mode then
+      local dialect = FilterExpression.classify(query)
+      if dialect == "jq" then
         if vim.fn.executable("jq") ~= 1 then
           set_prompt_marks("jq unavailable", "Comment")
-          return
-        end
-        if query:match("|%s*$") or query:match("%[%s*$") or query:match("%(%s*$") then
-          set_prompt_marks("Incomplete expression", "Comment")
           return
         end
         if not vim.system then
@@ -410,8 +382,11 @@ function M.open()
         return
       end
 
-      local normalized = query
-      if normalized:sub(1, 1) == "." then normalized = "$" .. normalized end
+      if dialect ~= "jsonpath" then
+        set_prompt_marks("Invalid expression", "Comment")
+        return
+      end
+      local normalized = query == "." and "$" or (query:sub(1, 1) == "." and "$" .. query or query)
       local evaluated
       if M.original_json ~= nil then
         evaluated = JSONPath.evaluate(M.original_json, normalized)

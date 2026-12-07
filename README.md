@@ -372,6 +372,13 @@ Turn successful API responses into executable `# @assert` regression checks:
 3. Press `<CR>` to apply, `<C-y>` to yank the expression for chaining, or `<Esc>` to cancel.
 4. Press `gX` (or `:Nuntio filter_clear`) to clear the filter on the selected response.
 
+Valid filters that return no values display and copy `[]`; they do not fall back
+to the unfiltered response. Completion traverses at most
+`filter.completion.max_array_samples` array elements when inferring wildcard
+properties. The array wildcard remains available even when the candidate limit
+is small. Standalone jq functions such as `length`, `keys`, and `type` use the
+optional `jq` executable.
+
 ### Document Formatter
 
 Format `.http` files via `gq`, `vim.lsp.buf.format()`, `:Nuntio format`, or `:NuntioFormat`. Uppercases HTTP methods, normalizes header colons, indents JSON payloads with 2 spaces, and preserves embedded `{{variables}}`.
@@ -446,7 +453,10 @@ backward-compatible aliases when unique, but duplicate headings are ambiguous
 only when referenced. Explicit names and headings share one namespace, so a
 collision between different requests is also ambiguous. Identical names in
 separate documents are independent, and rerunning a request replaces only that
-request's response.
+request's response. Reusing an earlier response for chaining requires an exact
+match to the current declaration; edits that change its content or location
+require re-executing it. Historical response browsing retains its separate,
+best-effort matching behavior.
 
 ### 4. Simplified Multipart Form-Data
 

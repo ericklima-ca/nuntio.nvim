@@ -85,6 +85,7 @@ function M.interpolate(text, doc_vars, env_vars, custom_dynamic, max_depth, chai
   max_depth = max_depth or 5
   local result = text
   local depth = 0
+  local errors, seen_errors = {}, {}
 
   while depth < max_depth do
     local had_replacement = false
@@ -93,6 +94,31 @@ function M.interpolate(text, doc_vars, env_vars, custom_dynamic, max_depth, chai
       if val ~= nil then
         had_replacement = true
         return val
+      end
+      local req_name, part = var_name:match("^([%w_%-]+)%.(response)%.")
+      if not req_name then
+        req_name, part = var_name:match("^([%w_%-]+)%.(request)%.")
+      end
+      if req_name then
+        local status = "undefined"
+        if chain_ctx then
+          status = chain_ctx.owns and chain_ctx.owns[req_name] and "unavailable" or "undefined"
+        elseif request_ctx and request_ctx.index then
+          status = require("nuntio.parser.request_index").resolve(request_ctx.index, req_name).status
+        end
+        if status == "resolved" then status = "unavailable" end
+        local key = status .. ":" .. var_name
+        if not seen_errors[key] then
+          seen_errors[key] = true
+          errors[#errors + 1] = {
+            kind = "request_reference",
+            status = status,
+            name = req_name,
+            part = part,
+            expression = var_name,
+            message = string.format("%s request reference '%s'", status == "ambiguous" and "Ambiguous" or "Undefined or unavailable", req_name),
+          }
+        end
       end
       -- Keep unresolved {{var}} intact
       return "{{" .. var_name .. "}}"
@@ -104,7 +130,7 @@ function M.interpolate(text, doc_vars, env_vars, custom_dynamic, max_depth, chai
     depth = depth + 1
   end
 
-  return result
+  return result, errors
 end
 
 return M

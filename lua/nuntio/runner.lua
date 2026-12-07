@@ -92,7 +92,21 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
 
   -- Validate the complete graph before any prerequisite or target HTTP call.
   if not (chain_ctx and (chain_ctx.is_prereq or chain_ctx.skip_dependency_validation)) then
-    local prereqs, err = RequestVars.resolve_dependency_order(block, all_blocks, buffer_dir, request_ctx, shared_block)
+    local env_vars = Env.resolve(buffer_dir, bufnr)
+    local variable_context = {
+      doc_vars = doc_vars,
+      env_vars = env_vars,
+      globals = Store.globals,
+      shared_block = shared_block,
+    }
+    local prereqs, err = RequestVars.resolve_dependency_order(
+      block,
+      all_blocks,
+      buffer_dir,
+      request_ctx,
+      shared_block,
+      variable_context
+    )
     if err then
       vim.notify("Nuntio: Cannot execute request. " .. err, vim.log.levels.ERROR)
       if on_complete then on_complete(false, nil) end
@@ -207,6 +221,18 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
     chain = chain_ctx and chain_ctx.owns and chain_ctx or nil,
     request_ctx = request_ctx,
   })
+  local valid, validation_errors = Request.validate_resolved(resolved)
+  if not valid then
+    local details = {}
+    for _, validation_error in ipairs(validation_errors) do
+      details[#details + 1] = validation_error.message or "Unresolved request reference"
+    end
+    local message = table.concat(details, "; ")
+    Inlay.set_error(bufnr, resolve_status_line(bufnr, block, resolved.icon_line), message)
+    vim.notify("Nuntio: Cannot execute request. " .. message, vim.log.levels.ERROR)
+    if on_complete then on_complete(false, nil) end
+    return
+  end
   local status_line = resolve_status_line(bufnr, block, resolved.icon_line)
   local request_ref = RequestId.from_block(block, bufnr, all_blocks, resolved.url, request_ctx.source)
 

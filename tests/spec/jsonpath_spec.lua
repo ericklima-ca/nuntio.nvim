@@ -16,6 +16,12 @@ describe("JSONPath Parser", function()
     },
   }
 
+  it("exposes path parsing immediately after module load", function()
+    local tokens, status = JsonPath.parse(".items[0].title")
+    assert_eq(status, "complete")
+    assert_eq(#tokens, 3)
+  end)
+
   it("extracts root properties with $. and without $.", function()
     assert_eq(JsonPath.extract(data, "$.token"), "secret-xyz")
     assert_eq(JsonPath.extract(data, "token"), "secret-xyz")

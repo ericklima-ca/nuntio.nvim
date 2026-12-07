@@ -54,7 +54,7 @@ function M.resolve(expr, chain_ctx, request_ctx)
       nil,
       request_ctx.source
     )
-    resp = Store.find_response_for_request(request_ref, request_ctx.all_blocks)
+    resp = Store.find_semantic_response(request_ref)
     if resp then sent = resp.request_snapshot end
   else
     return nil
@@ -217,29 +217,90 @@ local function block_texts(block, buffer_dir)
     local content = Utils.read_file(path)
     if content then table.insert(texts, content) end
   end
+  for _, line in ipairs(Utils.split_lines(block.body or "")) do
+    local raw, include = line:match("^<(@?)%s*(.-)$")
+    if include and include ~= "" and raw ~= "@" then
+      local path = include
+      if buffer_dir and not vim.fs.normalize(path):match("^/") then
+        path = vim.fs.joinpath(buffer_dir, path)
+      end
+      local content = Utils.read_file(path)
+      if content then table.insert(texts, content) end
+    end
+  end
   return texts
+end
+
+local function nested_value(root, key)
+  if type(root) ~= "table" then return nil end
+  if root[key] ~= nil then return root[key] end
+  local value = root
+  for part in key:gmatch("[^%.]+") do
+    if type(value) ~= "table" then return nil end
+    value = value[part]
+    if value == nil then return nil end
+  end
+  return value
+end
+
+local function variable_sources_for(block, context)
+  context = context or {}
+  local vars = {}
+  for key, value in pairs(context.doc_vars or {}) do vars[key] = value end
+  for key, value in pairs(context.shared_block and context.shared_block.variables or {}) do vars[key] = value end
+  for key, value in pairs(block.variables or {}) do vars[key] = value end
+  return {
+    variables = vars,
+    env = context.env_vars or {},
+    globals = context.globals or Store.globals,
+  }
+end
+
+local function resolve_plain_variable(name, sources)
+  if sources.variables and sources.variables[name] ~= nil then return sources.variables[name] end
+  if sources.env then
+    local value = nested_value(sources.env, name)
+    if value ~= nil then return value end
+  end
+  if sources.globals then
+    local value = nested_value(sources.globals, name)
+    if value ~= nil then return value end
+  end
 end
 
 --- Find syntactic request references in every interpolated block context.
 ---@param block NuntioBlock
 ---@param buffer_dir? string
 ---@return { name: string, expression: string }[]
-function M.get_request_references(block, buffer_dir, shared_block)
+function M.get_request_references(block, buffer_dir, shared_block, variable_context)
   local refs, seen = {}, {}
   local texts = block_texts(block, buffer_dir)
   if shared_block and shared_block ~= block then
     vim.list_extend(texts, block_texts(shared_block, buffer_dir))
   end
-  for _, text in ipairs(texts) do
+  local sources = variable_sources_for(block, variable_context)
+  local function scan(text, resolving, depth)
+    if type(text) ~= "string" or depth > 12 then return end
     for raw in text:gmatch("{{%s*(.-)%s*}}") do
-      local name = raw:match("^([%w_%-]+)%.response%.")
-        or raw:match("^([%w_%-]+)%.request%.")
-      if name and not seen[name] then
-        seen[name] = true
-        table.insert(refs, { name = name, expression = vim.trim(raw) })
+      local expression = vim.trim(raw)
+      local name = expression:match("^([%w_%-]+)%.response%.")
+        or expression:match("^([%w_%-]+)%.request%.")
+      if name then
+        if not seen[name] then
+          seen[name] = true
+          table.insert(refs, { name = name, expression = expression })
+        end
+      elseif not resolving[expression] then
+        local value = resolve_plain_variable(expression, sources)
+        if type(value) == "string" then
+          resolving[expression] = true
+          scan(value, resolving, depth + 1)
+          resolving[expression] = nil
+        end
       end
     end
   end
+  for _, text in ipairs(texts) do scan(text, {}, 0) end
   return refs
 end
 
@@ -292,7 +353,7 @@ end
 ---@param all_blocks NuntioBlock[]
 ---@param buffer_dir? string
 ---@return NuntioBlock[]|nil prereqs, string|nil err
-function M.resolve_dependency_order(target_block, all_blocks, buffer_dir, request_ctx, shared_block)
+function M.resolve_dependency_order(target_block, all_blocks, buffer_dir, request_ctx, shared_block, variable_context)
   local order = {}
   local visited = {}
   local in_order = {}
@@ -305,7 +366,7 @@ function M.resolve_dependency_order(target_block, all_blocks, buffer_dir, reques
   local function cached_response(block)
     if not request_ctx.bufnr then return nil end
     local ref = RequestId.from_block(block, request_ctx.bufnr, all_blocks, nil, request_ctx.source)
-    return Store.find_response_for_request(ref, all_blocks)
+    return Store.find_semantic_response(ref)
   end
 
   local function ref_error(name, resolution)
@@ -329,7 +390,7 @@ function M.resolve_dependency_order(target_block, all_blocks, buffer_dir, reques
 
     visited[block] = "visiting"
 
-    local request_refs = M.get_request_references(block, buffer_dir, shared_block)
+    local request_refs = M.get_request_references(block, buffer_dir, shared_block, variable_context)
     local direct_names = {}
     local function visit_dependency(name)
       local resolution = RequestIndex.resolve(request_ctx.index, name)

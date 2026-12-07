@@ -80,13 +80,11 @@ end
 local function parse_path(path, dialect)
   local tokens = {}
   if dialect == "jsonpath" then
-    if path == "" or path == "$" then return tokens end
+    if path == "" or path == "$" or path == "." then return tokens end
     local pos = 1
     if path:sub(1, 1) == "$" then
       pos = 2
-    elseif path:sub(1, 1) == "." then
-      pos = 2
-    else
+    elseif path:sub(1, 1) ~= "." then
       return nil
     end
     while pos <= #path do
@@ -168,8 +166,10 @@ local function child_by_key(node, key)
   end
 end
 
-local function resolve_nodes(tree, tokens)
-  local nodes = tree and { tree } or {}
+local function resolve_nodes(tree, tokens, max_samples, initial_nodes)
+  local nodes = initial_nodes or (tree and { tree } or {})
+  local sample = { total = 0, sampled = 0, used = false }
+  max_samples = math.max(1, max_samples or DEFAULT_ARRAY_SAMPLES)
   for _, token in ipairs(tokens or {}) do
     local next_nodes = {}
     for _, node in ipairs(nodes) do
@@ -180,15 +180,22 @@ local function resolve_nodes(tree, tokens)
         local child = node.children[token.value + 1]
         if child and child.index == token.value then next_nodes[#next_nodes + 1] = child end
       elseif token.kind == "wildcard" then
-        for _, child in ipairs(node.children or {}) do
+        local children = node.children or {}
+        sample.used = true
+        sample.total = sample.total + #children
+        local remaining = max_samples - sample.sampled
+        local count = math.min(#children, math.max(0, remaining))
+        for idx = 1, count do
+          local child = children[idx]
           next_nodes[#next_nodes + 1] = child
+          sample.sampled = sample.sampled + 1
         end
       end
     end
     nodes = next_nodes
     if #nodes == 0 then break end
   end
-  return nodes
+  return nodes, sample
 end
 
 local function make_candidate(label, insert_text, node, coverage, opts)
@@ -231,28 +238,59 @@ local function key_insert(key, dialect)
   return "['" .. key:gsub("\\", "\\\\"):gsub("'", "\\'") .. "']"
 end
 
-local function key_candidates(nodes, partial, dialect, opts)
+local function key_candidates(nodes, partial, dialect, opts, sample)
+  local selected, selected_count = {}, 0
+  local key_limit = math.max(1, opts.max_items or DEFAULT_LIMIT)
+  for _, node in ipairs(nodes) do
+    if node.kind == "object" then
+      for _, child in ipairs(node.children or {}) do
+        local key = child.key
+        if key and key:sub(1, #partial) == partial and not selected[key] then
+          if selected_count < key_limit then
+            selected[key] = true
+            selected_count = selected_count + 1
+          else
+            local largest
+            for existing in pairs(selected) do
+              if not largest or existing > largest then largest = existing end
+            end
+            if largest and key < largest then
+              selected[largest] = nil
+              selected[key] = true
+            end
+          end
+        end
+      end
+    end
+  end
+  local keys = vim.tbl_keys(selected)
+  table.sort(keys)
   local counts, first_node, types = {}, {}, {}
   for _, node in ipairs(nodes) do
     if node.kind == "object" then
       local seen_for_node = {}
       for _, child in ipairs(node.children or {}) do
-        if child.key and child.key:sub(1, #partial) == partial and not seen_for_node[child.key] then
-          seen_for_node[child.key] = true
-          counts[child.key] = (counts[child.key] or 0) + 1
-          first_node[child.key] = first_node[child.key] or child
-          types[child.key] = types[child.key] or {}
-          types[child.key][child.kind] = true
+        local key = child.key
+        if key and selected[key] and not seen_for_node[key] then
+          seen_for_node[key] = true
+          counts[key] = (counts[key] or 0) + 1
+          first_node[key] = first_node[key] or child
+          types[key] = types[key] or {}
+          types[key][child.kind] = true
         end
       end
     end
   end
-  local keys = vim.tbl_keys(counts)
-  table.sort(keys)
   local candidates = {}
   for _, key in ipairs(keys) do
     local coverage
-    if #nodes > 1 then
+    if sample and sample.used then
+      if sample.total > sample.sampled then
+        coverage = string.format("%d/%d sampled of %d", counts[key], sample.sampled, sample.total)
+      else
+        coverage = string.format("%d/%d sampled", counts[key], sample.sampled)
+      end
+    elseif #nodes > 1 then
       coverage = string.format("%d/%d sampled", counts[key], #nodes)
     end
     local candidate = make_candidate(
@@ -300,7 +338,8 @@ local function jsonpath_context(expression, cursor_col)
     local parent_path = expression:sub(1, bracket_start - 1)
     if parent_path == "" then parent_path = "$" end
     local close = expression:find("]", cursor_col + 1, true)
-    return "indices", parent_path, "", bracket_start - 1, close or end0
+    local digits = expression:sub(bracket_start + 1, cursor_col):match("^(%d*)$") or ""
+    return "indices", parent_path, digits, bracket_start - 1, close or end0
   end
 
   local before_cursor = expression:sub(1, cursor_col)
@@ -344,6 +383,75 @@ local function jq_context(expression, cursor_col)
   if base == "" then base = "." end
   local replace_start = rhs_start + dot_pos - 2
   return "properties", base, partial, replace_start, partial_end, lhs and vim.trim(lhs) or nil
+end
+
+local function split_pipeline(expression)
+  local stages, start = {}, 1
+  local quote, escaped = nil, false
+  for pos = 1, #expression do
+    local ch = expression:sub(pos, pos)
+    if escaped then
+      escaped = false
+    elseif ch == "\\" and quote then
+      escaped = true
+    elseif quote then
+      if ch == quote then quote = nil end
+    elseif ch == "'" or ch == '"' then
+      quote = ch
+    elseif ch == "|" then
+      stages[#stages + 1] = vim.trim(expression:sub(start, pos - 1))
+      start = pos + 1
+    end
+  end
+  stages[#stages + 1] = vim.trim(expression:sub(start))
+  return stages
+end
+
+local function resolve_jq_pipeline(tree, expression, max_samples)
+  local nodes = tree and { tree } or {}
+  local sample = { total = 0, sampled = 0, used = false }
+  for _, stage in ipairs(split_pipeline(expression)) do
+    local tokens = parse_path(stage, "jq")
+    if not tokens then return nil, nil end
+    local next_nodes, stage_sample = resolve_nodes(nil, tokens, max_samples, nodes)
+    nodes = next_nodes
+    if stage_sample.used then
+      sample.used = true
+      sample.total = sample.total + stage_sample.total
+      sample.sampled = sample.sampled + stage_sample.sampled
+    end
+    if #nodes == 0 then break end
+  end
+  return nodes, sample
+end
+
+local function bounded_unique(candidates, max_items, wildcard)
+  local unique, seen = {}, {}
+  for _, candidate in ipairs(candidates) do
+    local key = candidate.label .. "\0" .. candidate.insert_text
+    if not seen[key] then
+      seen[key] = true
+      unique[#unique + 1] = candidate
+    end
+  end
+  if #unique <= max_items then return unique end
+  local limited, wildcard_item = {}, nil
+  for _, candidate in ipairs(unique) do
+    if wildcard and candidate.label == wildcard then
+      wildcard_item = candidate
+      break
+    end
+  end
+  local other_limit = max_items - (wildcard_item and 1 or 0)
+  for _, candidate in ipairs(unique) do
+    if not (wildcard and candidate.label == wildcard) and #limited < other_limit then
+      limited[#limited + 1] = candidate
+    end
+  end
+  if wildcard_item then
+    limited[#limited + 1] = wildcard_item
+  end
+  return limited
 end
 
 --- Compute structural candidates. Cursor columns and replacement ranges are 0-based
@@ -393,22 +501,28 @@ function M.complete(opts)
 
   local base_dialect = dialect
   local parent_nodes
+  local sample
   if dialect == "jq" and pipe_parent then
-    local pipe_nodes = resolve_nodes(opts.tree, parse_path(pipe_parent, "jq") or {})
-    if pipe_parent:match("%[%]$") then
-      local array_path = pipe_parent:gsub("%[%]$", "")
-      pipe_nodes = {}
-      local arrays = resolve_nodes(opts.tree, parse_path(array_path, "jq") or {})
-      for _, node in ipairs(arrays) do
-        if node.kind == "array" then
-          for _, child in ipairs(node.children or {}) do pipe_nodes[#pipe_nodes + 1] = child end
-        end
-      end
+    local pipe_nodes, pipe_sample = resolve_jq_pipeline(opts.tree, pipe_parent, settings.max_array_samples)
+    if not pipe_nodes then
+      return { candidates = {}, replace_start = replace_start or cursor_col, replace_end = replace_end or cursor_col, status = "unsupported" }
     end
-    parent_nodes = pipe_nodes
+    local rhs_tokens = parse_path(parent_path, "jq")
+    if not rhs_tokens then
+      return { candidates = {}, replace_start = replace_start or cursor_col, replace_end = replace_end or cursor_col, status = "unsupported" }
+    end
+    parent_nodes, sample = resolve_nodes(nil, rhs_tokens, settings.max_array_samples, pipe_nodes)
+    if pipe_sample.used then
+      sample.used = true
+      sample.total = sample.total + pipe_sample.total
+      sample.sampled = sample.sampled + pipe_sample.sampled
+    end
   else
     local tokens = parse_path(parent_path, base_dialect)
-    parent_nodes = resolve_nodes(opts.tree, tokens or {})
+    if not tokens then
+      return { candidates = {}, replace_start = replace_start or cursor_col, replace_end = replace_end or cursor_col, status = "unsupported" }
+    end
+    parent_nodes, sample = resolve_nodes(opts.tree, tokens, settings.max_array_samples)
   end
 
   local candidates = {}
@@ -417,6 +531,7 @@ function M.complete(opts)
       if node.kind == "array" then
         local count = math.min(#(node.children or {}), settings.max_array_samples)
         for idx = 0, count - 1 do
+          if partial == "" or tostring(idx):sub(1, #partial) == partial then
           local child = node.children[idx + 1]
           candidates[#candidates + 1] = make_candidate(
             "[" .. idx .. "]",
@@ -425,23 +540,18 @@ function M.complete(opts)
             nil,
             settings
           )
+          end
         end
         local wildcard = dialect == "jq" and "[]" or "[*]"
         candidates[#candidates + 1] = make_candidate(wildcard, wildcard, nil, "All elements", settings)
       end
     end
   elseif kind == "properties" then
-    candidates = key_candidates(parent_nodes, partial or "", dialect, settings)
+    candidates = key_candidates(parent_nodes, partial or "", dialect, settings, sample)
   end
 
-  local unique, seen = {}, {}
-  for _, candidate in ipairs(candidates) do
-    local key = candidate.label .. "\0" .. candidate.insert_text
-    if not seen[key] and #unique < settings.max_items then
-      seen[key] = true
-      unique[#unique + 1] = candidate
-    end
-  end
+  local wildcard = kind == "indices" and (dialect == "jq" and "[]" or "[*]") or nil
+  local unique = bounded_unique(candidates, settings.max_items, wildcard)
   return {
     candidates = unique,
     replace_start = replace_start or cursor_col,

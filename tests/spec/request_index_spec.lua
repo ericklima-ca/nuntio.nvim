@@ -1,6 +1,9 @@
 local Document = require("nuntio.parser.document")
 local RequestIndex = require("nuntio.parser.request_index")
 local RequestVars = require("nuntio.parser.request_vars")
+local RequestId = require("nuntio.request_id")
+local Store = require("nuntio.store")
+local Request = require("nuntio.request")
 local Runner = require("nuntio.runner")
 local Curl = require("nuntio.transport.curl")
 local Utils = require("nuntio.utils")
@@ -140,6 +143,194 @@ GET /{{collision.response.body.id}}
     assert_eq(transport_calls, 0)
     assert_eq(completed, false)
     vim.api.nvim_buf_delete(bufnr, { force = true })
+  end)
+
+  it("does not use a historical name alias for a changed logical declaration", function()
+    Store.clear_history()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
+      "# @name stable",
+      "GET /original",
+    })
+    local original_blocks = parse("# @name stable\nGET /original")
+    local old_ref = RequestId.from_block(original_blocks[1], bufnr, original_blocks)
+    Store.add_response({
+      id = "old-stable-response",
+      name = "stable",
+      method = "GET",
+      url = "/original",
+      status = 200,
+      body = '{"id":"old"}',
+      headers = {},
+      request_ref = old_ref,
+      request_snapshot = { method = "GET", url = "/original", headers = {}, body = "" },
+    })
+    local former_peer = parse([[
+### Former peer
+# @name stable
+GET /former-peer
+]])
+    Store.add_response({
+      id = "old-peer-response",
+      name = "stable",
+      method = "GET",
+      url = "/former-peer",
+      status = 200,
+      body = '{"id":"peer"}',
+      headers = {},
+      request_ref = RequestId.from_block(former_peer[1], bufnr, former_peer),
+      request_snapshot = { method = "GET", url = "/former-peer", headers = {}, body = "" },
+    })
+
+    local current_blocks = parse("# @name stable\nGET /replacement")
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
+      "# @name stable",
+      "GET /replacement",
+    })
+    local source_key, filepath, rel_path = RequestId.source_for_buffer(bufnr)
+    local request_ctx = {
+      index = RequestIndex.build(current_blocks, source_key),
+      all_blocks = current_blocks,
+      bufnr = bufnr,
+      source = { source_key = source_key, filepath = filepath, rel_path = rel_path },
+    }
+
+    local heuristic = Store.find_response_for_request(
+      RequestId.from_block(current_blocks[1], bufnr, current_blocks),
+      current_blocks
+    )
+    assert_eq(heuristic, Store.history[2], "legacy history navigation remains heuristic")
+    assert_nil(Store.get_by_name("stable", request_ctx), "semantic resolution rejects stale history")
+    assert_nil(RequestVars.resolve("stable.response.body.$.id", nil, request_ctx))
+
+    Store.add_response({
+      id = "stable-latest-response",
+      name = "stable",
+      method = "GET",
+      url = "/replacement",
+      status = 200,
+      body = '{"id":"latest"}',
+      headers = {},
+      request_ref = RequestId.from_block(current_blocks[1], bufnr, current_blocks),
+      request_snapshot = { method = "GET", url = "/replacement", headers = {}, body = "" },
+    })
+    assert_eq(RequestVars.resolve("stable.response.body.$.id", nil, request_ctx), "latest")
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    Store.clear_history()
+  end)
+
+  it("discovers indirect document-variable references and blocks invalid transport", function()
+    local text = [[
+@nested = {{collision.response.body.id}}
+
+### First
+# @name collision
+GET /one
+
+### Second
+# @name collision
+GET /two
+
+### Target
+GET /{{nested}}
+]]
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, Utils.split_lines(text))
+    local blocks, doc_vars = parse(text)
+    local old_execute = Curl.execute
+    local transport_calls, completed = 0, nil
+    Curl.execute = function() transport_calls = transport_calls + 1 end
+    Runner.run_block(blocks[3], doc_vars, bufnr, vim.uv.cwd(), nil, function(success)
+      completed = success
+    end, blocks)
+    Curl.execute = old_execute
+    assert_eq(transport_calls, 0)
+    assert_eq(completed, false)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+  end)
+
+  it("blocks undefined references introduced by interpolated file bodies", function()
+    local directory = vim.fn.tempname()
+    vim.fn.mkdir(directory, "p")
+    local file = vim.fs.joinpath(directory, "payload.json")
+    Utils.write_file(file, '{"id":"{{missing.response.body.id}}"}')
+    local text = "POST /target\nContent-Type: application/json\n\n< " .. file
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, Utils.split_lines(text))
+    local blocks, doc_vars = parse(text)
+    local old_execute = Curl.execute
+    local transport_calls, completed = 0, nil
+    Curl.execute = function() transport_calls = transport_calls + 1 end
+    Runner.run_block(blocks[1], doc_vars, bufnr, directory, nil, function(success)
+      completed = success
+    end, blocks)
+    Curl.execute = old_execute
+    assert_eq(transport_calls, 0)
+    assert_eq(completed, false)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    vim.fn.delete(directory, "rf")
+  end)
+
+  it("discovers references nested in environment variables", function()
+    local directory = vim.fn.tempname()
+    vim.fn.mkdir(directory, "p")
+    Utils.write_file(vim.fs.joinpath(directory, ".env"), "NESTED={{missing.response.body.id}}\n")
+    local text = "GET /{{NESTED}}"
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, Utils.split_lines(text))
+    local blocks, doc_vars = parse(text)
+    local old_execute = Curl.execute
+    local transport_calls, completed = 0, nil
+    Curl.execute = function() transport_calls = transport_calls + 1 end
+    Runner.run_block(blocks[1], doc_vars, bufnr, directory, nil, function(success)
+      completed = success
+    end, blocks)
+    Curl.execute = old_execute
+    assert_eq(transport_calls, 0)
+    assert_eq(completed, false)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    vim.fn.delete(directory, "rf")
+  end)
+
+  it("keeps the final resolved-request guard active when graph preflight is bypassed", function()
+    local text = "@nested = {{missing.response.body.id}}\nGET /{{nested}}"
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, Utils.split_lines(text))
+    local blocks, doc_vars = parse(text)
+    local old_execute = Curl.execute
+    local transport_calls, completed = 0, nil
+    Curl.execute = function() transport_calls = transport_calls + 1 end
+    Runner.run_block(blocks[1], doc_vars, bufnr, vim.uv.cwd(), nil, function(success)
+      completed = success
+    end, blocks, { skip_dependency_validation = true })
+    Curl.execute = old_execute
+    assert_eq(transport_calls, 0)
+    assert_eq(completed, false)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+  end)
+
+  it("does not reject ordinary unresolved template placeholders", function()
+    local block = parse("GET /{{ordinary_template}}")[1]
+    local resolved = Request.resolve(block, {}, vim.uv.cwd(), nil, nil, {
+      env = { vars = {}, default_headers = {} },
+    })
+    local valid, errors = Request.validate_resolved(resolved)
+    assert_true(valid, vim.inspect(errors))
+    assert_eq(resolved.url, "/{{ordinary_template}}")
+  end)
+
+  it("preserves intentionally raw file placeholders at the final validation boundary", function()
+    local directory = vim.fn.tempname()
+    vim.fn.mkdir(directory, "p")
+    local file = vim.fs.joinpath(directory, "raw.txt")
+    Utils.write_file(file, "{{missing.response.body.id}}")
+    local blocks = parse("POST /target\n\n<@ " .. file)
+    assert_true(blocks[1].body_file:sub(1, 1) == "@")
+    local resolved = Request.resolve(blocks[1], {}, directory, nil, nil, { env = { vars = {}, default_headers = {} } })
+    local valid, errors = Request.validate_resolved(resolved)
+    assert_true(valid, vim.inspect(errors))
+    assert_eq(resolved.body, "{{missing.response.body.id}}")
+    vim.fn.delete(directory, "rf")
   end)
 
   it("reports all duplicate names and reference diagnostics, then clears them after edits", function()

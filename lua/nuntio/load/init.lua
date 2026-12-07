@@ -414,6 +414,16 @@ local function run_step(state, vu, iter, idx)
     vim.schedule(function() end_iteration(state, vu, iter, false) end)
     return
   end
+  local valid, validation_errors = Request.validate_resolved(resolved)
+  if not valid then
+    local messages = {}
+    for _, validation_error in ipairs(validation_errors) do
+      messages[#messages + 1] = validation_error.message or "Unresolved request reference"
+    end
+    record(state, step_name, nil, nil, table.concat(messages, "; "), 0)
+    vim.schedule(function() end_iteration(state, vu, iter, false) end)
+    return
+  end
 
   -- Each virtual user keeps its own cookie jar: sessions stay isolated and
   -- concurrent curl processes never write the same file

@@ -393,6 +393,7 @@ describe("Modern UI and Chain View", function()
 
   it("evaluates live filter expressions (JSONPath and JQ)", function()
     local Filter = require("nuntio.ui.filter")
+    local FilterExpression = require("nuntio.parser.filter_expression")
     local sample = '{"user": {"name": "Alice", "id": 42}, "roles": ["admin", "dev"]}'
 
     -- Empty query returns original
@@ -417,8 +418,69 @@ describe("Modern UI and Chain View", function()
 
     -- Invalid / non-existent path
     local ok4, res4 = Filter.eval(sample, "$.user.nonexistent")
-    assert_true(not ok4)
-    assert_true(res4:find("No matches") ~= nil)
+    assert_true(ok4)
+    assert_eq(res4, "[]")
+    local _, _, empty_status = Filter.eval(sample, "$.user.nonexistent")
+    assert_eq(empty_status, "no_matches")
+
+    assert_eq(FilterExpression.classify("$.user.name"), "jsonpath")
+    assert_eq(FilterExpression.classify(".user.name"), "jsonpath")
+    assert_eq(FilterExpression.classify("$['contains|literal']"), "jsonpath")
+    assert_eq(FilterExpression.classify("length"), "jq")
+    assert_eq(FilterExpression.classify("keys"), "jq")
+    assert_eq(FilterExpression.classify("type"), "jq")
+    if vim.fn.executable("jq") == 1 then
+      for _, expression in ipairs({ "length", "keys", "type" }) do
+        local jq_ok, jq_result = Filter.eval(sample, expression)
+        assert_true(jq_ok, expression)
+        assert_true(jq_result ~= "")
+      end
+      local jq_empty_ok, jq_empty, jq_empty_status = Filter.eval(sample, "select(.missing)")
+      assert_true(jq_empty_ok)
+      assert_eq(jq_empty, "[]")
+      assert_eq(jq_empty_status, "no_matches")
+    end
+  end)
+
+  it("keeps successful empty filters empty in rendering, copy, and response navigation", function()
+    local View = require("nuntio.ui.view")
+    local Store = require("nuntio.store")
+    local Session = require("nuntio.ui.session")
+    local first = {
+      id = "empty_filter_first",
+      method = "GET",
+      url = "https://api.com/first",
+      status = 200,
+      headers = { ["content-type"] = "application/json" },
+      body = '{"items":[{"id":1}]}',
+      raw_headers = "",
+    }
+    local second = {
+      id = "empty_filter_second",
+      method = "GET",
+      url = "https://api.com/second",
+      status = 200,
+      headers = { ["content-type"] = "application/json" },
+      body = '{"items":[{"id":2}]}',
+      raw_headers = "",
+    }
+    Store.add_response(first)
+    Store.add_response(second)
+    Session.set_filter("$.items[9]", first)
+    View.display(first)
+    assert_eq(vim.api.nvim_buf_get_lines(View.bufnr, 0, 1, false)[1], "[]")
+    View.copy_body()
+    assert_eq(vim.fn.getreg('"'), "[]")
+
+    View.nav_history(1)
+    assert_eq(Session.get_selected(), second)
+    View.nav_history(-1)
+    assert_eq(Session.get_selected(), first)
+    assert_eq(vim.api.nvim_buf_get_lines(View.bufnr, 0, 1, false)[1], "[]")
+
+    Session.clear_filter(first)
+    View.close()
+    Store.clear_history()
   end)
 
   it("integrates live filter with response view and winbar", function()

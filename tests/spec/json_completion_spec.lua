@@ -93,6 +93,87 @@ describe("JSON completion", function()
     assert_not_nil(function_names.length)
   end)
 
+  it("supports dot-prefixed paths and infers jq pipeline paths relative to their output", function()
+    local dot_query = ".items[0]."
+    local dot = labels(JsonCompletion.complete({
+      tree = tree,
+      expression = dot_query,
+      cursor_col = #dot_query,
+    }))
+    assert_not_nil(dot.manufacturer)
+    assert_not_nil(dot.id)
+
+    local jq_query = ".items[] | .manufacturer."
+    local jq = labels(JsonCompletion.complete({
+      tree = tree,
+      expression = jq_query,
+      cursor_col = #jq_query,
+      dialect = "jq",
+    }))
+    assert_not_nil(jq.name)
+    assert_nil(jq.id, "suggestions come from the manufacturer object, not the pipeline root")
+
+    local chained_query = ".items[] | .manufacturer | ."
+    local chained = labels(JsonCompletion.complete({
+      tree = tree,
+      expression = chained_query,
+      cursor_col = #chained_query,
+      dialect = "jq",
+    }))
+    assert_not_nil(chained.name)
+    assert_nil(chained.id)
+  end)
+
+  it("does not turn invalid contexts into root suggestions", function()
+    local invalid = JsonCompletion.complete({
+      tree = tree,
+      expression = "$.items[0].unknown??.",
+      cursor_col = #"$.items[0].unknown??.",
+    })
+    assert_eq(#invalid.candidates, 0)
+    assert_eq(invalid.status, "unsupported")
+  end)
+
+  it("bounds wildcard traversal and retains wildcard completion under a tight item limit", function()
+    local items = {}
+    for index = 1, 25 do
+      local extra = index == 25 and ',"late_only":true' or ""
+      items[index] = string.format('{"common":%d%s}', index, extra)
+    end
+    local large_tree = JsonCursor.parse_tree('{"items":[' .. table.concat(items, ",") .. ']}')
+    local query = "$.items[*]."
+    local result = JsonCompletion.complete({
+      tree = large_tree,
+      expression = query,
+      cursor_col = #query,
+      max_array_samples = 3,
+      max_items = 1,
+    })
+    assert_eq(#result.candidates, 1)
+    assert_not_nil(result.candidates[1].detail:find("of 25", 1, true))
+    assert_true(result.candidates[1].label ~= "late_only")
+
+    local indices = JsonCompletion.complete({
+      tree = large_tree,
+      expression = "$.items[1",
+      cursor_col = #"$.items[1",
+      max_array_samples = 20,
+      max_items = 3,
+    })
+    assert_eq(indices.candidates[1].label, "[1]")
+    assert_eq(indices.candidates[2].label, "[10]")
+    assert_eq(indices.candidates[3].label, "[*]")
+
+    local only_wildcard = JsonCompletion.complete({
+      tree = large_tree,
+      expression = "$.items[",
+      cursor_col = #"$.items[",
+      max_items = 1,
+    })
+    assert_eq(#only_wildcard.candidates, 1)
+    assert_eq(only_wildcard.candidates[1].label, "[*]")
+  end)
+
   it("distinguishes strict zero-based misses and incomplete expressions", function()
     local data = { items = { "first", "second", "third" }, flag = false }
     assert_eq(JsonPath.extract(data, "$.items[3]"), nil)

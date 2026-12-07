@@ -264,8 +264,8 @@ function M.parse_document(lines)
 
     -- 9. Included body file: < ./file.json or <@ ./file.bin
     elseif (section == "body" or section == "headers") and trimmed:match("^<@?%s+(.-)$") then
-      local target_file = trimmed:match("^<@?%s+(.-)$")
-      current.body_file = Utils.trim(target_file)
+      local raw, target_file = trimmed:match("^<(@?)%s+(.-)$")
+      current.body_file = (raw == "@" and "@" or "") .. Utils.trim(target_file)
       section = "body"
 
     -- 10. Body lines

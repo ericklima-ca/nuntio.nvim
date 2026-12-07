@@ -54,6 +54,7 @@ local function parse_path(path)
     elseif path:sub(pos, pos) ~= "[" and pos <= #path then
       return nil, "invalid"
     end
+
   elseif path:sub(1, 1) == "." then
     pos = 2
     if pos > #path then return nil, "incomplete" end
@@ -132,6 +133,14 @@ local function parse_path(path)
     end
   end
   return tokens, "complete"
+end
+
+--- Parse a JSONPath expression without evaluating it.
+---@param path string
+---@return table|nil tokens
+---@return "complete"|"incomplete"|"invalid"|"unsupported" status
+function M.parse(path)
+  return parse_path(path)
 end
 
 --- Evaluate supported JSONPath syntax. Array indices are strictly zero-based.

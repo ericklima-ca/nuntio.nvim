@@ -165,6 +165,15 @@ function M.find_response_for_request(req_ref, all_blocks)
   return RequestId.match_history(req_ref, M.history, all_blocks)
 end
 
+--- Find the latest response for an exact logical declaration, without historical
+--- name/fingerprint/position heuristics.
+---@param req_ref NuntioRequestRef
+---@return NuntioStoredResponse|nil resp
+---@return table meta
+function M.find_semantic_response(req_ref)
+  return RequestId.match_semantic_history(req_ref, M.history)
+end
+
 --- List historical responses associated with a specific request ref (newest first)
 ---@param req_ref NuntioRequestRef
 ---@return NuntioStoredResponse[]
@@ -184,7 +193,7 @@ function M.get_by_name(name, request_ctx)
   if resolution.status ~= "resolved" then return nil end
   local RequestId = require("nuntio.request_id")
   local ref = RequestId.from_block(resolution.declaration.block, request_ctx.bufnr, request_ctx.all_blocks, nil, request_ctx.source)
-  return M.find_response_for_request(ref, request_ctx.all_blocks)
+  return M.find_semantic_response(ref)
 end
 
 --- Get sent request details by a uniquely resolved name in one document.

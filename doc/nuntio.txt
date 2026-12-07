@@ -336,6 +336,10 @@ allowed until referenced. Undefined references are also diagnosed and blocked.
 The same explicit name in separate documents is independent. Re-executing a
 request updates only that request's stored response. These checks also run
 without the LSP; LSP diagnostics are an additional live editor aid.
+Semantic response reuse is stricter than historical browsing: a cached response
+is usable only for the exact current declaration (source, location, request
+content, and effective name). If edits change that identity, execute the request
+again. History navigation keeps its separate best-effort matching behavior.
 
 The `validation` options control duplicate-name and ambiguous-reference
 diagnostics (`enabled`, `duplicate_names`, `ambiguous_references`, and
@@ -410,6 +414,11 @@ under `filter.completion` (`enabled`, `auto_trigger`, `max_items`,
 Completion parsing is limited to 256 KiB by default to keep large-response
 prompts responsive; increase `max_response_bytes` if needed. Live preview
 timing is configurable with `filter.live_preview.debounce_ms`.
+Wildcard inference traverses at most `max_array_samples` elements; array
+wildcards remain available even with a small `max_items` limit. A valid query
+with no values displays and copies `[]`, never the original unfiltered body.
+Standalone jq functions such as `length`, `keys`, and `type` are supported when
+the optional `jq` executable is installed.
 
 ==============================================================================
 13. ADVANCED FUZZY REQUEST PICKER                             *nuntio-picker*

@@ -181,6 +181,7 @@ function M.same_source(a, b)
   if a.source_key == b.source_key then
     return true
   end
+
   -- If an earlier execution happened while buffer was unsaved ("buf:<nr>") and
   -- the same buffer is still open with a filepath now, match by bufnr.
   if a.bufnr and b.bufnr and a.bufnr == b.bufnr and a.bufnr > 0 then
@@ -189,6 +190,49 @@ function M.same_source(a, b)
     end
   end
   return false
+end
+
+--- Compare stable declaration identity for semantic response lookups.
+--- Unlike historical navigation, this never falls back to names, content alone,
+--- or overlapping line ranges.
+---@param target NuntioRequestRef
+---@param previous NuntioRequestRef
+---@return boolean
+function M.same_semantic_identity(target, previous)
+  return target ~= nil
+    and previous ~= nil
+    and M.same_source(target, previous)
+    and target.start_line == previous.start_line
+    and target.fingerprint == previous.fingerprint
+    and (target.name or "") == (previous.name or "")
+    and (target.explicit_name or "") == (previous.explicit_name or "")
+    and ((target.explicit_name or "") ~= "" or (target.heading or "") == (previous.heading or ""))
+end
+
+--- Resolve only executions of the exact current declaration. Repeated executions
+--- share this identity and intentionally return the newest response.
+---@param target NuntioRequestRef
+---@param history NuntioStoredResponse[]
+---@return NuntioStoredResponse|nil resp
+---@return { status: "matched"|"none"|"ambiguous", candidates?: NuntioStoredResponse[] }
+function M.match_semantic_history(target, history)
+  local matches = {}
+  for i = #(history or {}), 1, -1 do
+    local response = history[i]
+    if response.request_ref and M.same_semantic_identity(target, response.request_ref) then
+      table.insert(matches, response)
+    end
+  end
+
+  if #matches == 0 then return nil, { status = "none" } end
+
+  local identity = matches[1].request_ref
+  for _, response in ipairs(matches) do
+    if not M.same_semantic_identity(identity, response.request_ref) then
+      return nil, { status = "ambiguous", candidates = matches }
+    end
+  end
+  return matches[1], { status = "matched" }
 end
 
 --- Check if two line ranges overlap.
