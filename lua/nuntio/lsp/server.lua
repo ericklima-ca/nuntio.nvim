@@ -37,7 +37,7 @@ function M.create_server()
         },
         capabilities = {
           completionProvider = {
-            triggerCharacters = { "@", "#", "{", "$", ":", "<", "/", ".", "-", "?", "&", '"' },
+            triggerCharacters = { "@", "#", "{", "$", ":", "<", "/", ".", "-", "?", "&", '"', "=", "[" },
             resolveProvider = false,
           },
           hoverProvider = true,

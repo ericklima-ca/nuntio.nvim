@@ -1,6 +1,7 @@
 local Assertions = require("nuntio.assertions")
 local Config = require("nuntio.config")
 local Document = require("nuntio.parser.document")
+local HeaderChecks = require("nuntio.lsp.header_checks")
 local RequestIndex = require("nuntio.parser.request_index")
 local Env = require("nuntio.env")
 local Load = require("nuntio.load")
@@ -383,6 +384,45 @@ function M.check(bufnr)
           severity = vim.diagnostic.severity.ERROR,
           source = "nuntio",
           message = "Missing target URL for HTTP " .. m_word .. " request",
+        })
+      end
+    end
+  end
+
+  -- 3b. Header checks: repeated singleton headers and JSON bodies without Content-Type
+  if validation_cfg.enabled ~= false and validation_cfg.headers ~= false then
+    for _, b in ipairs(blocks) do
+      for _, issue in ipairs(HeaderChecks.duplicate_singletons(b)) do
+        local h = issue.header
+        table.insert(diagnostics, {
+          bufnr = bufnr,
+          lnum = h.line - 1,
+          end_lnum = h.line - 1,
+          col = h.col or 0,
+          end_col = (h.col or 0) + #h.name,
+          severity = vim.diagnostic.severity.WARN,
+          source = "nuntio",
+          code = "duplicate-header",
+          message = string.format(
+            "Duplicate '%s' header (%s at line %d). It may appear only once per request.",
+            h.name,
+            issue.conflicting and "conflicts with the value" or "already set",
+            issue.first.line
+          ),
+        })
+      end
+      if HeaderChecks.missing_json_content_type(b, blocks) then
+        local l = (b.icon_line or b.start_line) - 1
+        table.insert(diagnostics, {
+          bufnr = bufnr,
+          lnum = l,
+          end_lnum = l,
+          col = 0,
+          end_col = #(lines[l + 1] or ""),
+          severity = vim.diagnostic.severity.HINT,
+          source = "nuntio",
+          code = "missing-content-type",
+          message = "JSON body without a Content-Type header. Add `Content-Type: application/json` (code action available).",
         })
       end
     end

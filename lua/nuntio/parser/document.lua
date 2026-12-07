@@ -21,7 +21,7 @@ local M = {}
 ---@field url string
 ---@field http_version? string
 ---@field headers table<string, string>
----@field headers_list { name: string, value: string }[]
+---@field headers_list { name: string, value: string, line?: integer, col?: integer }[] `line` is 1-based, `col` 0-based
 ---@field body string
 ---@field body_file? string
 ---@field variables table<string, string>
@@ -240,7 +240,8 @@ function M.parse_document(lines)
           end
         end
         current.headers[hkey] = hval
-        table.insert(current.headers_list, { name = hkey, value = hval })
+        local hcol = line:find(hkey, 1, true)
+        table.insert(current.headers_list, { name = hkey, value = hval, line = lnum, col = hcol and hcol - 1 or 0 })
       end
 
     -- 7. Blank line after headers transitions to body

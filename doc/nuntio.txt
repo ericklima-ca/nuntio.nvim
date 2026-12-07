@@ -346,7 +346,8 @@ the request again. History navigation keeps its separate best-effort matching.
 
 The `validation` options control duplicate-name and ambiguous-reference
 diagnostics (`enabled`, `duplicate_names`, `ambiguous_references`, and
-`debounce_ms`). Runtime validation is always active.
+`debounce_ms`), plus header checks (`headers`). Runtime validation is always
+active.
 
 ==============================================================================
 9. BODY FILES, MULTIPART & COOKIES                              *nuntio-files*
@@ -385,10 +386,47 @@ buffers:
   document/environment variables, directives, and chained response paths.
 - Hover inspection: live variable values, source files, and RFC header docs.
 - Diagnostics: missing body files, undefined variables, empty URLs, malformed
-  assertions, and invalid load directives.
+  assertions, invalid load directives, repeated singleton headers
+  (`Content-Type`, `Authorization`, `Host`, ...), and JSON bodies sent without
+  a `Content-Type` header (hint).
 - Document symbols: structured request/variable outlines.
 - Code actions: run request, view request response, copy cURL, inspect, switch
-  environments, cookies, and history.
+  environments, cookies, and history; quick fixes add
+  `Content-Type: application/json` or remove a duplicate header.
+
+RESPONSE-AWARE COMPLETION:                         *nuntio-lsp-response-aware*
+Assertions and chaining references are completed from the latest response of
+the exact request declaration (the same strict semantic identity used for
+request chaining, see |nuntio-chaining|). If the request was edited since it
+last ran, or a referenced name is ambiguous, no response is used: run the
+request again to refresh suggestions.
+>http
+    # @assert body $.itens[0].|      -> id_material, nome_produto, preco ...
+    # @assert body $.total |         -> ==, !=, >, >=, <, <=, exists ...
+    # @assert body $.total == |      -> 206 (observed in latest response)
+    # @assert header |               -> headers of the latest response
+    Authorization: Bearer {{auth.response.body.$.|  -> access_token ...
+<
+Properties show their JSON type and a value preview. Values under sensitive
+names (tokens, passwords, secrets, API keys) are shown as `[masked]` and are
+never offered as expected values. Limits follow `filter.completion`
+(`max_items`, `max_array_samples`, `max_response_bytes`, previews, masking).
+
+HEADER & QUERY COMPLETION:                         *nuntio-lsp-header-values*
+- Values for common headers: `Cache-Control`, `Accept-Encoding`,
+  `Accept-Language`, `Connection`, `Prefer`, `Expect`, and more.
+- Custom header names and values already used in the current document and
+  other loaded `.http` buffers. Singleton headers already present in the
+  request are not offered again.
+- Query parameter names (after `?` / `&`) and values (after `name=`) from
+  request URLs in loaded documents and URLs sent during this session, merged
+  with OpenAPI parameters and enums when a spec is active.
+- Literal values of sensitive names are never suggested; templated values
+  such as `Bearer {{token}}` are.
+
+REQUEST SNIPPETS:                                    *nuntio-lsp-snippets*
+At the start of a request (outside headers and bodies): `req:bearer`,
+`req:json`, `req:paginated`, `req:login`, `req:upload`, and `req:form`.
 
 ==============================================================================
 11. DOCUMENT FORMATTER                                     *nuntio-formatter*

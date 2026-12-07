@@ -3,8 +3,10 @@ local Env = require("nuntio.env")
 local OpenApi = require("nuntio.openapi")
 local OpenApiSpec = require("nuntio.openapi.spec")
 local RequestIndex = require("nuntio.parser.request_index")
+local ResponseCompletion = require("nuntio.lsp.response_completion")
 local Sources = require("nuntio.lsp.sources")
 local Store = require("nuntio.store")
+local UsageIndex = require("nuntio.lsp.usage_index")
 
 local M = {}
 
@@ -31,6 +33,77 @@ local function make_completion_item(label, kind, detail, doc, insert_text, is_sn
     }
   end
   return item
+end
+
+--- Completion item replacing `[start_col, end_col)` on line `lnum`
+---@return table
+local function make_edit_item(label, kind, detail, doc, new_text, lnum, start_col, end_col, sort_text)
+  local item = make_completion_item(label, kind, detail, doc, new_text)
+  item.insertText = nil
+  item.filterText = new_text
+  item.sortText = sort_text
+  item.textEdit = {
+    newText = new_text,
+    range = {
+      start = { line = lnum, character = start_col },
+      ["end"] = { line = lnum, character = end_col },
+    },
+  }
+  return item
+end
+
+--- Determine the request-block context of a line: method line, header
+--- section, or body (and the request's method and URL).
+---@param lines string[]
+---@param lnum integer 0-based
+---@return { on_delimiter: boolean, is_method_line: boolean, in_headers: boolean, in_body: boolean, method?: string, url?: string }
+local function block_context(lines, lnum)
+  local ctx = { on_delimiter = false, is_method_line = false, in_headers = false, in_body = false }
+  for i = lnum, 0, -1 do
+    local l = lines[i + 1] or ""
+    if l:match("^###") then
+      ctx.on_delimiter = i == lnum
+      break
+    end
+    local method_word, url_rest = l:match("^%s*([A-Za-z]+)%s+(.*)$")
+    local is_valid_m = method_word and (method_word == "GET" or method_word == "POST" or method_word == "PUT" or method_word == "PATCH" or method_word == "DELETE" or method_word == "HEAD" or method_word == "OPTIONS")
+    if is_valid_m then
+      ctx.method = method_word
+      ctx.url = vim.trim(url_rest or "")
+      if i == lnum then
+        ctx.is_method_line = true
+      else
+        -- A blank line between the method line (i) and the cursor (lnum) starts the body
+        local saw_blank = false
+        for j = i + 1, lnum - 1 do
+          if (lines[j + 1] or ""):match("^%s*$") then
+            saw_blank = true
+            break
+          end
+        end
+        ctx.in_body = saw_blank
+        ctx.in_headers = not saw_blank
+      end
+      break
+    end
+  end
+  return ctx
+end
+
+--- Header names already present in the request block containing `lnum`.
+local function block_header_names(lines, lnum)
+  local present = {}
+  local start = lnum
+  while start > 0 and not (lines[start] or ""):match("^###") do start = start - 1 end
+  for i = start + 1, #lines do
+    local l = lines[i]
+    if i > start + 1 and l:match("^###") then break end
+    if i ~= lnum + 1 then
+      local name = l:match("^%s*([%w_%-]+)%s*:")
+      if name then present[name:lower()] = true end
+    end
+  end
+  return present
 end
 
 --- Get completions for template variables {{...}}
@@ -186,6 +259,20 @@ function M.get_completions(bufnr, lnum, col)
   local prefix = line:sub(1, col)
 
   local items = {}
+  local blocks = Document.parse_document(lines)
+
+  -- 0a. Response-aware `# @assert` completion (subjects, JSONPath, headers, operators, observed values)
+  local assert_items = ResponseCompletion.assert_completions(
+    bufnr, blocks, Document.get_block_at_line(blocks, lnum + 1), line, lnum, col)
+  if assert_items then
+    return { isIncomplete = true, items = assert_items }
+  end
+
+  -- 0b. Response-aware chaining: {{name.response.body.$.<path>, .headers.<name>, ...
+  local chain_items = ResponseCompletion.chain_completions(bufnr, blocks, line, lnum, col)
+  if chain_items then
+    return { isIncomplete = true, items = chain_items }
+  end
 
   -- 1. Check for template variable {{...}}
   local var_match = prefix:match("{{([%w_%.%-%$]*)$")
@@ -217,76 +304,59 @@ function M.get_completions(bufnr, lnum, col)
     return { isIncomplete = false, items = items }
   end
 
-  -- 4. Check for header value context
+  -- 4. Determine block context (method line, headers section, or request body)
+  local ctx = block_context(lines, lnum)
+  if ctx.on_delimiter then
+    return { isIncomplete = false, items = items }
+  end
+  local in_headers, in_body, is_method_line = ctx.in_headers, ctx.in_body, ctx.is_method_line
+  local req_method, req_url = ctx.method, ctx.url
+
+  -- 5. Header value context: `Name: <value>`
   local header_name, header_val_prefix = prefix:match("^%s*([%w_%-]+)%s*:%s*(.*)$")
-  if header_name then
+  if header_name and not is_method_line and not in_body then
     local h_lower = header_name:lower()
+    local value_start = #prefix - #header_val_prefix
+    local seen_values = {}
+    local function add_value(label, detail, doc, sort_group)
+      if seen_values[label] then return end
+      seen_values[label] = true
+      table.insert(items, make_edit_item(
+        label, Sources.kinds.EnumMember, detail, doc, label, lnum, value_start, col,
+        sort_group .. string.format("%03d", #items)))
+    end
+
     if h_lower == "content-type" or h_lower == "accept" then
       for _, mime in ipairs(Sources.mime_types) do
-        table.insert(items, make_completion_item(
-          mime.name,
-          Sources.kinds.EnumMember,
-          "MIME Media Type",
-          mime.doc,
-          mime.name
-        ))
+        add_value(mime.name, "MIME Media Type", mime.doc, "1")
       end
-      return { isIncomplete = false, items = items }
+      if h_lower == "accept" then add_value("*/*", "MIME Media Type", "Any media type", "1") end
     elseif h_lower == "authorization" then
       for _, auth in ipairs(Sources.auth_schemes) do
-        table.insert(items, make_completion_item(
-          auth.name,
-          Sources.kinds.EnumMember,
-          "Auth Scheme",
-          auth.doc,
-          auth.insert_text
-        ))
+        table.insert(items, make_edit_item(
+          auth.name, Sources.kinds.EnumMember, "Auth Scheme", auth.doc, auth.insert_text,
+          lnum, value_start, col, "1" .. string.format("%03d", #items)))
+        seen_values[auth.insert_text] = true
       end
-      return { isIncomplete = false, items = items }
     end
-  end
-
-  -- 5. Determine block context (method line, headers section, or request body)
-  local in_headers = false
-  local in_body = false
-  local is_method_line = false
-  local req_method = nil
-  local req_url = nil
-  local block_start = 0
-
-  for i = lnum, 0, -1 do
-    local l = lines[i + 1] or ""
-    if l:match("^###") then
-      if i == lnum then
-        -- On the ### delimiter line itself
-        return { isIncomplete = false, items = items }
-      end
-      block_start = i
-      break
+    for _, v in ipairs(Sources.header_values[h_lower] or {}) do
+      add_value(v[1], header_name .. " value", v[2], "1")
     end
-    local method_word, url_rest = l:match("^%s*([A-Za-z]+)%s+(.*)$")
-    local is_valid_m = method_word and (method_word == "GET" or method_word == "POST" or method_word == "PUT" or method_word == "PATCH" or method_word == "DELETE" or method_word == "HEAD" or method_word == "OPTIONS")
-    if is_valid_m then
-      req_method = method_word
-      req_url = vim.trim(url_rest or "")
-      if i == lnum then
-        is_method_line = true
-      else
-        -- Check whether a blank line appeared between method line (i) and cursor (lnum)
-        local saw_blank = false
-        for j = i + 1, lnum - 1 do
-          if (lines[j + 1] or ""):match("^%s*$") then
-            saw_blank = true
-            break
+
+    -- Values already used for this header in the document, other open .http buffers
+    if in_headers then
+      local used = UsageIndex.headers(bufnr, lines)[h_lower]
+      if used then
+        for _, value in ipairs(used.value_order) do
+          if value ~= header_val_prefix then
+            add_value(value, "Used in " .. UsageIndex.describe_origin(used.values[value]), nil, "0")
           end
         end
-        if saw_blank then
-          in_body = true
-        else
-          in_headers = true
-        end
       end
-      break
+    end
+
+    if #items > 0 or Sources.header_values[h_lower] or h_lower == "content-type" or h_lower == "accept" or h_lower == "authorization" then
+      return { isIncomplete = false, items = items }
     end
   end
 
@@ -315,9 +385,7 @@ function M.get_completions(bufnr, lnum, col)
               ))
             end
           end
-          if #items > 0 then
-            return { isIncomplete = false, items = items }
-          end
+          -- Fall through: names used in documents and sent requests are merged below
         end
       end
     else
@@ -347,6 +415,60 @@ function M.get_completions(bufnr, lnum, col)
       if #items > 0 then
         return { isIncomplete = false, items = items }
       end
+    end
+  end
+
+  -- 5a'. Query parameter names and values used in documents and sent requests
+  if is_method_line and url_prefix and url_prefix:find("?", 1, true) then
+    local value_name, value_partial = url_prefix:match("[?&]([^&=?#]+)=([^&#]*)$")
+    local name_partial = not value_name and url_prefix:match("[?&]([^&=?#]*)$") or nil
+    if value_name or name_partial then
+      local usage = UsageIndex.query_params(bufnr, lines)
+      if value_name then
+        local start_col = col - #value_partial
+        local seen = {}
+        local ep = oa_spec and req_method and OpenApiSpec.match_request(oa_spec, req_method, url_prefix) or nil
+        for _, p in ipairs((ep and ep.parameters) or {}) do
+          if p.in_loc == "query" and p.name == value_name and p.schema and type(p.schema.enum) == "table" then
+            for _, ev in ipairs(p.schema.enum) do
+              local v = tostring(ev)
+              if not seen[v] then
+                seen[v] = true
+                table.insert(items, make_edit_item(v, Sources.kinds.EnumMember, "OpenAPI enum (" .. value_name .. ")", p.description, v, lnum, start_col, col, "0" .. string.format("%03d", #items)))
+              end
+            end
+          end
+        end
+        local entry = usage[value_name:lower()]
+        if entry then
+          for _, v in ipairs(entry.value_order) do
+            if not seen[v] and v ~= value_partial then
+              seen[v] = true
+              table.insert(items, make_edit_item(v, Sources.kinds.Value, "Used in " .. UsageIndex.describe_origin(entry.values[v]), nil, v, lnum, start_col, col, "1" .. string.format("%03d", #items)))
+            end
+          end
+        end
+        return { isIncomplete = false, items = items }
+      end
+
+      local start_col = col - #name_partial
+      local seen = {}
+      for _, item in ipairs(items) do seen[item.label:lower()] = true end
+      local typed_here = {}
+      for _, pair in ipairs(UsageIndex.query_pairs(url_prefix)) do typed_here[pair.name:lower()] = true end
+      local names = vim.tbl_keys(usage)
+      table.sort(names, function(a, b)
+        if usage[a].count ~= usage[b].count then return usage[a].count > usage[b].count end
+        return a < b
+      end)
+      for _, key in ipairs(names) do
+        local entry = usage[key]
+        if not seen[key] and (not typed_here[key] or key == name_partial:lower()) then
+          seen[key] = true
+          table.insert(items, make_edit_item(entry.name, Sources.kinds.Field, "Query param · used in " .. UsageIndex.describe_origin(entry.origins), nil, entry.name .. "=", lnum, start_col, col, "1" .. string.format("%03d", #items)))
+        end
+      end
+      return { isIncomplete = false, items = items }
     end
   end
 
@@ -432,14 +554,37 @@ function M.get_completions(bufnr, lnum, col)
         end
       end
     end
+    -- Singleton headers already present in this request are not offered again
+    local present = block_header_names(lines, lnum)
+    for name in pairs(present) do
+      if Sources.singleton_headers[name] then seen_h[name] = true end
+    end
     for _, h in ipairs(Sources.headers) do
       if not seen_h[h.name:lower()] then
+        seen_h[h.name:lower()] = true
         table.insert(items, make_completion_item(
           h.name,
           Sources.kinds.Property,
           "HTTP Request Header",
           h.doc,
           h.insert_text
+        ))
+      end
+    end
+    -- Custom headers discovered in this document and other open .http buffers
+    for key, entry in pairs(UsageIndex.headers(bufnr, lines)) do
+      if not seen_h[key] then
+        seen_h[key] = true
+        local examples = {}
+        for i = 1, math.min(3, #entry.value_order) do
+          examples[#examples + 1] = "`" .. entry.value_order[i] .. "`"
+        end
+        table.insert(items, make_completion_item(
+          entry.name,
+          Sources.kinds.Property,
+          "Custom header · used in " .. UsageIndex.describe_origin(entry.origins),
+          #examples > 0 and ("**" .. entry.name .. "**\n\nValues seen: " .. table.concat(examples, ", ")) or nil,
+          entry.name .. ": "
         ))
       end
     end
@@ -467,6 +612,20 @@ function M.get_completions(bufnr, lnum, col)
       "### ${1:Request Name}\n${2:GET} ${3:https://api.example.com}\n\n",
       true
     ))
+
+    -- Request snippets (authentication, JSON, pagination, uploads, forms)
+    if not in_body and not in_headers then
+      for _, sn in ipairs(Sources.request_snippets) do
+        table.insert(items, make_completion_item(
+          sn.name,
+          Sources.kinds.Snippet,
+          sn.detail,
+          sn.doc,
+          Sources.to_snippet(sn.template),
+          true
+        ))
+      end
+    end
 
     -- Add variable definition snippet
     table.insert(items, make_completion_item(
