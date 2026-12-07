@@ -380,7 +380,44 @@ is small. Standalone jq functions such as `length`, `keys`, and `type` use the
 optional `jq` executable. Nested wildcards sample at most the configured limit
 at each stage; coverage describes the last sampled stage among the sampled
 parent nodes. Expressions outside the native JSONPath subset are evaluated with
-optional jq; structural completion supports only inferable jq paths.
+optional jq. Evaluation uses the real `jq` executable; completion uses a
+lightweight structural inference engine and does not execute jq. Completion
+does not require jq, but evaluating jq expressions does.
+
+Jq completion follows the current input through supported nested pipelines:
+
+```jq
+.itens | map({
+.itens | sort_by(.
+.itens | map({name: .
+.itens |= map({
+```
+
+In constructors, completion inserts shorthand keys (and escapes special keys);
+commas reopen the menu and previously selected shorthand keys are omitted.
+Nested constructors retain their input, while `|=` uses the selected value and
+`=` uses the original input. Completion also works in literal `has()` and
+`getpath([...])` key arguments and for array indices and iterators. It is
+triggered automatically in applicable contexts, including `.`, `{`, `,`,
+`(`, `:`, and `[`, or manually via the keys above. It does not complete inside
+ordinary strings.
+
+Supported argument contexts are `map`, `map_values`, `select`, `sort_by`,
+`group_by`, `unique_by`, `min_by`, `max_by`, and the one-argument array forms
+of `any` and `all`. Simple `map` object constructors, `select`, `sort_by`,
+`unique_by`, `min_by`, and `max_by` also provide output structure for
+subsequent stages. `group_by` argument completion is supported, but its output
+shape is deliberately unknown because group membership cannot be recovered
+structurally. Dynamic paths, arbitrary functions, generator overloads, and
+complex output expressions are not inferred; unsupported contexts yield no
+structural suggestions and do not limit jq evaluation. After sorting,
+deduplication, or filtering changes an array's possible positions, completion
+still samples element properties but does not infer a specific index. Object
+values that may emit multiple results are not inferred. Completion respects
+`filter.completion` settings (`enabled`, `auto_trigger`, `max_items`,
+`max_array_samples`, `max_response_bytes`, preview and masking options);
+token and nesting limits additionally bound inference. Incomplete jq input
+keeps the last valid preview.
 
 ### Document Formatter
 

@@ -511,6 +511,95 @@ describe("Modern UI and Chain View", function()
     assert_eq(vim.trim(preview), "4")
   end)
 
+  it("retains the last preview while a jq constructor is incomplete", function()
+    if vim.fn.executable("jq") ~= 1 then
+      print("  SKIP jq preview: jq not installed")
+      return
+    end
+    local Filter = require("nuntio.ui.filter")
+    local Session = require("nuntio.ui.session")
+    local response = { id = "jq-incomplete-preview", method = "GET", url = "/", status = 200,
+      headers = { ["content-type"] = "application/json" }, body = '{"itens":[{"id":1}]}', raw_headers = "" }
+    Store.add_response(response)
+    View.display(response)
+    Filter.open()
+    vim.api.nvim_buf_set_lines(Filter.filter_bufnr, 0, -1, false, { ".itens | length" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = Filter.filter_bufnr })
+    assert_true(vim.wait(2000, function() return Filter.live_timer == nil and Filter.live_job == nil end, 10))
+    local preview = vim.api.nvim_buf_get_lines(Session.state.bufnr, 0, -1, false)
+    vim.api.nvim_buf_set_lines(Filter.filter_bufnr, 0, -1, false, { ".itens | map({" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = Filter.filter_bufnr })
+    assert_true(vim.wait(2000, function() return Filter.live_timer == nil end, 10))
+    assert_eq(vim.inspect(vim.api.nvim_buf_get_lines(Session.state.bufnr, 0, -1, false)), vim.inspect(preview))
+    assert_nil(Filter.live_job)
+    local marks = vim.api.nvim_buf_get_extmarks(Filter.filter_bufnr, vim.api.nvim_create_namespace("nuntio_filter_prompt"), 0, -1, { details = true })
+    assert_true(vim.inspect(marks):find("Incomplete expression", 1, true) ~= nil)
+    vim.api.nvim_buf_delete(Filter.filter_bufnr, { force = true })
+    View.close()
+    Store.clear_history()
+  end)
+
+  it("uses native completion through a constructor and preserves closing delimiters", function()
+    local socket = vim.fn.tempname()
+    local root = vim.fn.getcwd()
+    local init = string.format([[
+      vim.opt.rtp:prepend(%q)
+      local Store = require("nuntio.store")
+      local View = require("nuntio.ui.view")
+      local response = { id = "completion-ui", method = "GET", url = "/", status = 200,
+        headers = { ["content-type"] = "application/json" },
+        body = '{"itens":[{"nome_produto":"A","id_material":"1","url_site":"url"}]}', raw_headers = "" }
+      Store.add_response(response)
+      View.display(response)
+      require("nuntio.ui.filter").open()
+    ]], root)
+    local child = vim.system({
+      vim.v.progpath, "--headless", "--clean", "-u", "NONE", "--listen", socket,
+      "-c", "lua " .. init,
+    }, { text = true })
+    local function remote(flag, arg)
+      local result = vim.system({ vim.v.progpath, "--server", socket, flag, arg }, { text = true }):wait(3000)
+      assert_eq(result.code, 0, result.stderr)
+      return result.stdout
+    end
+    local function snapshot()
+      return vim.json.decode(remote("--remote-expr", 'json_encode([getline(1),pumvisible(),complete_info().selected,&completeopt,mode()])'))
+    end
+    local function await_menu()
+      assert_true(vim.wait(2500, function() return snapshot()[2] == 1 end, 50), "completion menu did not open")
+    end
+    local ok, err = pcall(function()
+      assert_true(vim.wait(3000, function() return vim.uv.fs_stat(socket) ~= nil end, 20), "child server did not start")
+      remote("--remote-send", ".itens | map({")
+      await_menu()
+      local initial = snapshot()
+      assert_eq(initial[1], ".itens | map({")
+      assert_eq(initial[3], -1)
+      remote("--remote-send", "<C-n><C-n><Tab>,")
+      await_menu()
+      assert_eq(snapshot()[1], ".itens | map({nome_produto,")
+      remote("--remote-send", "<Tab>,")
+      await_menu()
+      assert_eq(snapshot()[1], ".itens | map({nome_produto,id_material,")
+      remote("--remote-send", "<Tab>})")
+      assert_true(vim.wait(1000, function() return snapshot()[1] == ".itens | map({nome_produto,id_material,url_site})" end, 50))
+      assert_eq(snapshot()[4], initial[4], "completeopt is restored")
+      remote("--remote-expr", 'execute("call setline(1, \\".itens | map({nome_pr})\\") | call cursor(1, 22)")')
+      remote("--remote-send", "<C-Space>")
+      await_menu()
+      remote("--remote-send", "<Tab>")
+      assert_true(vim.wait(1000, function() return snapshot()[1] == ".itens | map({nome_produto})" end, 50))
+      remote("--remote-send", "<C-Space>")
+      await_menu()
+      remote("--remote-send", "<Esc>")
+      assert_true(vim.wait(1000, function() return snapshot()[2] == 0 end, 50))
+      assert_eq(snapshot()[5], "i", "escape dismisses completion without closing the prompt")
+    end)
+    child:kill(15)
+    child:wait(3000)
+    if not ok then error(err) end
+  end)
+
   it("previews root JSON values consistently with committed evaluation", function()
     local Filter = require("nuntio.ui.filter")
     local Session = require("nuntio.ui.session")

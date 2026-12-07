@@ -1,4 +1,5 @@
 local JsonCursor = require("nuntio.parser.json_cursor")
+local JqContext = require("nuntio.parser.jq.context")
 
 local M = {}
 
@@ -9,7 +10,7 @@ local DEFAULT_LIMIT = 50
 local DEFAULT_ARRAY_SAMPLES = 100
 local jq_functions = {
   "select", "map", "map_values", "length", "keys", "values", "has",
-  "contains", "sort", "sort_by", "group_by", "unique", "unique_by",
+  "contains", "sort", "sort_by", "group_by", "unique", "unique_by", "min_by", "max_by", "any", "all", "getpath",
   "first", "last", "reverse", "type", "tonumber", "tostring",
 }
 
@@ -177,9 +178,9 @@ local function resolve_nodes(tree, tokens, max_samples, initial_nodes)
       if token.kind == "key" and node.kind == "object" then
         local child = child_by_key(node, token.value)
         if child then next_nodes[#next_nodes + 1] = child end
-      elseif token.kind == "index" and node.kind == "array" then
+      elseif token.kind == "index" and node.kind == "array" and not node.positions_unknown then
         local child = node.children[token.value + 1]
-        if child and child.index == token.value then next_nodes[#next_nodes + 1] = child end
+        if child then next_nodes[#next_nodes + 1] = child end
       elseif token.kind == "wildcard" then
         local children = node.children or {}
         stage_sample.used = true
@@ -200,19 +201,27 @@ local function resolve_nodes(tree, tokens, max_samples, initial_nodes)
   return nodes, sample
 end
 
+local function sensitive_key(key)
+  local lower = (key or ""):lower()
+  return lower:find("token", 1, true)
+    or lower:find("password", 1, true)
+    or lower:find("authorization", 1, true)
+    or lower:find("secret", 1, true)
+    or lower:find("api_key", 1, true)
+    or lower:find("api-key", 1, true)
+end
+
 local function make_candidate(label, insert_text, node, coverage, opts)
   local detail = node and node.kind or "property"
   local preview = ""
   if node then
-    local lower = label:lower()
-    local sensitive = opts.mask_sensitive_values ~= false and (
-      lower:find("token", 1, true)
-      or lower:find("password", 1, true)
-      or lower:find("authorization", 1, true)
-      or lower:find("secret", 1, true)
-      or lower:find("api_key", 1, true)
-      or lower:find("api-key", 1, true)
-    )
+    local sensitive = sensitive_key(label)
+    local source = node
+    while not sensitive and source do
+      sensitive = sensitive_key(source.source_key) or sensitive_key(source.key)
+      source = source.parent
+    end
+    sensitive = opts.mask_sensitive_values ~= false and sensitive
     if sensitive then
       preview = "[masked]"
     elseif opts.show_value_previews ~= false then
@@ -247,7 +256,8 @@ local function key_candidates(nodes, partial, dialect, opts, sample, jq_root)
     if node.kind == "object" then
       for _, child in ipairs(node.children or {}) do
         local key = child.key
-        if key and key:sub(1, #partial) == partial and not selected[key] then
+        if key and key:sub(1, #partial) == partial and not selected[key]
+          and not (opts.existing_keys and opts.existing_keys[key]) then
           if selected_count < key_limit then
             selected[key] = true
             selected_count = selected_count + 1
@@ -351,68 +361,6 @@ local function jsonpath_context(expression, cursor_col)
   return nil
 end
 
-local function split_pipeline(expression)
-  local stages, starts, start = {}, {}, 1
-  local quote, escaped = nil, false
-  for pos = 1, #expression do
-    local ch = expression:sub(pos, pos)
-    if escaped then
-      escaped = false
-    elseif ch == "\\" and quote then
-      escaped = true
-    elseif quote then
-      if ch == quote then quote = nil end
-    elseif ch == "'" or ch == '"' then
-      quote = ch
-    elseif ch == "|" then
-      stages[#stages + 1] = vim.trim(expression:sub(start, pos - 1))
-      starts[#starts + 1] = start
-      start = pos + 1
-    end
-  end
-  stages[#stages + 1] = vim.trim(expression:sub(start))
-  starts[#starts + 1] = start
-  return stages, starts
-end
-
-local function jq_context(expression, cursor_col)
-  local before = expression:sub(1, cursor_col)
-  local partial_start, partial_end, partial = word_range(expression, cursor_col)
-  local stages, starts = split_pipeline(before)
-  local rhs_start = starts[#starts]
-  while before:sub(rhs_start, rhs_start):match("%s") do rhs_start = rhs_start + 1 end
-  local rhs = before:sub(rhs_start)
-  local lhs = #stages > 1 and vim.trim(before:sub(1, starts[#starts] - 2)) or nil
-  local select_prefix = rhs:match("^(select%(%s*)")
-  if select_prefix then
-    rhs_start = rhs_start + #select_prefix
-    rhs = rhs:sub(#select_prefix + 1)
-    lhs = lhs or "."
-  end
-  if partial_start < rhs_start or before:sub(partial_start, partial_start) ~= "." then return nil end
-  local dot_pos = partial_start - rhs_start + 1
-  local base = rhs:sub(1, dot_pos - 1)
-  if base == "" then base = "." end
-  local replace_start = rhs_start + dot_pos - 2
-  return "properties", base, partial, replace_start, partial_end, lhs, dot_pos == 1
-end
-
-local function resolve_jq_pipeline(tree, expression, max_samples)
-  local nodes = tree and { tree } or {}
-  local sample = { total = 0, sampled = 0, used = false }
-  for _, stage in ipairs(split_pipeline(expression)) do
-    local tokens = parse_path(stage, "jq")
-    if not tokens then return nil, nil end
-    local next_nodes, stage_sample = resolve_nodes(nil, tokens, max_samples, nodes)
-    nodes = next_nodes
-    if stage_sample.used then
-      sample = stage_sample
-    end
-    if #nodes == 0 then break end
-  end
-  return nodes, sample
-end
-
 local function bounded_unique(candidates, max_items, wildcard)
   local unique, seen = {}, {}
   for _, candidate in ipairs(candidates) do
@@ -460,13 +408,65 @@ function M.complete(opts)
   }, opts)
 
   if dialect == "jq" then
-    local before = expression:sub(1, cursor_col)
-    local stages = split_pipeline(before)
-    local pipeline_text = #stages > 1 and stages[#stages] or nil
-    if pipeline_text and pipeline_text:match("^[%w_]*$") then
+    local inferred = JqContext.complete(expression, cursor_col, opts.tree, {
+      parse_path = parse_path,
+      resolve = resolve_nodes,
+      max_samples = settings.max_array_samples,
+    })
+    if inferred then
+      settings.existing_keys = inferred.existing
+      local candidates = (inferred.kind == "indices" or inferred.numeric) and {} or key_candidates(
+        inferred.nodes, inferred.partial, "jq", settings, inferred.sample, inferred.root)
+      if inferred.kind == "indices" then
+        for _, node in ipairs(inferred.nodes) do
+          if node.kind == "array" then
+            if not node.positions_unknown then
+              for idx = 0, math.min(#node.children, settings.max_array_samples) - 1 do
+                if tostring(idx):sub(1, #inferred.partial) == inferred.partial then
+                  local label = "[" .. idx .. "]"
+                  candidates[#candidates + 1] = make_candidate(label, label, node.children[idx + 1], nil, settings)
+                end
+              end
+            end
+            candidates[#candidates + 1] = make_candidate("[]", "[]", nil, nil, settings)
+          end
+        end
+      elseif inferred.kind == "key_argument" then
+        for _, candidate in ipairs(candidates) do candidate.insert_text = vim.json.encode(candidate.label) end
+        for _, node in ipairs(inferred.nodes) do
+          if node.kind == "array" and not node.positions_unknown and not inferred.quoted then
+            for idx = 0, math.min(#node.children, settings.max_array_samples) - 1 do
+              local label = tostring(idx)
+              if label:sub(1, #inferred.partial) == inferred.partial then
+                candidates[#candidates + 1] = make_candidate(label, label, node.children[idx + 1], nil, settings)
+              end
+            end
+          end
+        end
+      elseif inferred.kind == "object_key" then
+        local explicit_key = expression:sub(inferred.replace_end + 1):match("^%s*:") ~= nil
+        for _, candidate in ipairs(candidates) do
+          local key = candidate.label
+          if key:match("^[%a_][%w_]*$") then
+            candidate.insert_text = key
+          elseif explicit_key then
+            candidate.insert_text = vim.json.encode(key)
+          else
+            local quoted = vim.json.encode(key)
+            candidate.insert_text = quoted .. ": .[" .. quoted .. "]"
+          end
+        end
+      end
+      return {
+        candidates = bounded_unique(candidates, settings.max_items, inferred.kind == "indices" and "[]" or nil),
+        replace_start = inferred.replace_start,
+        replace_end = inferred.replace_end,
+        status = inferred.kind,
+      }
+    end
+    local s, e, partial = JqContext.function_range(expression, cursor_col)
+    if s then
       local candidates = {}
-      local s, e = word_range(expression, cursor_col)
-      local partial = expression:sub(s + 1, e)
       for _, name in ipairs(jq_functions) do
         if name:sub(1, #partial) == partial then
           local suffix = (name == "map" or name == "select") and "(.)" or ""
@@ -482,33 +482,17 @@ function M.complete(opts)
         status = "functions",
       }
     end
+    return { candidates = {}, replace_start = cursor_col, replace_end = cursor_col, status = "unsupported" }
   end
 
-  local context = dialect == "jq" and { jq_context(expression, cursor_col) } or { jsonpath_context(expression, cursor_col) }
-  local kind, parent_path, partial, replace_start, replace_end, pipe_parent, jq_root = unpack(context)
+  local kind, parent_path, partial, replace_start, replace_end = jsonpath_context(expression, cursor_col)
   if not kind then return { candidates = {}, replace_start = cursor_col, replace_end = cursor_col, status = "unsupported" } end
 
-  local base_dialect = dialect
-  local parent_nodes
-  local sample
-  if dialect == "jq" and pipe_parent then
-    local pipe_nodes, pipe_sample = resolve_jq_pipeline(opts.tree, pipe_parent, settings.max_array_samples)
-    if not pipe_nodes then
-      return { candidates = {}, replace_start = replace_start or cursor_col, replace_end = replace_end or cursor_col, status = "unsupported" }
-    end
-    local rhs_tokens = parse_path(parent_path, "jq")
-    if not rhs_tokens then
-      return { candidates = {}, replace_start = replace_start or cursor_col, replace_end = replace_end or cursor_col, status = "unsupported" }
-    end
-    parent_nodes, sample = resolve_nodes(nil, rhs_tokens, settings.max_array_samples, pipe_nodes)
-    if pipe_sample.used and not sample.used then sample = pipe_sample end
-  else
-    local tokens = parse_path(parent_path, base_dialect)
-    if not tokens then
-      return { candidates = {}, replace_start = replace_start or cursor_col, replace_end = replace_end or cursor_col, status = "unsupported" }
-    end
-    parent_nodes, sample = resolve_nodes(opts.tree, tokens, settings.max_array_samples)
+  local tokens = parse_path(parent_path, dialect)
+  if not tokens then
+    return { candidates = {}, replace_start = replace_start or cursor_col, replace_end = replace_end or cursor_col, status = "unsupported" }
   end
+  local parent_nodes, sample = resolve_nodes(opts.tree, tokens, settings.max_array_samples)
 
   local candidates = {}
   if kind == "indices" then
@@ -532,7 +516,7 @@ function M.complete(opts)
       end
     end
   elseif kind == "properties" then
-    candidates = key_candidates(parent_nodes, partial or "", dialect, settings, sample, jq_root)
+    candidates = key_candidates(parent_nodes, partial or "", dialect, settings, sample)
   end
 
   local wildcard = kind == "indices" and (dialect == "jq" and "[]" or "[*]") or nil

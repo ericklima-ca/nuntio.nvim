@@ -2,6 +2,7 @@ local Format = require("nuntio.ui.format")
 local JSONPath = require("nuntio.parser.jsonpath")
 local JsonCompletion = require("nuntio.parser.json_completion")
 local FilterExpression = require("nuntio.parser.filter_expression")
+local JqTokenizer = require("nuntio.parser.jq.tokenizer")
 local Session = require("nuntio.ui.session")
 local Utils = require("nuntio.utils")
 
@@ -273,7 +274,6 @@ function M.open()
     local query = vim.api.nvim_buf_get_lines(M.filter_bufnr, 0, 1, false)[1] or ""
     local dialect = FilterExpression.classify(query)
     if dialect == "invalid" or dialect == "empty" then return end
-    if dialect == "jq" and vim.fn.executable("jq") ~= 1 then return end
     local cursor = vim.api.nvim_win_get_cursor(M.filter_winid)
     local result = JsonCompletion.complete({
       tree = M.completion_tree,
@@ -315,7 +315,22 @@ function M.open()
       replace_end = result.replace_end,
       words = replace_words,
     }
-    pcall(vim.fn.complete, result.replace_start + 1, items)
+    local old_completeopt = vim.o.completeopt
+    local options = {}
+    for option in old_completeopt:gmatch("[^,]+") do
+      if option ~= "menu" and option ~= "menuone" and option ~= "noselect"
+        and option ~= "noinsert" and option ~= "longest" and option ~= "preinsert" then
+        options[#options + 1] = option
+      end
+    end
+    options[#options + 1] = "menuone"
+    options[#options + 1] = "noselect"
+    vim.o.completeopt = table.concat(options, ",")
+    local ok, err = pcall(vim.fn.complete, result.replace_start + 1, items)
+    vim.o.completeopt = old_completeopt
+    if not ok then
+      set_prompt_marks("Completion unavailable: " .. tostring(err), "Comment")
+    end
   end
 
   local function on_change()
@@ -333,7 +348,7 @@ function M.open()
       end
 
       local query = vim.api.nvim_buf_get_lines(M.filter_bufnr, 0, 1, false)[1] or ""
-      if not completion_accepted then refresh_completion(false) end
+      if not completion_accepted and vim.fn.pumvisible() == 0 then refresh_completion(false) end
       completion_accepted = false
       if query == "" then
         set_prompt_marks(nil)
@@ -343,6 +358,10 @@ function M.open()
 
       local dialect = FilterExpression.classify(query)
       if dialect == "jq" then
+        if JqTokenizer.incomplete(query) then
+          set_prompt_marks("Incomplete expression", "Comment")
+          return
+        end
         if vim.fn.executable("jq") ~= 1 then
           set_prompt_marks("jq unavailable", "Comment")
           return
@@ -460,7 +479,7 @@ function M.open()
   end
 
   local function feed(keys)
-    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), "n", false)
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), "ni", false)
   end
 
   local function apply_filter()
