@@ -1,6 +1,10 @@
 local RequestVars = require("nuntio.parser.request_vars")
+local Document = require("nuntio.parser.document")
+local RequestId = require("nuntio.request_id")
+local RequestIndex = require("nuntio.parser.request_index")
 local Store = require("nuntio.store")
 local Vars = require("nuntio.parser.vars")
+local Utils = require("nuntio.utils")
 
 describe("Variable Interpolation", function()
   it("interpolates dynamic variables", function()
@@ -37,7 +41,16 @@ describe("Variable Interpolation", function()
     assert_eq(res, "GET http://localhost/v1/users")
   end)
 
-  it("resolves chained request variables from Store", function()
+  it("resolves chained request variables within their document only", function()
+    Store.clear_history()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, Utils.split_lines([[
+### Login
+# @name login
+POST https://auth.com/login
+]]))
+    local blocks = Document.parse_document(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
+    local request_ref = RequestId.from_block(blocks[1], bufnr, blocks)
     Store.add_response({
       id = "1",
       name = "login",
@@ -52,6 +65,7 @@ describe("Variable Interpolation", function()
       json = { access_token = "token_abc_456", user = { id = 42 } },
       time = 100,
       timestamp = os.time(),
+      request_ref = request_ref,
     }, {
       url = "https://auth.com/login",
       method = "POST",
@@ -60,8 +74,20 @@ describe("Variable Interpolation", function()
     })
 
     local text = "Bearer {{login.response.body.$.access_token}} (User: {{login.response.body.$.user.id}} Cookie: {{login.response.cookies.session.value}})"
-    local res = Vars.interpolate(text)
+    local request_ctx = {
+      index = RequestIndex.build(blocks, request_ref.source_key),
+      all_blocks = blocks,
+      bufnr = bufnr,
+      source = {
+        source_key = request_ref.source_key,
+        filepath = request_ref.filepath,
+        rel_path = request_ref.rel_path,
+      },
+    }
+    local res = Vars.interpolate(text, {}, {}, nil, nil, nil, request_ctx)
     assert_eq(res, "Bearer token_abc_456 (User: 42 Cookie: xyz123)")
+    assert_eq(Vars.interpolate("{{login.response.body.$.access_token}}"), "{{login.response.body.$.access_token}}")
+    vim.api.nvim_buf_delete(bufnr, { force = true })
   end)
 
   it("leaves unresolved variables untouched", function()

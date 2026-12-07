@@ -13,6 +13,10 @@ local M = {}
 ---@field name? string
 ---@field heading? string Text after `###` separator if present
 ---@field explicit_name? string Name set via `# @name` directive if present
+---@field explicit_name_line? integer 1-based line containing explicit name
+---@field explicit_name_col? integer 0-based byte column of explicit name
+---@field heading_line? integer 1-based heading line
+---@field heading_col? integer 0-based byte column of heading
 ---@field method string
 ---@field url string
 ---@field http_version? string
@@ -60,6 +64,10 @@ local function new_block(start_line)
     name = nil,
     heading = nil,
     explicit_name = nil,
+    explicit_name_line = nil,
+    explicit_name_col = nil,
+    heading_line = nil,
+    heading_col = nil,
     method = "GET",
     url = "",
     http_version = nil,
@@ -162,6 +170,9 @@ function M.parse_document(lines)
       local sep_name = trimmed:match("^###%s*(.-)%s*$")
       if sep_name and sep_name ~= "" then
         current.heading = sep_name
+        current.heading_line = lnum
+        local heading_col = line:find(sep_name, (line:find("###", 1, true) or 1) + 3, true)
+        current.heading_col = heading_col and heading_col - 1 or 0
         current.name = sep_name
         if sep_name:lower() == "shared" then
           current.is_shared = true
@@ -180,6 +191,10 @@ function M.parse_document(lines)
         meta_val = Utils.trim(meta_val or "")
         if meta_key == "name" and meta_val ~= "" then
           current.explicit_name = meta_val
+          current.explicit_name_line = lnum
+          local name_directive = line:find("@name", 1, true)
+          local name_col = line:find(meta_val, (name_directive or 1) + 5, true)
+          current.explicit_name_col = name_col and name_col - 1 or 0
           current.name = meta_val
         else
           current.metadata[meta_key] = current.metadata[meta_key] or {}

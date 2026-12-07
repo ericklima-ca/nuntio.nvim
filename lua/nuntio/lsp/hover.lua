@@ -1,9 +1,10 @@
 local Document = require("nuntio.parser.document")
 local Dynamic = require("nuntio.parser.dynamic")
 local Env = require("nuntio.env")
-local JsonPath = require("nuntio.parser.jsonpath")
 local OpenApi = require("nuntio.openapi")
 local OpenApiSpec = require("nuntio.openapi.spec")
+local RequestId = require("nuntio.request_id")
+local RequestIndex = require("nuntio.parser.request_index")
 local Sources = require("nuntio.lsp.sources")
 local Store = require("nuntio.store")
 
@@ -31,6 +32,12 @@ end
 ---@return table|nil
 function M.get_hover(bufnr, lnum, col)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local blocks = Document.parse_document(lines)
+  local request_ctx = {
+    index = RequestIndex.build(blocks, RequestId.source_for_buffer(bufnr)),
+    all_blocks = blocks,
+    bufnr = bufnr,
+  }
   local line = lines[lnum + 1] or ""
   local buf_dir = vim.api.nvim_buf_get_name(bufnr)
   if buf_dir and buf_dir ~= "" then
@@ -60,31 +67,60 @@ function M.get_hover(bufnr, lnum, col)
     end
 
     -- 1b. Chained request variable {{req.response.body.$.path}}
-    local req_name, resp_prop, json_path = var_name:match("^([%w_%-]+)%.response%.body%s*%.?(.*)$")
+    local req_name, ref_part, ref_target = var_name:match("^([%w_%-]+)%.(response)%.(.*)$")
+    if not req_name then
+      req_name, ref_part, ref_target = var_name:match("^([%w_%-]+)%.(request)%.(.*)$")
+    end
     if req_name then
-      local resp = Store.get_named_response(req_name)
-      if resp then
-        local val = nil
-        if json_path and json_path ~= "" then
-          val = JsonPath.query(resp.body, json_path)
-        else
-          val = resp.body
+      local resolution = RequestIndex.resolve(request_ctx.index, req_name)
+      if resolution.status == "ambiguous" then
+        local locations = {}
+        for _, candidate in ipairs(resolution.candidates) do
+          table.insert(locations, tostring(candidate.line))
         end
-        local val_str = type(val) == "table" and vim.json.encode(val) or tostring(val or "nil")
+        return { contents = { kind = "markdown", value = string.format(
+          "### Ambiguous Request Reference: `%s`\nDeclared at lines %s.",
+          req_name,
+          table.concat(locations, " and ")
+        ) } }
+      elseif resolution.status == "undefined" then
+        return { contents = { kind = "markdown", value = "### Undefined Request Reference: `" .. req_name .. "`\nNo matching request declaration exists in this document." } }
+      end
+
+      local declaration = resolution.declaration
+      local block = declaration.block
+      local resp = Store.get_by_name(req_name, request_ctx)
+      if ref_part == "request" then
+        local request = resp and resp.request_snapshot
         local doc = table.concat({
-          "### Request Chain Variable",
-          "- **Producer Request**: `" .. req_name .. "` (" .. (resp.method or "HTTP") .. " " .. (resp.url or "") .. ")",
-          "- **Execution Status**: `" .. tostring(resp.status or 200) .. " OK`",
-          "- **Path**: `" .. (json_path or "body") .. "`",
-          "- **Current Value**: `" .. val_str .. "`",
+          "### Request Reference",
+          "- **Name**: `" .. req_name .. "`",
+          "- **Method**: `" .. (block.method or "GET") .. "`",
+          "- **URL template**: `" .. (block.url or "") .. "`",
+          "- **Declaration**: line " .. tostring(declaration.line),
+          "- **Request snapshot**: " .. (request and "available" or "not executed"),
+        }, "\n")
+        return { contents = { kind = "markdown", value = doc } }
+      elseif resp then
+        local doc = table.concat({
+          "### Request Chain Reference",
+          "- **Name**: `" .. req_name .. "`",
+          "- **Method**: `" .. (block.method or "GET") .. "`",
+          "- **URL template**: `" .. (block.url or "") .. "`",
+          "- **Declaration**: line " .. tostring(declaration.line),
+          "- **Response**: available (HTTP " .. tostring(resp.status) .. ")",
+          "- **Path**: `" .. (ref_target or "body") .. "`",
         }, "\n")
         return { contents = { kind = "markdown", value = doc } }
       else
         local doc = table.concat({
           "### Request Chain Variable",
           "- **Producer Request**: `" .. req_name .. "`",
-          "- **Status**: *Pending execution (will automatically run when request is sent)*",
-          "- **Target Path**: `" .. (json_path or "body") .. "`",
+          "- **Method**: `" .. (block.method or "GET") .. "`",
+          "- **URL template**: `" .. (block.url or "") .. "`",
+          "- **Declaration**: line " .. tostring(declaration.line),
+          "- **Status**: *Pending execution (may run automatically when referenced)*",
+          "- **Target Path**: `" .. (ref_target or "body") .. "`",
         }, "\n")
         return { contents = { kind = "markdown", value = doc } }
       end
@@ -115,7 +151,6 @@ function M.get_hover(bufnr, lnum, col)
     end
 
     -- 1e. Metadata Declared Variable (# @prompt, # @secret, # @env-json-key, # @env-header-key)
-    local blocks = Document.parse_document(lines)
     for _, b in ipairs(blocks) do
       if b.metadata then
         if b.metadata["env-json-key"] then

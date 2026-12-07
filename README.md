@@ -30,11 +30,11 @@ Powered by native `curl`, `tree-sitter-http`, and Neovim's async system API.
 - **In-Process Language Server (LSP)**: Pure Lua `vim.lsp.start` client with zero binary dependencies:
   - Autocompletion (methods, RFC headers, MIME types, dynamic `$vars`, active environment variables, directives, and chained response fields).
   - Hover tooltips (live variable values, source environment files, and RFC header docs).
-  - Real-time diagnostics (missing body files, undefined variables, empty URLs, malformed assertions, and load directives).
-  - Document symbols, code actions, and LSP document formatting (`gq` / `:Nuntio format`).
+  - Real-time diagnostics (duplicate request names, undefined or ambiguous request references, missing body files, undefined variables, empty URLs, malformed assertions, and load directives).
+  - Document symbols, request-name definitions/rename actions, and LSP document formatting (`gq` / `:Nuntio format`).
 - **Response Assertions (`# @assert`)**: Declarative API checks on status, headers, JSONPath body fields, and latency. HTTP status classes and assertion outcomes are visually distinct.
 - **Load Testing (`:Nuntio load`)**: Concurrent request execution, CSV/JSON data feeders (`# @data`), per-iteration variables (`{{$iteration}}`, `{{$vu}}`), and multi-step virtual-user scenarios (`# @scenario`, `# @load-mix`).
-- **Live Response Filter (`gF` / `:Nuntio filter`)**: Filter JSON responses interactively with JQ or JSONPath. Filters are scoped per response and never leak across history entries.
+- **Live Response Filter (`gF` / `:Nuntio filter`)**: Filter JSON responses interactively with JQ or JSONPath, with response-aware path completion and value previews. Filters are scoped per response and never leak across history entries.
 - **Multi-Scope Fuzzy Request Picker (`:Nuntio find`)**: Search requests across the current buffer or workspace (`**/*.http`) via Telescope, Snacks.picker, FZF-Lua, `vim.ui.select`, or the built-in dual-pane floating picker.
 - **Request Chaining & Multi-Tier Environments**: Automatic prerequisite resolution (`{{auth.response.body.$.token}}`, `# @env-json-key`) and directory-hierarchy merging of `http-client.env.json`, `http-client.private.env.json`, `.env*`, and OS variables.
 - **cURL Interoperability**: Bidirectional `:Nuntio curl` and `:Nuntio from_curl`.
@@ -368,7 +368,7 @@ Turn successful API responses into executable `# @assert` regression checks:
 ### Live Response Filter (JQ / JSONPath)
 
 1. Press `gF` in the response window (or run `:Nuntio filter`).
-2. Enter a JSONPath (`$.users[0].name`) or JQ expression (`.items[] | {id, title}`).
+2. Enter a JSONPath (`$.users[0].name`) or JQ expression (`.items[] | {id, title}`). Completion follows the response structure; use `<C-n>` or `<C-Space>` to open it, `<Tab>` / `<S-Tab>` to accept or navigate, and `<C-p>` / `<C-n>` while the menu is open to navigate candidates. Parsing is capped at 256 KiB by default; raise `filter.completion.max_response_bytes` for larger responses.
 3. Press `<CR>` to apply, `<C-y>` to yank the expression for chaining, or `<Esc>` to cancel.
 4. Press `gX` (or `:Nuntio filter_clear`) to clear the filter on the selected response.
 
@@ -438,6 +438,15 @@ Content-Type: application/json
 GET {{baseUrl}}/profile
 Authorization: Bearer {{auth.response.body.$.access_token}}
 ```
+
+Request names are scoped to their `.http` document. Duplicate explicit `# @name`
+declarations are errors; references to undefined or ambiguous names are diagnosed
+and blocked before any dependent request is sent. Headings remain usable as
+backward-compatible aliases when unique, but duplicate headings are ambiguous
+only when referenced. Explicit names and headings share one namespace, so a
+collision between different requests is also ambiguous. Identical names in
+separate documents are independent, and rerunning a request replaces only that
+request's response.
 
 ### 4. Simplified Multipart Form-Data
 

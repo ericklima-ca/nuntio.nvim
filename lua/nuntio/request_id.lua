@@ -93,9 +93,15 @@ end
 ---@param bufnr? integer
 ---@param all_blocks? NuntioBlock[]
 ---@param resolved_url? string
+---@param source_context? { source_key: string, filepath: string, rel_path: string }
 ---@return NuntioRequestRef
-function M.from_block(block, bufnr, all_blocks, resolved_url)
-  local source_key, filepath, rel_path = M.source_for_buffer(bufnr)
+function M.from_block(block, bufnr, all_blocks, resolved_url, source_context)
+  local source_key, filepath, rel_path
+  if source_context then
+    source_key, filepath, rel_path = source_context.source_key, source_context.filepath, source_context.rel_path
+  else
+    source_key, filepath, rel_path = M.source_for_buffer(bufnr)
+  end
   local fp = M.fingerprint(block)
 
   local ordinal = 1

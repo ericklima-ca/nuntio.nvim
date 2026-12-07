@@ -144,7 +144,28 @@ function M.replay()
     return
   end
 
-  Runner.run_block(last.block, last.doc_vars, last.bufnr, last.buffer_dir, last.shared_block, nil, last.all_blocks)
+  if not last.bufnr or not vim.api.nvim_buf_is_valid(last.bufnr) then
+    vim.notify("Nuntio: the source buffer for this request is no longer available to replay.", vim.log.levels.WARN)
+    return
+  end
+
+  local blocks, doc_vars, shared_block = parse_current(last.bufnr)
+  local request_line = last.block.start_line or 1
+  local current_block
+  for _, block in ipairs(blocks) do
+    if request_line >= block.start_line and request_line <= block.end_line then
+      current_block = block
+      break
+    end
+  end
+  if not current_block then
+    vim.notify("Nuntio: the original request no longer exists at its source location.", vim.log.levels.WARN)
+    return
+  end
+
+  local buffer_dir = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(last.bufnr), ":p:h")
+  if not buffer_dir or buffer_dir == "" then buffer_dir = vim.uv.cwd() end
+  Runner.run_block(current_block, doc_vars, last.bufnr, buffer_dir, shared_block, nil, blocks)
 end
 
 --- Open the selected response window without executing any HTTP request

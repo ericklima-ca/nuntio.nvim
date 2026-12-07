@@ -90,6 +90,27 @@ local M = {}
 ---@field auto_fetch_remote? boolean Automatically fetch untrusted `# @openapi https://...` directives in background (default false)
 ---@field trust_localhost? boolean Trust localhost/127.0.0.1 remote OpenAPI directives automatically (default true)
 
+---@class NuntioValidationConfig
+---@field enabled? boolean Enable live semantic request diagnostics only
+---@field duplicate_names? boolean Diagnose duplicate explicit request names
+---@field ambiguous_references? boolean Diagnose undefined or ambiguous request references
+---@field debounce_ms? integer
+
+---@class NuntioFilterCompletionConfig
+---@field enabled? boolean
+---@field auto_trigger? boolean
+---@field max_items? integer
+---@field max_array_samples? integer
+---@field max_response_bytes? integer
+---@field show_types? boolean
+---@field show_value_previews? boolean
+---@field mask_sensitive_values? boolean
+---@field preview_max_length? integer
+
+---@class NuntioFilterConfig
+---@field completion? NuntioFilterCompletionConfig
+---@field live_preview? { debounce_ms?: integer }
+
 ---@class NuntioConfig
 ---@field default_env? string
 ---@field environment_scope? "b"|"g"
@@ -104,6 +125,8 @@ local M = {}
 ---@field ui? NuntioUIConfig
 ---@field load? NuntioLoadConfig
 ---@field openapi? NuntioOpenApiConfig
+---@field validation? NuntioValidationConfig
+---@field filter? NuntioFilterConfig
 
 local VALID_VIEWS = {
   body = "body",
@@ -322,6 +345,26 @@ M.defaults = {
     allow_insecure_http = false,
     auto_fetch_remote = false,
     trust_localhost = true,
+  },
+  validation = {
+    enabled = true,
+    duplicate_names = true,
+    ambiguous_references = true,
+    debounce_ms = 180,
+  },
+  filter = {
+    completion = {
+      enabled = true,
+      auto_trigger = true,
+      max_items = 50,
+      max_array_samples = 100,
+      max_response_bytes = 262144,
+      show_types = true,
+      show_value_previews = true,
+      mask_sensitive_values = true,
+      preview_max_length = 48,
+    },
+    live_preview = { debounce_ms = 100 },
   },
 }
 

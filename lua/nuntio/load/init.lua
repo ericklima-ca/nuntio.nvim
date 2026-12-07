@@ -6,6 +6,9 @@ local Env = require("nuntio.env")
 local Inlay = require("nuntio.ui.inlay")
 local Report = require("nuntio.load.report")
 local Request = require("nuntio.request")
+local RequestIndex = require("nuntio.parser.request_index")
+local RequestVars = require("nuntio.parser.request_vars")
+local RequestId = require("nuntio.request_id")
 local Scenario = require("nuntio.load.scenario")
 local Stats = require("nuntio.load.stats")
 
@@ -424,8 +427,15 @@ local function run_step(state, vu, iter, idx)
     local sample, json = record(state, step_name, resolved, raw, err, (vim.uv.hrtime() - t0) / 1e6)
 
     if raw then
-      iter.chain.responses[step_name] = { status = raw.status, headers = raw.headers, body = raw.body, json = json }
-      iter.chain.requests[step_name] = { url = resolved.url, method = resolved.method, headers = resolved.headers, body = resolved.body }
+      local aliases = { step_name, block.name, block.explicit_name, block.heading }
+      local seen_aliases = {}
+      for _, alias in ipairs(aliases) do
+        if alias and alias ~= "" and iter.chain.owns[alias] and not seen_aliases[alias] then
+          seen_aliases[alias] = true
+          iter.chain.responses[alias] = { status = raw.status, headers = raw.headers, body = raw.body, json = json }
+          iter.chain.requests[alias] = { url = resolved.url, method = resolved.method, headers = resolved.headers, body = resolved.body }
+        end
+      end
     end
 
     -- A failed step ends the iteration: later steps usually depend on it
@@ -523,6 +533,31 @@ function M.start(ctx)
     end
   else
     plan = Scenario.single(ctx.block)
+  end
+
+  local all_blocks = ctx.blocks or { ctx.block }
+  local request_index = RequestIndex.build(all_blocks, RequestId.source_for_buffer(ctx.bufnr))
+  for _, scenario in ipairs(plan.scenarios) do
+    local prior = {}
+    for idx, step in ipairs(scenario.steps) do
+      for _, reference in ipairs(RequestVars.get_request_references(step, ctx.buffer_dir, ctx.shared_block)) do
+        local resolution = RequestIndex.resolve(request_index, reference.name)
+        if resolution.status == "ambiguous" then
+          local lines = {}
+          for _, candidate in ipairs(resolution.candidates) do
+            table.insert(lines, tostring(candidate.line))
+          end
+          return nil, string.format("nuntio: ambiguous request reference '%s' in scenario '%s' (declarations at lines %s)", reference.name, scenario.name, table.concat(lines, " and "))
+        elseif resolution.status == "undefined" then
+          return nil, string.format("nuntio: undefined request reference '%s' in scenario '%s'", reference.name, scenario.name)
+        end
+        local producer = resolution.declaration.block
+        if not prior[producer] then
+          return nil, string.format("nuntio: request '%s' is referenced before it runs in scenario '%s' (step %d)", reference.name, scenario.name, idx)
+        end
+      end
+      prior[step] = true
+    end
   end
 
   local opts, opt_err = M.collect_options(ctx.block, ctx.args)

@@ -1,4 +1,6 @@
 local JsonPath = require("nuntio.parser.jsonpath")
+local RequestId = require("nuntio.request_id")
+local RequestIndex = require("nuntio.parser.request_index")
 local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
 
@@ -9,15 +11,21 @@ local M = {}
 ---@field requests table<string, table> Request name -> sent request (url, method, headers, body)
 ---@field owns table<string, boolean> Names resolved only from this context, never from Store
 
+---@class NuntioRequestContext
+---@field index table Shared semantic index for this source
+---@field all_blocks NuntioBlock[]
+---@field bufnr integer
+
 --- Parse and resolve a request reference variable
 --- e.g., "LOGIN.response.body.$.token"
 ---       "LOGIN.response.headers.Authorization"
 ---       "LOGIN.response.cookies.session.value"
 ---       "LOGIN.request.url"
 ---@param expr string
----@param chain_ctx? NuntioChainContext Isolated context (load test virtual users) checked before Store
+---@param chain_ctx? NuntioChainContext Isolated context (load test virtual users)
+---@param request_ctx? NuntioRequestContext Document-scoped request declarations
 ---@return string|nil
-function M.resolve(expr, chain_ctx)
+function M.resolve(expr, chain_ctx, request_ctx)
   -- Lua patterns do not support (response|request) alternation
   local req_name, target = expr:match("^([%w_%-]+)%.response%.(.*)$")
   local part = "response"
@@ -31,13 +39,25 @@ function M.resolve(expr, chain_ctx)
   end
 
   local resp, sent
-  if chain_ctx and chain_ctx.owns[req_name] then
-    -- Scenario steps must only see what this virtual user received
+  if chain_ctx then
+    -- Scenario steps must never fall back to another virtual user or document.
+    if not (chain_ctx.owns and chain_ctx.owns[req_name]) then return nil end
     resp = chain_ctx.responses[req_name]
     sent = chain_ctx.requests[req_name]
+  elseif request_ctx and request_ctx.index then
+    local resolution = RequestIndex.resolve(request_ctx.index, req_name)
+    if resolution.status ~= "resolved" then return nil end
+    local request_ref = RequestId.from_block(
+      resolution.declaration.block,
+      request_ctx.bufnr,
+      request_ctx.all_blocks,
+      nil,
+      request_ctx.source
+    )
+    resp = Store.find_response_for_request(request_ref, request_ctx.all_blocks)
+    if resp then sent = resp.request_snapshot end
   else
-    resp = Store.get_by_name(req_name)
-    sent = Store.get_request_by_name(req_name)
+    return nil
   end
 
   if part == "request" then
@@ -170,10 +190,57 @@ local function build_producer_map(all_blocks)
   for _, b in ipairs(all_blocks) do
     local exported = M.get_exported_variables(b)
     for var_name, _ in pairs(exported) do
-      map[var_name] = b
+      map[var_name] = map[var_name] or {}
+      table.insert(map[var_name], b)
     end
   end
   return map
+end
+
+local function block_texts(block, buffer_dir)
+  local texts = { block.url or "", block.body or "" }
+  for k, v in pairs(block.headers or {}) do
+    table.insert(texts, tostring(k))
+    table.insert(texts, tostring(v))
+  end
+  for _, value in pairs(block.variables or {}) do
+    table.insert(texts, tostring(value))
+  end
+  for _, values in pairs(block.metadata or {}) do
+    for _, value in ipairs(values) do table.insert(texts, tostring(value)) end
+  end
+  if block.body_file and block.body_file ~= "" and not block.body_file:match("^@") then
+    local path = block.body_file
+    if buffer_dir and not vim.fs.normalize(path):match("^/") then
+      path = vim.fs.joinpath(buffer_dir, path)
+    end
+    local content = Utils.read_file(path)
+    if content then table.insert(texts, content) end
+  end
+  return texts
+end
+
+--- Find syntactic request references in every interpolated block context.
+---@param block NuntioBlock
+---@param buffer_dir? string
+---@return { name: string, expression: string }[]
+function M.get_request_references(block, buffer_dir, shared_block)
+  local refs, seen = {}, {}
+  local texts = block_texts(block, buffer_dir)
+  if shared_block and shared_block ~= block then
+    vim.list_extend(texts, block_texts(shared_block, buffer_dir))
+  end
+  for _, text in ipairs(texts) do
+    for raw in text:gmatch("{{%s*(.-)%s*}}") do
+      local name = raw:match("^([%w_%-]+)%.response%.")
+        or raw:match("^([%w_%-]+)%.request%.")
+      if name and not seen[name] then
+        seen[name] = true
+        table.insert(refs, { name = name, expression = vim.trim(raw) })
+      end
+    end
+  end
+  return refs
 end
 
 --- Extract all request names referenced by a block (url, headers, body, body_file, variables)
@@ -205,41 +272,15 @@ function M.get_block_dependencies(block, all_blocks, buffer_dir)
     end
     for raw in text:gmatch("{{%s*([%w_%-]+)%s*}}") do
       local trimmed = vim.trim(raw)
-      local prod_block = producer_map[trimmed]
-      if prod_block and prod_block.name and prod_block.name ~= block.name then
-        add_dep(prod_block.name)
+      local producers = producer_map[trimmed]
+      if producers and #producers == 1 and producers[1].name ~= block.name then
+        add_dep(producers[1].name)
       end
     end
   end
 
-  add_from(block.url)
-
-  if block.headers then
-    for k, v in pairs(block.headers) do
-      add_from(k)
-      add_from(tostring(v))
-    end
-  end
-
-  if block.variables then
-    for _, v in pairs(block.variables) do
-      add_from(tostring(v))
-    end
-  end
-
-  if block.body then
-    add_from(block.body)
-  end
-
-  if block.body_file and block.body_file ~= "" and not block.body_file:match("^@") then
-    local path = block.body_file
-    if buffer_dir and not vim.fs.normalize(path):match("^/") then
-      path = vim.fs.joinpath(buffer_dir, path)
-    end
-    local content = Utils.read_file(path)
-    if content then
-      add_from(content)
-    end
+  for _, text in ipairs(block_texts(block, buffer_dir)) do
+    add_from(text)
   end
 
   return list
@@ -251,50 +292,75 @@ end
 ---@param all_blocks NuntioBlock[]
 ---@param buffer_dir? string
 ---@return NuntioBlock[]|nil prereqs, string|nil err
-function M.resolve_dependency_order(target_block, all_blocks, buffer_dir)
+function M.resolve_dependency_order(target_block, all_blocks, buffer_dir, request_ctx, shared_block)
   local order = {}
   local visited = {}
   local in_order = {}
 
-  local function dfs(block)
-    local block_name = block.name or ("line_" .. tostring(block.start_line))
-    if visited[block_name] == "visiting" then
-      return false, string.format("circular dependency detected involving '%s'", block_name)
+  request_ctx = request_ctx or {
+    index = RequestIndex.build(all_blocks),
+    all_blocks = all_blocks,
+  }
+
+  local function cached_response(block)
+    if not request_ctx.bufnr then return nil end
+    local ref = RequestId.from_block(block, request_ctx.bufnr, all_blocks, nil, request_ctx.source)
+    return Store.find_response_for_request(ref, all_blocks)
+  end
+
+  local function ref_error(name, resolution)
+    if resolution.status == "ambiguous" then
+      local lines = {}
+      for _, candidate in ipairs(resolution.candidates) do
+        table.insert(lines, tostring(candidate.line))
+      end
+      return string.format("Ambiguous reference '%s': declared at lines %s.", name, table.concat(lines, " and "))
     end
-    if visited[block_name] == "visited" then
+    return string.format("Undefined request reference '%s': no matching request declaration exists in this document.", name)
+  end
+
+  local function dfs(block)
+    if visited[block] == "visiting" then
+      return false, string.format("circular dependency detected involving '%s'", block.name or ("line " .. tostring(block.start_line)))
+    end
+    if visited[block] == "visited" then
       return true
     end
 
-    visited[block_name] = "visiting"
+    visited[block] = "visiting"
 
-    local deps = M.get_block_dependencies(block, all_blocks, buffer_dir)
-    for _, dep_name in ipairs(deps) do
-      local has_resp = Store.get_by_name(dep_name) ~= nil
-      local has_req = Store.get_request_by_name(dep_name) ~= nil
-      if not has_resp and not has_req then
-        local dep_block = nil
-        for _, b in ipairs(all_blocks) do
-          if b.name == dep_name then
-            dep_block = b
-            break
-          end
-        end
+    local request_refs = M.get_request_references(block, buffer_dir, shared_block)
+    local direct_names = {}
+    local function visit_dependency(name)
+      local resolution = RequestIndex.resolve(request_ctx.index, name)
+      if resolution.status ~= "resolved" then
+        return false, ref_error(name, resolution)
+      end
+      local dep_block = resolution.declaration.block
+      local ok, err = dfs(dep_block)
+      if not ok then return false, err end
 
-        if not dep_block then
-          return false, string.format("prerequisite request '%s' not found in buffer", dep_name)
-        end
+      if dep_block ~= block and not cached_response(dep_block) and not in_order[dep_block] then
+        in_order[dep_block] = true
+        table.insert(order, dep_block)
+      end
+      return true
+    end
 
-        local ok, err = dfs(dep_block)
+    for _, reference in ipairs(request_refs) do
+      direct_names[reference.name] = true
+      local ok, err = visit_dependency(reference.name)
+      if not ok then return false, err end
+    end
+
+    for _, dependency in ipairs(M.get_block_dependencies(block, all_blocks, buffer_dir)) do
+      if not direct_names[dependency] and Store.get_global(dependency) == nil then
+        local ok, err = visit_dependency(dependency)
         if not ok then return false, err end
-
-        if not in_order[dep_name] then
-          in_order[dep_name] = true
-          table.insert(order, dep_block)
-        end
       end
     end
 
-    visited[block_name] = "visited"
+    visited[block] = "visited"
     return true
   end
 
@@ -338,7 +404,8 @@ function M.get_block_variable_references(block, all_blocks, buffer_dir)
       if req_name then
         add_ref(req_name, trimmed)
       else
-        local prod_block = producer_map[trimmed]
+        local producers = producer_map[trimmed]
+        local prod_block = producers and #producers == 1 and producers[1] or nil
         local prod_info = Store.get_var_producer(trimmed)
         local prod_name = (prod_block and prod_block.name) or (prod_info and prod_info.req_name)
         if prod_name and prod_name ~= block.name then
@@ -348,30 +415,8 @@ function M.get_block_variable_references(block, all_blocks, buffer_dir)
     end
   end
 
-  add_from(block.url)
-  if block.headers then
-    for k, v in pairs(block.headers) do
-      add_from(k)
-      add_from(tostring(v))
-    end
-  end
-  if block.variables then
-    for _, v in pairs(block.variables) do
-      add_from(tostring(v))
-    end
-  end
-  if block.body then
-    add_from(block.body)
-  end
-  if block.body_file and block.body_file ~= "" and not block.body_file:match("^@") then
-    local path = block.body_file
-    if buffer_dir and not vim.fs.normalize(path):match("^/") then
-      path = vim.fs.joinpath(buffer_dir, path)
-    end
-    local content = Utils.read_file(path)
-    if content then
-      add_from(content)
-    end
+  for _, text in ipairs(block_texts(block, buffer_dir)) do
+    add_from(text)
   end
 
   return refs

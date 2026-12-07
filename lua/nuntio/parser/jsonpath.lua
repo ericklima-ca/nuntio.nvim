@@ -1,106 +1,192 @@
 local M = {}
 
---- Extract value from a table or JSON string using JSONPath-like syntax
---- e.g., "$.token", "$.user.id", "$.items[0].name", "$.data['token']"
+local function find_bracket_end(path, start)
+  local quote, escaped = nil, false
+  for pos = start + 1, #path do
+    local ch = path:sub(pos, pos)
+    if escaped then
+      escaped = false
+    elseif ch == "\\" then
+      escaped = true
+    elseif quote then
+      if ch == quote then quote = nil end
+    elseif ch == "'" or ch == '"' then
+      quote = ch
+    elseif ch == "]" then
+      return pos
+    end
+  end
+  return nil
+end
+
+local function unescape_quoted_key(value)
+  local result, pos = {}, 1
+  while pos <= #value do
+    local ch = value:sub(pos, pos)
+    if ch == "\\" and pos < #value then
+      pos = pos + 1
+      result[#result + 1] = value:sub(pos, pos)
+    else
+      result[#result + 1] = ch
+    end
+    pos = pos + 1
+  end
+  return table.concat(result)
+end
+
+local function decode(data)
+  if type(data) ~= "string" then return data end
+  local ok, value = pcall(vim.json.decode, data)
+  if not ok then return nil, "invalid" end
+  return value
+end
+
+local function parse_path(path)
+  path = vim.trim(path or "")
+  if path == "" or path == "$" then return {}, "complete" end
+
+  local pos = 1
+  if path:sub(1, 1) == "$" then
+    pos = 2
+    if path:sub(pos, pos) == "." then
+      pos = pos + 1
+      if pos > #path then return nil, "incomplete" end
+    elseif path:sub(pos, pos) ~= "[" and pos <= #path then
+      return nil, "invalid"
+    end
+  elseif path:sub(1, 1) == "." then
+    pos = 2
+    if pos > #path then return nil, "incomplete" end
+  end
+
+  local tokens = {}
+  while pos <= #path do
+    local ch = path:sub(pos, pos)
+    if ch == "." then
+      pos = pos + 1
+      if pos > #path then return nil, "incomplete" end
+      local key = path:match("^([%w_%-]+)", pos)
+      if not key then return nil, path:sub(pos, pos + 1) == ".." and "unsupported" or "invalid" end
+      tokens[#tokens + 1] = { kind = "key", value = key }
+      pos = pos + #key
+    elseif ch == "[" then
+      local next_ch = path:sub(pos + 1, pos + 1)
+      if next_ch == "" then return nil, "incomplete" end
+      if next_ch == "'" or next_ch == '"' then
+        local quote, cursor, pieces = next_ch, pos + 2, {}
+        local closed = false
+        while cursor <= #path do
+          local current = path:sub(cursor, cursor)
+          if current == "\\" then
+            local escaped = path:sub(cursor + 1, cursor + 1)
+            if escaped == "" then return nil, "incomplete" end
+            if escaped == quote or escaped == "\\" or escaped == "'" or escaped == '"' then
+              pieces[#pieces + 1] = escaped
+            else
+              pieces[#pieces + 1] = "\\" .. escaped
+            end
+            cursor = cursor + 2
+          elseif current == quote then
+            closed = true
+            break
+          else
+            pieces[#pieces + 1] = current
+            cursor = cursor + 1
+          end
+        end
+        if not closed then return nil, "incomplete" end
+        cursor = cursor + 1
+        if path:sub(cursor, cursor) ~= "]" then
+          return nil, cursor > #path and "incomplete" or "invalid"
+        end
+        tokens[#tokens + 1] = { kind = "key", value = table.concat(pieces) }
+        pos = cursor + 1
+      else
+        local close = find_bracket_end(path, pos)
+        if not close then return nil, "incomplete" end
+        local content = path:sub(pos + 1, close - 1)
+        if content == "*" then
+          tokens[#tokens + 1] = { kind = "wildcard" }
+        elseif content:match("^%d+$") then
+          tokens[#tokens + 1] = { kind = "index", value = tonumber(content) }
+        elseif (content:sub(1, 1) == "'" and content:sub(-1) == "'")
+          or (content:sub(1, 1) == '"' and content:sub(-1) == '"')
+        then
+          tokens[#tokens + 1] = { kind = "key", value = unescape_quoted_key(content:sub(2, -2)) }
+        elseif content == "" then
+          return nil, "incomplete"
+        elseif content:find("?", 1, true) or content:find(":", 1, true) then
+          return nil, "unsupported"
+        else
+          return nil, "invalid"
+        end
+        pos = close + 1
+      end
+    else
+      local key = path:match("^([%w_%-]+)", pos)
+      if not key then
+        return nil, path:sub(pos, pos + 1) == ".." and "unsupported" or "invalid"
+      end
+      tokens[#tokens + 1] = { kind = "key", value = key }
+      pos = pos + #key
+    end
+  end
+  return tokens, "complete"
+end
+
+--- Evaluate supported JSONPath syntax. Array indices are strictly zero-based.
+--- Wildcards project arrays/objects in source order (object keys sorted); missing
+--- properties are skipped, nulls are retained, and an empty projection has no matches.
+---@param data table|string|any
+---@param path string
+---@return { status: "matched"|"no_matches"|"incomplete"|"invalid"|"unsupported", value?: any }
+function M.evaluate(data, path)
+  local target, decode_err = decode(data)
+  if decode_err then return { status = decode_err } end
+
+  local tokens, path_status = parse_path(path)
+  if not tokens then return { status = path_status } end
+
+  local values = { target }
+  local projected = false
+  for _, token in ipairs(tokens) do
+    local next_values = {}
+    if token.kind == "wildcard" then projected = true end
+    for _, value in ipairs(values) do
+      if type(value) == "table" then
+        if token.kind == "key" then
+          local child = value[token.value]
+          if child ~= nil then next_values[#next_values + 1] = child end
+        elseif token.kind == "index" then
+          local child = value[token.value + 1]
+          if child ~= nil then next_values[#next_values + 1] = child end
+        elseif token.kind == "wildcard" then
+          if vim.islist(value) then
+            for _, child in ipairs(value) do next_values[#next_values + 1] = child end
+          else
+            local keys = vim.tbl_keys(value)
+            table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+            for _, key in ipairs(keys) do next_values[#next_values + 1] = value[key] end
+          end
+        end
+      end
+    end
+    values = next_values
+    if #values == 0 then return { status = "no_matches" } end
+  end
+
+  if projected then return { status = "matched", value = values } end
+  return { status = "matched", value = values[1] }
+end
+
+--- Extract a JSON value, preserving the historical nil-on-failure API.
 ---@param data table|string
 ---@param path string
 ---@return any|nil
 function M.extract(data, path)
-  if not data or not path then return nil end
-
-  local target = data
-  if type(target) == "string" then
-    local ok, decoded = pcall(vim.json.decode, target)
-    if ok and decoded ~= nil then
-      target = decoded
-    else
-      return nil
-    end
-  end
-
-  if type(target) ~= "table" then
-    return nil
-  end
-
-  -- Normalize path: remove leading $. or $
-  local clean_path = path:gsub("^%$%.?", "")
-  if clean_path == "" or clean_path == "*" then
-    return target
-  end
-
-  -- Tokenize path into segments: keys or 0-based/1-based array indexes
-  local segments = {}
-  -- Match dot notation, bracketed numbers, or bracketed string quotes
-  local pos = 1
-  local len = #clean_path
-
-  while pos <= len do
-    local ch = clean_path:sub(pos, pos)
-    if ch == "." then
-      pos = pos + 1
-    elseif ch == "[" then
-      local close_pos = clean_path:find("%]", pos + 1)
-      if not close_pos then break end
-      local inner = clean_path:sub(pos + 1, close_pos - 1)
-      -- Strip quotes if present
-      if (inner:sub(1, 1) == '"' and inner:sub(-1) == '"') or
-         (inner:sub(1, 1) == "'" and inner:sub(-1) == "'") then
-        table.insert(segments, inner:sub(2, -2))
-      else
-        local num = tonumber(inner)
-        if num ~= nil then
-          -- In JSONPath, array indexes are 0-based: [0] -> 1 in 1-based Lua
-          table.insert(segments, { is_index = true, idx = num })
-        else
-          table.insert(segments, inner)
-        end
-      end
-      pos = close_pos + 1
-    else
-      local next_dot = clean_path:find("[%.%[]", pos)
-      if next_dot then
-        table.insert(segments, clean_path:sub(pos, next_dot - 1))
-        pos = next_dot
-      else
-        table.insert(segments, clean_path:sub(pos))
-        break
-      end
-    end
-  end
-
-  local curr = target
-  for _, seg in ipairs(segments) do
-    if type(curr) ~= "table" then
-      return nil
-    end
-
-    if type(seg) == "table" and seg.is_index then
-      -- Try 1-based (0-indexed converted: idx + 1)
-      local val = curr[seg.idx + 1]
-      if val == nil then
-        -- Fallback to literal idx if it was already 1-based
-        val = curr[seg.idx]
-      end
-      curr = val
-    else
-      local key = seg
-      local val = curr[key]
-      if val == nil then
-        -- Also try numeric index if key is string representation of number
-        local num = tonumber(key)
-        if num ~= nil then
-          val = curr[num + 1] or curr[num]
-        end
-      end
-      curr = val
-    end
-
-    if curr == nil then
-      return nil
-    end
-  end
-
-  return curr
+  local result = M.evaluate(data, path)
+  if result.status == "matched" then return result.value end
+  return nil
 end
 
 return M

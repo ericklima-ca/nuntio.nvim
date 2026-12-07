@@ -35,11 +35,12 @@ local id_seq = 0
 ---@type NuntioStoredResponse[]
 M.history = {}
 
---- Map of request name -> last response
+--- Deprecated empty maps retained for callers that inspect the former API.
+--- They are intentionally never populated: names are document-scoped.
 ---@type table<string, NuntioStoredResponse>
 M.by_name = {}
 
---- Map of request name -> last sent request details
+--- Deprecated empty map retained for compatibility; see `get_request_by_name`.
 ---@type table<string, table>
 M.sent_requests = {}
 
@@ -93,7 +94,7 @@ function M.save_globals()
   Utils.write_file(file, Utils.json_encode(M.globals, true))
 end
 
---- Record a response in history and by name
+--- Record a response in history. Current semantic lookups use request identity.
 ---@param response NuntioStoredResponse
 ---@param request_details? table
 function M.add_response(response, request_details)
@@ -113,15 +114,11 @@ function M.add_response(response, request_details)
   table.insert(M.history, response)
   -- Cap history at 50
   if #M.history > 50 then
-    table.remove(M.history, 1)
+    local removed = table.remove(M.history, 1)
+    local completion = package.loaded["nuntio.parser.json_completion"]
+    if completion and completion.invalidate and removed.id then completion.invalidate(removed.id) end
   end
 
-  if response.name and response.name ~= "" then
-    M.by_name[response.name] = response
-    if request_details then
-      M.sent_requests[response.name] = request_details
-    end
-  end
 end
 
 --- Get last executed response
@@ -175,18 +172,28 @@ function M.get_history_for_request(req_ref)
   return RequestId.filter_history(req_ref, M.history)
 end
 
---- Get response by name
+--- Resolve a response by name within a supplied document semantic context.
+--- Calls without a context deliberately return nil rather than using a global alias.
 ---@param name string
+---@param request_ctx? NuntioRequestContext
 ---@return NuntioStoredResponse|nil
-function M.get_by_name(name)
-  return M.by_name[name]
+function M.get_by_name(name, request_ctx)
+  if not request_ctx or not request_ctx.index or not request_ctx.bufnr then return nil end
+  local RequestIndex = require("nuntio.parser.request_index")
+  local resolution = RequestIndex.resolve(request_ctx.index, name)
+  if resolution.status ~= "resolved" then return nil end
+  local RequestId = require("nuntio.request_id")
+  local ref = RequestId.from_block(resolution.declaration.block, request_ctx.bufnr, request_ctx.all_blocks, nil, request_ctx.source)
+  return M.find_response_for_request(ref, request_ctx.all_blocks)
 end
 
---- Get sent request details by name
+--- Get sent request details by a uniquely resolved name in one document.
 ---@param name string
+---@param request_ctx? NuntioRequestContext
 ---@return table|nil
-function M.get_request_by_name(name)
-  return M.sent_requests[name]
+function M.get_request_by_name(name, request_ctx)
+  local response = M.get_by_name(name, request_ctx)
+  return response and response.request_snapshot or nil
 end
 
 --- Clear response history
@@ -194,6 +201,8 @@ function M.clear_history()
   M.history = {}
   M.by_name = {}
   M.sent_requests = {}
+  local completion = package.loaded["nuntio.parser.json_completion"]
+  if completion and completion.invalidate then completion.invalidate() end
   local session = package.loaded["nuntio.ui.session"]
   if session and session.reset then
     session.reset()

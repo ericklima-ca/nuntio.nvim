@@ -26,6 +26,7 @@ local M = {}
 ---@field extra_env? table Extra variables layered over the environment, e.g. { data = row }
 ---@field dynamic? table<string, fun():any> Extra dynamic variables, e.g. ["$iteration"]
 ---@field chain? NuntioChainContext Per-virtual-user responses for {{name.response...}}
+---@field request_ctx? NuntioRequestContext Document-scoped semantic request index
 
 --- Resolve an NuntioBlock into a ready-to-execute request
 ---@param block NuntioBlock
@@ -64,7 +65,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   end
 
   -- Interpolate URL
-  local resolved_url = Vars.interpolate(block.url, merged_vars, env_vars, dynamic, nil, chain)
+  local resolved_url = Vars.interpolate(block.url, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
   -- Escape unencoded spaces in URL for curl compatibility
   resolved_url = resolved_url:gsub(" ", "%%20")
 
@@ -93,8 +94,8 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   -- Interpolate headers
   local resolved_headers = {}
   for k, v in pairs(raw_headers) do
-    local hk = Vars.interpolate(k, merged_vars, env_vars, dynamic, nil, chain)
-    local hv = Vars.interpolate(v, merged_vars, env_vars, dynamic, nil, chain)
+    local hk = Vars.interpolate(k, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
+    local hv = Vars.interpolate(v, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
     resolved_headers[hk] = hv
   end
 
@@ -119,7 +120,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
         body_text = file_content
         is_binary_file = true
       else
-        body_text = Vars.interpolate(file_content, merged_vars, env_vars, dynamic, nil, chain)
+        body_text = Vars.interpolate(file_content, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
       end
     else
       vim.notify("nuntio: could not read body file: " .. target_path, vim.log.levels.WARN)
@@ -162,7 +163,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
           local inc_content = Utils.read_file(full_inc)
           if inc_content then
             if is_raw_inc ~= "@" then
-              inc_content = Vars.interpolate(inc_content, merged_vars, env_vars, dynamic, nil, chain)
+              inc_content = Vars.interpolate(inc_content, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
             end
             table.insert(new_lines, inc_content)
           else
@@ -176,7 +177,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
     end
 
     if not is_binary_file then
-      body_text = Vars.interpolate(body_text, merged_vars, env_vars, dynamic, nil, chain)
+      body_text = Vars.interpolate(body_text, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
     end
   end
 
@@ -209,7 +210,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   }
   for _, list in ipairs(assert_sources) do
     for _, expr in ipairs(list) do
-      table.insert(assertions, Vars.interpolate(expr, merged_vars, env_vars, dynamic, nil, chain))
+      table.insert(assertions, Vars.interpolate(expr, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx))
     end
   end
 

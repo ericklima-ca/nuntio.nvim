@@ -1,6 +1,9 @@
 local Document = require("nuntio.parser.document")
 local Load = require("nuntio.load")
 local Runner = require("nuntio.runner")
+local Curl = require("nuntio.transport.curl")
+local RequestId = require("nuntio.request_id")
+local RequestIndex = require("nuntio.parser.request_index")
 local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
 local View = require("nuntio.ui.view")
@@ -103,7 +106,7 @@ Accept: application/json
     assert_eq(result_resp.json.user_id, 99)
   end)
 
-  it("chains POST request referencing prior GET response variable", function()
+  it("does not resolve named responses from another document", function()
     local text = [[
 # @env-json-key saved_token = $.token
 POST http://127.0.0.1:19877/session
@@ -118,18 +121,24 @@ Content-Type: application/json
     assert_eq(#blocks, 1)
 
     local done = false
+    local success = nil
     local result_resp = nil
+    local transport_calls = 0
+    local old_execute = Curl.execute
+    Curl.execute = function() transport_calls = transport_calls + 1 end
 
-    Runner.run_block(blocks[1], doc_vars, 0, vim.uv.cwd(), nil, function(success, resp)
+    Runner.run_block(blocks[1], doc_vars, 0, vim.uv.cwd(), nil, function(ok, resp)
       done = true
+      success = ok
       result_resp = resp
     end)
 
     vim.wait(3000, function() return done end, 50)
+    Curl.execute = old_execute
     assert_true(done, "post request finished")
-    assert_true(result_resp ~= nil, "response received")
-    assert_eq(result_resp.status, 201)
-    assert_eq(Store.get_global("saved_token"), "session_tok_777")
+    assert_eq(success, false)
+    assert_true(result_resp == nil, "undefined cross-document reference has no response")
+    assert_eq(transport_calls, 0, "invalid reference blocked before transport")
   end)
 
   it("automatically resolves and executes unexecuted prerequisite requests", function()
@@ -172,7 +181,15 @@ Content-Type: application/json
     assert_eq(result_resp.status, 201)
 
     -- Verify that auto_init was executed into Store automatically
-    local prereq_resp = Store.get_by_name("auto_init")
+    local bufnr = vim.api.nvim_get_current_buf()
+    local source_key, filepath, rel_path = RequestId.source_for_buffer(bufnr)
+    local request_ctx = {
+      index = RequestIndex.build(blocks, source_key),
+      all_blocks = blocks,
+      bufnr = bufnr,
+      source = { source_key = source_key, filepath = filepath, rel_path = rel_path },
+    }
+    local prereq_resp = Store.get_by_name("auto_init", request_ctx)
     assert_true(prereq_resp ~= nil, "prerequisite response was captured")
     assert_eq(prereq_resp.json.user_id, 99)
 

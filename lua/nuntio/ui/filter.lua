@@ -1,5 +1,6 @@
 local Format = require("nuntio.ui.format")
 local JSONPath = require("nuntio.parser.jsonpath")
+local JsonCompletion = require("nuntio.parser.json_completion")
 local Session = require("nuntio.ui.session")
 local Utils = require("nuntio.utils")
 
@@ -18,6 +19,11 @@ M.target_response = nil
 M.filter_winid = nil
 ---@type integer|nil
 M.filter_bufnr = nil
+M.original_json = nil
+M.completion_tree = nil
+M.live_timer = nil
+M.live_job = nil
+M.eval_generation = 0
 
 --- Namespace for filter prompt virtual text
 local ns_id = vim.api.nvim_create_namespace("nuntio_filter_prompt")
@@ -52,8 +58,9 @@ function M.eval(data_str, query)
     jp_query = "$" .. jp_query
   end
 
-  local val = JSONPath.extract(data_str, jp_query)
-  if val ~= nil then
+  local evaluated = JSONPath.evaluate(data_str, jp_query)
+  if evaluated.status == "matched" then
+    local val = evaluated.value
     if val == vim.NIL then
       return true, "null"
     elseif type(val) == "table" then
@@ -61,6 +68,12 @@ function M.eval(data_str, query)
     else
       return true, tostring(val)
     end
+  elseif evaluated.status == "incomplete" then
+    return false, "Incomplete expression", "incomplete"
+  elseif evaluated.status == "invalid" or evaluated.status == "unsupported" then
+    return false, "Invalid expression", evaluated.status
+  elseif evaluated.status == "no_matches" then
+    return false, "No matches for query: " .. query, "no_matches"
   end
 
   -- 3. If native JSONPath had no match, fallback to CLI jq if executable
@@ -77,7 +90,7 @@ function M.eval(data_str, query)
     end
   end
 
-  return false, "No matches for query: " .. query
+  return false, "Invalid expression: " .. query, "invalid"
 end
 
 --- Get the active filter expression for the given (or currently selected) response
@@ -89,6 +102,16 @@ end
 
 --- Close filter prompt window
 local function close_prompt()
+  M.eval_generation = M.eval_generation + 1
+  if M.live_timer then
+    pcall(function() M.live_timer:stop(); M.live_timer:close() end)
+    M.live_timer = nil
+  end
+  if M.live_job then
+    pcall(function() M.live_job:kill(15) end)
+    M.live_job = nil
+  end
+  M.completion_tree = nil
   if M.filter_winid and vim.api.nvim_win_is_valid(M.filter_winid) then
     pcall(vim.api.nvim_win_close, M.filter_winid, true)
     M.filter_winid = nil
@@ -101,6 +124,9 @@ local function close_prompt()
   if Session.is_window_open(true) then
     pcall(vim.api.nvim_set_current_win, Session.state.winid)
   end
+  M.original_json = nil
+  M.original_body = nil
+  M.target_response = nil
 end
 
 --- Preview filter expression in the response view buffer without losing response state
@@ -160,6 +186,23 @@ function M.open()
 
   M.target_response = resp
   M.original_body = resp.body
+  M.eval_generation = M.eval_generation + 1
+  local json_ok, parsed_json = pcall(vim.json.decode, resp.body)
+  M.original_json = json_ok and parsed_json or nil
+  local filter_cfg = require("nuntio.config").get().filter or {}
+  local completion_cfg = filter_cfg.completion or {}
+  local max_completion_bytes = completion_cfg.max_response_bytes or 262144
+  local completion_unavailable_message
+  if completion_cfg.enabled == false then
+    completion_unavailable_message = "Completion disabled"
+  elseif #resp.body > max_completion_bytes then
+    completion_unavailable_message = "Completion unavailable: response exceeds size limit"
+  end
+  M.completion_tree = completion_cfg.enabled ~= false and (#resp.body <= max_completion_bytes)
+    and JsonCompletion.get_tree(resp.body, resp.id or tostring(resp)) or nil
+  if not M.completion_tree and not completion_unavailable_message then
+    completion_unavailable_message = "Completion unavailable: response is not valid JSON"
+  end
 
   local win_w = vim.api.nvim_win_get_width(target_win)
   local win_h = vim.api.nvim_win_get_height(target_win)
@@ -219,38 +262,176 @@ function M.open()
   set_prompt_marks(nil)
 
   -- Debounced live filtering
-  local timer = nil
   local function stop_timer()
-    if timer then
+    if M.live_timer then
       pcall(function()
-        timer:stop()
-        timer:close()
+        M.live_timer:stop()
+        M.live_timer:close()
       end)
-      timer = nil
+      M.live_timer = nil
     end
+  end
+
+  local completion_accepted = false
+  local pending_completion = nil
+  local function cancel_live_job()
+    if M.live_job then
+      pcall(function() M.live_job:kill(15) end)
+      M.live_job = nil
+    end
+  end
+
+  local function refresh_completion(manual)
+    if completion_cfg.enabled == false then
+      if manual then set_prompt_marks("Completion disabled", "Comment") end
+      return
+    end
+    if not manual and completion_cfg.auto_trigger == false then return end
+    if not M.completion_tree then
+      if manual and completion_unavailable_message then
+        set_prompt_marks(completion_unavailable_message, "Comment")
+      end
+      return
+    end
+    if not manual and vim.fn.mode(1):sub(1, 1) ~= "i" then return end
+    local query = vim.api.nvim_buf_get_lines(M.filter_bufnr, 0, 1, false)[1] or ""
+    local jq_mode = query:find("|", 1, true) or query:find("%[%]") or query:find("select%(")
+    local dialect = jq_mode and "jq" or "jsonpath"
+    if dialect == "jq" and vim.fn.executable("jq") ~= 1 then return end
+    local cursor = vim.api.nvim_win_get_cursor(M.filter_winid)
+    local result = JsonCompletion.complete({
+      tree = M.completion_tree,
+      expression = query,
+      cursor_col = cursor[2],
+      dialect = dialect,
+      max_items = completion_cfg.max_items or 50,
+      max_array_samples = completion_cfg.max_array_samples or 100,
+      show_value_previews = completion_cfg.show_value_previews ~= false,
+      mask_sensitive_values = completion_cfg.mask_sensitive_values ~= false,
+      preview_max_length = completion_cfg.preview_max_length or 48,
+    })
+    if #result.candidates == 0 then
+      if vim.fn.pumvisible() == 1 then
+        vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<C-e>", true, false, true), "n", false)
+      end
+      return
+    end
+
+    local items = {}
+    local replace_words = {}
+    for _, candidate in ipairs(result.candidates) do
+      local menu = completion_cfg.show_types == false and "" or candidate.detail
+      if candidate.preview ~= "" then menu = menu .. "  " .. candidate.preview end
+      items[#items + 1] = {
+        word = candidate.insert_text,
+        abbr = candidate.label,
+        menu = menu,
+        info = candidate.documentation or "",
+        kind = candidate.kind,
+      }
+      replace_words[candidate.insert_text] = true
+    end
+    local current_line = vim.api.nvim_buf_get_lines(M.filter_bufnr, 0, 1, false)[1] or ""
+    pending_completion = {
+      line = current_line,
+      cursor_col = cursor[2],
+      replace_start = result.replace_start,
+      replace_end = result.replace_end,
+      words = replace_words,
+    }
+    pcall(vim.fn.complete, result.replace_start + 1, items)
   end
 
   local function on_change()
     stop_timer()
-    timer = vim.uv.new_timer()
-    timer:start(30, 0, vim.schedule_wrap(function()
+    cancel_live_job()
+    M.eval_generation = M.eval_generation + 1
+    local generation = M.eval_generation
+    local timer = vim.uv.new_timer()
+    M.live_timer = timer
+    timer:start((filter_cfg.live_preview and filter_cfg.live_preview.debounce_ms) or 100, 0, vim.schedule_wrap(function()
+      if M.live_timer == timer then M.live_timer = nil end
+      pcall(function() timer:close() end)
       if not M.filter_bufnr or not vim.api.nvim_buf_is_valid(M.filter_bufnr) then
         return
       end
 
       local query = vim.api.nvim_buf_get_lines(M.filter_bufnr, 0, 1, false)[1] or ""
+      if not completion_accepted then refresh_completion(false) end
+      completion_accepted = false
       if query == "" then
         set_prompt_marks(nil)
-        View.refresh(true)
+        preview_response_buffer(M.original_body, false)
         return
       end
 
-      local ok, res = M.eval(M.original_body, query)
-      if ok then
-        preview_response_buffer(res, true)
-        set_prompt_marks(Format.symbol("ok") .. " match", "NuntioAssertPass")
+      local jq_mode = query:find("|", 1, true) or query:find("%[%]") or query:find("{")
+      if jq_mode then
+        if vim.fn.executable("jq") ~= 1 then
+          set_prompt_marks("jq unavailable", "Comment")
+          return
+        end
+        if query:match("|%s*$") or query:match("%[%s*$") or query:match("%(%s*$") then
+          set_prompt_marks("Incomplete expression", "Comment")
+          return
+        end
+        if not vim.system then
+          set_prompt_marks("Async jq is unavailable", "Comment")
+          return
+        end
+        local response_id = resp.id
+        set_prompt_marks("Evaluating...", "Comment")
+        M.live_job = vim.system({ "jq", query }, {
+          stdin = M.original_body,
+          text = true,
+          timeout = 2000,
+        }, function(result)
+          vim.schedule(function()
+            if generation ~= M.eval_generation
+              or not M.filter_bufnr
+              or not vim.api.nvim_buf_is_valid(M.filter_bufnr)
+              or not M.target_response
+              or M.target_response.id ~= response_id
+            then
+              return
+            end
+            M.live_job = nil
+            if result.code == 0 and result.stdout and result.stdout ~= "" then
+              preview_response_buffer(result.stdout, true)
+              set_prompt_marks(Format.symbol("ok") .. " match", "NuntioAssertPass")
+            elseif result.code == 0 then
+              preview_response_buffer("[]", true)
+              set_prompt_marks("No matches", "Comment")
+            else
+              set_prompt_marks("Invalid expression", "Comment")
+            end
+          end)
+        end)
+        return
+      end
+
+      local normalized = query
+      if normalized:sub(1, 1) == "." then normalized = "$" .. normalized end
+      local evaluated
+      if M.original_json ~= nil then
+        evaluated = JSONPath.evaluate(M.original_json, normalized)
       else
-        set_prompt_marks("(no match)", "Comment")
+        evaluated = JSONPath.evaluate(M.original_body, normalized)
+      end
+      if evaluated.status == "matched" then
+        local value = evaluated.value
+        local result = value == vim.NIL and "null"
+          or type(value) == "table" and Utils.json_encode(value, true)
+          or tostring(value)
+        preview_response_buffer(result, true)
+        set_prompt_marks(Format.symbol("ok") .. " match", "NuntioAssertPass")
+      elseif evaluated.status == "no_matches" then
+        preview_response_buffer("[]", true)
+        set_prompt_marks("No matches", "Comment")
+      elseif evaluated.status == "incomplete" then
+        set_prompt_marks("Incomplete expression", "Comment")
+      else
+        set_prompt_marks("Invalid expression", "Comment")
       end
     end))
   end
@@ -264,7 +445,37 @@ function M.open()
   vim.api.nvim_create_autocmd("BufWipeout", {
     group = group,
     buffer = M.filter_bufnr,
-    callback = stop_timer,
+    callback = function()
+      stop_timer()
+      cancel_live_job()
+      M.eval_generation = M.eval_generation + 1
+    end,
+  })
+  vim.api.nvim_create_autocmd("CompleteDone", {
+    group = group,
+    buffer = M.filter_bufnr,
+    callback = function()
+      completion_accepted = true
+      local pending = pending_completion
+      pending_completion = nil
+      local item = vim.v.completed_item
+      if not pending or type(item) ~= "table" or not pending.words[item.word] then return end
+      if pending.replace_end <= pending.cursor_col then return end
+      if not M.filter_bufnr or not vim.api.nvim_buf_is_valid(M.filter_bufnr) then return end
+
+      local desired = pending.line:sub(1, pending.replace_start)
+        .. item.word
+        .. pending.line:sub(pending.replace_end + 1)
+      vim.api.nvim_buf_set_lines(M.filter_bufnr, 0, 1, false, { desired })
+      if M.filter_winid and vim.api.nvim_win_is_valid(M.filter_winid) then
+        vim.api.nvim_win_set_cursor(M.filter_winid, { 1, pending.replace_start + #item.word })
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("InsertCharPre", {
+    group = group,
+    buffer = M.filter_bufnr,
+    callback = function() completion_accepted = false end,
   })
 
   local function map(keys, fn)
@@ -273,30 +484,51 @@ function M.open()
     end
   end
 
-  map("<CR>", function()
+  local function feed(keys)
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), "n", false)
+  end
+
+  local function apply_filter()
     stop_timer()
+    cancel_live_job()
     local query = vim.trim(vim.api.nvim_buf_get_lines(M.filter_bufnr, 0, 1, false)[1] or "")
     local target = M.target_response
+    local body = M.original_body
+    local ok, _, eval_status
+    if query ~= "" then ok, _, eval_status = M.eval(body, query) end
     close_prompt()
 
     if query == "" then
       M.clear(target)
+    elseif ok or eval_status == "no_matches" then
+      Session.set_filter(query, target)
+      View.refresh(true)
+      vim.notify(string.format("Nuntio: applied filter: %s", query), vim.log.levels.INFO)
     else
-      local ok, _ = M.eval(M.original_body, query)
-      if ok then
-        Session.set_filter(query, target)
-        View.refresh(true)
-        vim.notify(string.format("Nuntio: applied filter: %s", query), vim.log.levels.INFO)
-      else
-        vim.notify(string.format("Nuntio: no matches for: %s", query), vim.log.levels.WARN)
-        Session.clear_filter(target)
-        View.refresh(true)
+      vim.notify(string.format("Nuntio: filter is invalid: %s", query), vim.log.levels.WARN)
+      View.refresh(true)
+    end
+  end
+
+  map("<CR>", function()
+    if vim.fn.pumvisible() == 1 then
+      local selected = vim.fn.complete_info({ "selected" }).selected
+      if selected and selected >= 0 then
+        completion_accepted = true
+        feed("<C-y>")
+        return
       end
     end
+    apply_filter()
   end)
 
   map({ "<Esc>", "<C-c>" }, function()
+    if vim.fn.pumvisible() == 1 then
+      feed("<C-e>")
+      return
+    end
     stop_timer()
+    cancel_live_job()
     close_prompt()
     View.refresh(true)
   end)
@@ -310,11 +542,32 @@ function M.open()
   end)
 
   map("<C-r>", function()
+    if vim.fn.pumvisible() == 1 then feed("<C-e>") end
+    cancel_live_job()
+    M.eval_generation = M.eval_generation + 1
     vim.api.nvim_buf_set_lines(M.filter_bufnr, 0, -1, false, { "" })
-    Session.clear_filter(M.target_response)
-    View.refresh(true)
+    preview_response_buffer(M.original_body, false)
     on_change()
   end)
+
+  vim.keymap.set("i", "<Tab>", function()
+    if vim.fn.pumvisible() == 1 then
+      local selected = vim.fn.complete_info({ "selected" }).selected
+      feed(selected and selected >= 0 and "<C-y>" or "<C-n><C-y>")
+      completion_accepted = true
+    else
+      feed("<Tab>")
+    end
+  end, { buffer = M.filter_bufnr, silent = true, nowait = true })
+  vim.keymap.set("i", "<S-Tab>", function()
+    if vim.fn.pumvisible() == 1 then feed("<C-p>") else feed("<S-Tab>") end
+  end, { buffer = M.filter_bufnr, silent = true, nowait = true })
+  vim.keymap.set("i", "<C-n>", function()
+    if vim.fn.pumvisible() == 1 then feed("<C-n>") else refresh_completion(true) end
+  end, { buffer = M.filter_bufnr, silent = true, nowait = true })
+  vim.keymap.set("i", "<C-Space>", function()
+    refresh_completion(true)
+  end, { buffer = M.filter_bufnr, silent = true, nowait = true })
 
   vim.cmd("startinsert!")
 end

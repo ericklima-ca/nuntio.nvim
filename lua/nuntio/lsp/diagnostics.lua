@@ -1,6 +1,7 @@
 local Assertions = require("nuntio.assertions")
 local Config = require("nuntio.config")
 local Document = require("nuntio.parser.document")
+local RequestIndex = require("nuntio.parser.request_index")
 local Env = require("nuntio.env")
 local Load = require("nuntio.load")
 local LoadData = require("nuntio.load.data")
@@ -58,6 +59,7 @@ function M.check(bufnr)
 
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local blocks, doc_vars, plans = Document.parse_document(lines)
+  local request_index = RequestIndex.build(blocks)
   local diagnostics = {}
 
   local buf_path = vim.api.nvim_buf_get_name(bufnr)
@@ -66,6 +68,7 @@ function M.check(bufnr)
   local env_vars = Env.resolve(buf_dir, bufnr)
   local meta_vars = get_metadata_declared_vars(blocks)
   local named_requests = get_named_requests(blocks)
+  local validation_cfg = Config.get().validation or {}
   local has_data = false
   local scenario_names = {}
   local oa_url_directive = nil
@@ -104,6 +107,73 @@ function M.check(bufnr)
     return nil
   end
 
+  local function semantic_diagnostic(line_idx, col, end_col, message)
+    table.insert(diagnostics, {
+      bufnr = bufnr,
+      lnum = line_idx,
+      end_lnum = line_idx,
+      col = col,
+      end_col = end_col,
+      severity = vim.diagnostic.severity.ERROR,
+      source = "nuntio",
+      message = message,
+    })
+  end
+
+  if validation_cfg.enabled ~= false and validation_cfg.duplicate_names ~= false then
+    for _, duplicate in ipairs(RequestIndex.get_duplicates(request_index)) do
+      for _, declaration in ipairs(duplicate.declarations) do
+        local conflicts = {}
+        for _, other in ipairs(duplicate.declarations) do
+          if other ~= declaration then table.insert(conflicts, tostring(other.line)) end
+        end
+        local line = (declaration.line or 1) - 1
+        semantic_diagnostic(
+          line,
+          declaration.col or 0,
+          (declaration.col or 0) + #duplicate.name,
+          string.format("Duplicate request name '%s'. Conflicting declaration at line %s.", duplicate.name, table.concat(conflicts, " and "))
+        )
+      end
+    end
+  end
+
+  local seen_reference_diagnostics = {}
+  local function check_reference(line_idx, name, start_col)
+    local resolution = RequestIndex.resolve(request_index, name)
+    if resolution.status == "resolved" then return end
+
+    local message
+    if resolution.status == "ambiguous" then
+      local locations = {}
+      for _, candidate in ipairs(resolution.candidates) do
+        table.insert(locations, tostring(candidate.line))
+      end
+      message = string.format("Ambiguous request reference '%s'. Found %d matching declarations at lines %s.", name, #locations, table.concat(locations, " and "))
+    else
+      message = string.format("Undefined request reference '%s'. No matching request declaration exists in this document.", name)
+    end
+
+    local key = line_idx .. ":" .. start_col .. ":" .. message
+    if not seen_reference_diagnostics[key] then
+      seen_reference_diagnostics[key] = true
+      semantic_diagnostic(line_idx, start_col, start_col + #name, message)
+    end
+  end
+
+  if validation_cfg.enabled ~= false and validation_cfg.ambiguous_references ~= false then
+    for lnum, line in ipairs(lines) do
+      local line_idx = lnum - 1
+      if not line:match("^%s*#") or line:match("^%s*#%s*@") then
+        for start_col, name in line:gmatch("{{%s*()([%w_%-]+)%.response%.") do
+          check_reference(line_idx, name, start_col - 1)
+        end
+        for start_col, name in line:gmatch("{{%s*()([%w_%-]+)%.request%.") do
+          check_reference(line_idx, name, start_col - 1)
+        end
+      end
+    end
+  end
 
   for lnum, line in ipairs(lines) do
     local l_idx = lnum - 1 -- 0-based for LSP diagnostics
@@ -121,7 +191,10 @@ function M.check(bufnr)
         flag(l_idx, line, col, "Invalid @steps: list request names, e.g. # @steps login -> browse")
       end
       for _, name in ipairs(names) do
-        if not named_requests[name] then
+        local resolution = RequestIndex.resolve(request_index, name)
+        if resolution.status == "ambiguous" then
+          flag(l_idx, line, col, "Invalid @steps: ambiguous request '" .. name .. "'")
+        elseif not named_requests[name] then
           flag(l_idx, line, col, "Invalid @steps: unknown request '" .. name .. "' (name it with # @name " .. name .. ")")
         end
       end
@@ -278,8 +351,8 @@ function M.check(bufnr)
 
         -- Allow chained request references: <req_name>.response...
         local is_chain = false
-        local req_prefix = v:match("^([%w_%-]+)%.response%.")
-        if req_prefix and named_requests[req_prefix] then
+        local req_prefix = v:match("^([%w_%-]+)%.response%.") or v:match("^([%w_%-]+)%.request%.")
+        if req_prefix then
           is_chain = true
         end
 
@@ -383,7 +456,8 @@ function M.setup_buffer(bufnr)
       end
       local timer = vim.uv.new_timer()
       debounce_timers[bufnr] = timer
-      timer:start(300, 0, vim.schedule_wrap(function()
+      local debounce_ms = (Config.get().validation or {}).debounce_ms or 180
+      timer:start(debounce_ms, 0, vim.schedule_wrap(function()
         if vim.api.nvim_buf_is_valid(bufnr) then
           M.check(bufnr)
         end

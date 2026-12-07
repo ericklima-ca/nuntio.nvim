@@ -467,6 +467,46 @@ describe("Modern UI and Chain View", function()
     View.close()
   end)
 
+  it("skips completion parsing for oversized responses and explains the limit", function()
+    local View = require("nuntio.ui.view")
+    local Filter = require("nuntio.ui.filter")
+    local Store = require("nuntio.store")
+    local response = {
+      id = "oversized_filter_completion",
+      method = "GET",
+      url = "https://api.com/large",
+      status = 200,
+      headers = { ["content-type"] = "application/json" },
+      body = string.rep(" ", 262145),
+      raw_headers = "HTTP/1.1 200 OK\n\n",
+    }
+    Store.add_response(response)
+    View.active_view = "body"
+    View.display(response)
+    Filter.open()
+    assert_nil(Filter.completion_tree, "large response is not parsed for completions")
+
+    local maps = vim.api.nvim_buf_get_keymap(Filter.filter_bufnr, "i")
+    for _, map in ipairs(maps) do
+      if map.lhs == "<C-Space>" then map.callback(); break end
+    end
+    local ns = vim.api.nvim_create_namespace("nuntio_filter_prompt")
+    local marks = vim.api.nvim_buf_get_extmarks(Filter.filter_bufnr, ns, 0, -1, { details = true })
+    local message = ""
+    for _, mark in ipairs(marks) do
+      for _, chunk in ipairs((mark[4] or {}).virt_text or {}) do
+        message = message .. chunk[1]
+      end
+    end
+    assert_true(message:find("response exceeds size limit", 1, true) ~= nil, message)
+
+    local normal_maps = vim.api.nvim_buf_get_keymap(Filter.filter_bufnr, "n")
+    for _, map in ipairs(normal_maps) do
+      if map.lhs == "<Esc>" then map.callback(); break end
+    end
+    View.close()
+  end)
+
   it("collects requests with rich metadata across buffer and workspace", function()
     local sample_doc = {
       "@baseUrl = https://api.test.com",
