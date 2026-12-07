@@ -65,24 +65,28 @@ local function plan_at_line(plans, lnum)
 end
 
 --- Run request at cursor or visual selection
-function M.run()
+---@param range? { [1]: integer, [2]: integer }
+function M.run(range)
   local bufnr = vim.api.nvim_get_current_buf()
   local buffer_dir = vim.fn.expand("%:p:h")
   if not buffer_dir or buffer_dir == "" then buffer_dir = vim.uv.cwd() end
 
   -- Check if visual mode
   local mode = vim.api.nvim_get_mode().mode
-  if mode == "v" or mode == "V" or mode == "\22" then
-    vim.api.nvim_input("<Esc>")
-    local start_pos = vim.fn.getpos("'<")
-    local end_pos = vim.fn.getpos("'>")
-    local start_lnum = start_pos[2]
-    local end_lnum = end_pos[2]
+  if range or mode == "v" or mode == "V" or mode == "\22" then
+    local start_lnum, end_lnum
+    if range then
+      start_lnum, end_lnum = range[1], range[2]
+    else
+      start_lnum = vim.fn.getpos("v")[2]
+      end_lnum = vim.api.nvim_win_get_cursor(0)[1]
+      vim.api.nvim_input("<Esc>")
+    end
     if start_lnum > end_lnum then
       start_lnum, end_lnum = end_lnum, start_lnum
     end
     local lines = vim.api.nvim_buf_get_lines(bufnr, start_lnum - 1, end_lnum, false)
-    local blocks, doc_vars = Document.parse_document(lines)
+    local blocks = Document.parse_document(lines)
     if #blocks == 0 then
       vim.notify("Nuntio: no valid request found in selection.", vim.log.levels.WARN)
       return
@@ -92,8 +96,11 @@ function M.run()
       b.start_line = b.start_line + start_lnum - 1
       b.end_line = b.end_line + start_lnum - 1
       b.icon_line = b.icon_line + start_lnum - 1
+      if b.heading_line then b.heading_line = b.heading_line + start_lnum - 1 end
+      if b.explicit_name_line then b.explicit_name_line = b.explicit_name_line + start_lnum - 1 end
     end
-    Runner.run_queue(blocks, doc_vars, bufnr, buffer_dir, nil)
+    local all_blocks, doc_vars, shared_block = parse_current(bufnr)
+    Runner.run_queue(blocks, doc_vars, bufnr, buffer_dir, shared_block, nil, all_blocks)
     return
   end
 
@@ -144,7 +151,28 @@ function M.replay()
     return
   end
 
-  Runner.run_block(last.block, last.doc_vars, last.bufnr, last.buffer_dir, last.shared_block, nil, last.all_blocks)
+  if not last.bufnr or not vim.api.nvim_buf_is_valid(last.bufnr) then
+    vim.notify("Nuntio: the source buffer for this request is no longer available to replay.", vim.log.levels.WARN)
+    return
+  end
+
+  local blocks, doc_vars, shared_block = parse_current(last.bufnr)
+  local request_line = last.block.start_line or 1
+  local current_block
+  for _, block in ipairs(blocks) do
+    if request_line >= block.start_line and request_line <= block.end_line then
+      current_block = block
+      break
+    end
+  end
+  if not current_block then
+    vim.notify("Nuntio: the original request no longer exists at its source location.", vim.log.levels.WARN)
+    return
+  end
+
+  local buffer_dir = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(last.bufnr), ":p:h")
+  if not buffer_dir or buffer_dir == "" then buffer_dir = vim.uv.cwd() end
+  Runner.run_block(current_block, doc_vars, last.bufnr, buffer_dir, shared_block, nil, blocks)
 end
 
 --- Open the selected response window without executing any HTTP request

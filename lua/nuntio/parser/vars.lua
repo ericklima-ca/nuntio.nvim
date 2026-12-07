@@ -26,12 +26,13 @@ end
 ---@param env_vars? table<string, any>
 ---@param custom_dynamic? table<string, fun():any>
 ---@param chain_ctx? NuntioChainContext
+---@param request_ctx? NuntioRequestContext
 ---@return string|nil
-function M.resolve_one(var_name, doc_vars, env_vars, custom_dynamic, chain_ctx)
+function M.resolve_one(var_name, doc_vars, env_vars, custom_dynamic, chain_ctx, request_ctx)
   var_name = vim.trim(var_name)
 
   -- 1. Request variable chaining: e.g. "auth.response.body.$.token"
-  local req_val = RequestVars.resolve(var_name, chain_ctx)
+  local req_val = RequestVars.resolve(var_name, chain_ctx, request_ctx)
   if req_val ~= nil then
     return req_val
   end
@@ -77,20 +78,47 @@ end
 ---@param custom_dynamic? table<string, fun():any>
 ---@param max_depth? number
 ---@param chain_ctx? NuntioChainContext
+---@param request_ctx? NuntioRequestContext
 ---@return string
-function M.interpolate(text, doc_vars, env_vars, custom_dynamic, max_depth, chain_ctx)
+function M.interpolate(text, doc_vars, env_vars, custom_dynamic, max_depth, chain_ctx, request_ctx)
   if not text or text == "" then return "" end
   max_depth = max_depth or 5
   local result = text
   local depth = 0
+  local errors, seen_errors = {}, {}
 
   while depth < max_depth do
     local had_replacement = false
     result = result:gsub("{{%s*(.-)%s*}}", function(var_name)
-      local val = M.resolve_one(var_name, doc_vars, env_vars, custom_dynamic, chain_ctx)
+      local val = M.resolve_one(var_name, doc_vars, env_vars, custom_dynamic, chain_ctx, request_ctx)
       if val ~= nil then
         had_replacement = true
         return val
+      end
+      local req_name, part = var_name:match("^([%w_%-]+)%.(response)%.")
+      if not req_name then
+        req_name, part = var_name:match("^([%w_%-]+)%.(request)%.")
+      end
+      if req_name then
+        local status = "undefined"
+        if chain_ctx then
+          status = chain_ctx.owns and chain_ctx.owns[req_name] and "unavailable" or "undefined"
+        elseif request_ctx and request_ctx.index then
+          status = require("nuntio.parser.request_index").resolve(request_ctx.index, req_name).status
+        end
+        if status == "resolved" then status = "unavailable" end
+        local key = status .. ":" .. var_name
+        if not seen_errors[key] then
+          seen_errors[key] = true
+          errors[#errors + 1] = {
+            kind = "request_reference",
+            status = status,
+            name = req_name,
+            part = part,
+            expression = var_name,
+            message = string.format("%s request reference '%s'", status == "ambiguous" and "Ambiguous" or "Undefined or unavailable", req_name),
+          }
+        end
       end
       -- Keep unresolved {{var}} intact
       return "{{" .. var_name .. "}}"
@@ -102,7 +130,7 @@ function M.interpolate(text, doc_vars, env_vars, custom_dynamic, max_depth, chai
     depth = depth + 1
   end
 
-  return result
+  return result, errors
 end
 
 return M

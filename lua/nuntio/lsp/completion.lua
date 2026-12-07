@@ -2,6 +2,7 @@ local Document = require("nuntio.parser.document")
 local Env = require("nuntio.env")
 local OpenApi = require("nuntio.openapi")
 local OpenApiSpec = require("nuntio.openapi.spec")
+local RequestIndex = require("nuntio.parser.request_index")
 local Sources = require("nuntio.lsp.sources")
 local Store = require("nuntio.store")
 
@@ -90,9 +91,12 @@ local function get_variable_completions(var_prefix, bufnr, lines)
 
   -- 4. Chained request response variables and metadata exports
   local blocks = Document.parse_document(lines)
-  for _, block in ipairs(blocks) do
-    local req_name = block.name or (block.metadata and block.metadata.name)
-    if req_name and req_name ~= "" and not block.is_shared then
+  local request_index = RequestIndex.build(blocks)
+  local request_names = vim.tbl_keys(request_index.names)
+  table.sort(request_names)
+  for _, req_name in ipairs(request_names) do
+    local resolution = RequestIndex.resolve(request_index, req_name)
+    if resolution.status == "resolved" then
       -- Base request response templates
       table.insert(items, make_completion_item(
         req_name .. ".response.body.$.",
@@ -116,7 +120,9 @@ local function get_variable_completions(var_prefix, bufnr, lines)
         req_name .. ".response.status"
       ))
     end
+  end
 
+  for _, block in ipairs(blocks) do
     -- Add metadata-declared variables (# @prompt, # @secret, # @env-json-key, # @env-header-key)
     if block.metadata then
       for _, meta_type in ipairs({ "prompt", "secret", "env-json-key", "env-header-key" }) do

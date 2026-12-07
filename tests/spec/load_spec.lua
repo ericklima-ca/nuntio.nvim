@@ -443,7 +443,7 @@ describe("Load: scenarios", function()
     assert_eq(RequestVars.resolve("login.response.headers.X-Session", ctx), "s7")
     assert_eq(RequestVars.resolve("login.request.url", ctx), "https://api.example.com/login")
     assert_nil(RequestVars.resolve("browse.response.body.$.id", ctx), "owned step not run yet: no fallback")
-    assert_eq(RequestVars.resolve("login.response.body.$.token"), "GLOBAL", "normal runs still use history")
+    assert_nil(RequestVars.resolve("login.response.body.$.token"), "normal chaining requires document context")
 
     local block = Document.parse_document({ "GET https://api.example.com/me?t={{login.response.body.$.token}}" })[1]
     local resolved = Request.resolve(block, {}, vim.uv.cwd(), nil, nil, { env = { vars = {}, default_headers = {} }, chain = ctx })

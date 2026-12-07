@@ -4,6 +4,67 @@ local Vars = require("nuntio.parser.vars")
 
 local M = {}
 
+local function append_errors(target, errors)
+  for _, err in ipairs(errors or {}) do
+    local found = false
+    for _, existing in ipairs(target) do
+      if existing.expression == err.expression then
+        found = true
+        break
+      end
+    end
+    if not found then target[#target + 1] = err end
+  end
+end
+
+local function unresolved_request_references(text)
+  local refs = {}
+  for expression in tostring(text or ""):gmatch("{{%s*(.-)%s*}}") do
+    local name, part = expression:match("^([%w_%-]+)%.(response)%.")
+    if not name then name, part = expression:match("^([%w_%-]+)%.(request)%.") end
+    if name then
+      refs[#refs + 1] = {
+        kind = "request_reference",
+        status = "unresolved",
+        name = name,
+        part = part,
+        expression = vim.trim(expression),
+        message = string.format("Unresolved request reference '%s'", name),
+      }
+    end
+  end
+  return refs
+end
+
+local function validate_interpolated_fields(url, headers, body, raw_body)
+  local errors = unresolved_request_references(url)
+  for key, value in pairs(headers or {}) do
+    append_errors(errors, unresolved_request_references(key))
+    append_errors(errors, unresolved_request_references(value))
+  end
+  if not raw_body then append_errors(errors, unresolved_request_references(body)) end
+  return errors
+end
+
+--- Final pre-transport guard. Ordinary unresolved templates are allowed; only
+--- request/response reference forms are rejected.
+---@param resolved NuntioResolvedRequest
+---@return boolean valid
+---@return table[] errors
+function M.validate_resolved(resolved)
+  if not resolved then
+    return false, { { kind = "request", status = "invalid", message = "Request resolution returned no request." } }
+  end
+  local errors = vim.deepcopy(resolved.validation_errors or {})
+  append_errors(errors, validate_interpolated_fields(
+    resolved.url,
+    resolved.headers,
+    resolved.validation_body or resolved.body,
+    resolved.raw_body
+  ))
+  return #errors == 0, errors
+end
+
 ---@class NuntioResolvedRequest
 ---@field name? string
 ---@field method string
@@ -26,6 +87,7 @@ local M = {}
 ---@field extra_env? table Extra variables layered over the environment, e.g. { data = row }
 ---@field dynamic? table<string, fun():any> Extra dynamic variables, e.g. ["$iteration"]
 ---@field chain? NuntioChainContext Per-virtual-user responses for {{name.response...}}
+---@field request_ctx? NuntioRequestContext Document-scoped semantic request index
 
 --- Resolve an NuntioBlock into a ready-to-execute request
 ---@param block NuntioBlock
@@ -48,6 +110,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   end
   local dynamic = opts.dynamic
   local chain = opts.chain
+  local interpolation_errors = {}
 
   -- Merge variables: doc_vars -> shared_vars -> block_vars
   local merged_vars = {}
@@ -62,9 +125,14 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   for k, v in pairs(block.variables or {}) do
     merged_vars[k] = v
   end
+  local function interpolate(text)
+    local value, errors = Vars.interpolate(text, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
+    append_errors(interpolation_errors, errors)
+    return value
+  end
 
   -- Interpolate URL
-  local resolved_url = Vars.interpolate(block.url, merged_vars, env_vars, dynamic, nil, chain)
+  local resolved_url = interpolate(block.url)
   -- Escape unencoded spaces in URL for curl compatibility
   resolved_url = resolved_url:gsub(" ", "%%20")
 
@@ -93,20 +161,23 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   -- Interpolate headers
   local resolved_headers = {}
   for k, v in pairs(raw_headers) do
-    local hk = Vars.interpolate(k, merged_vars, env_vars, dynamic, nil, chain)
-    local hv = Vars.interpolate(v, merged_vars, env_vars, dynamic, nil, chain)
+    local hk = interpolate(k)
+    local hv = interpolate(v)
     resolved_headers[hk] = hv
   end
 
   -- Resolve body
   local body_text = block.body or ""
   local is_binary_file = false
+  local raw_body = false
+  local raw_body_segments = {}
 
   if block.body_file and block.body_file ~= "" then
     local target_path = block.body_file
     local is_raw = false
     if target_path:sub(1, 1) == "@" then
       is_raw = true
+      raw_body = true
       target_path = Utils.trim(target_path:sub(2))
     end
     if not vim.fs.normalize(target_path):match("^/") then
@@ -119,7 +190,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
         body_text = file_content
         is_binary_file = true
       else
-        body_text = Vars.interpolate(file_content, merged_vars, env_vars, dynamic, nil, chain)
+        body_text = interpolate(file_content)
       end
     else
       vim.notify("nuntio: could not read body file: " .. target_path, vim.log.levels.WARN)
@@ -162,7 +233,11 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
           local inc_content = Utils.read_file(full_inc)
           if inc_content then
             if is_raw_inc ~= "@" then
-              inc_content = Vars.interpolate(inc_content, merged_vars, env_vars, dynamic, nil, chain)
+              inc_content = interpolate(inc_content)
+            else
+              local marker = "\0NUNTIO_RAW_" .. tostring(#raw_body_segments + 1) .. "\0"
+              raw_body_segments[#raw_body_segments + 1] = { marker = marker, content = inc_content }
+              inc_content = marker
             end
             table.insert(new_lines, inc_content)
           else
@@ -176,11 +251,22 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
     end
 
     if not is_binary_file then
-      body_text = Vars.interpolate(body_text, merged_vars, env_vars, dynamic, nil, chain)
+      body_text = interpolate(body_text)
     end
   end
 
+  local validation_body = body_text
   local resolved_body = body_text
+  for _, segment in ipairs(raw_body_segments) do
+    resolved_body = resolved_body:gsub(segment.marker, function() return segment.content end)
+  end
+  local validation_errors = vim.deepcopy(interpolation_errors)
+  append_errors(validation_errors, validate_interpolated_fields(
+    resolved_url,
+    resolved_headers,
+    validation_body,
+    raw_body
+  ))
 
   -- Auto-infer Content-Type if missing and body exists
   local has_content_type = false
@@ -209,7 +295,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   }
   for _, list in ipairs(assert_sources) do
     for _, expr in ipairs(list) do
-      table.insert(assertions, Vars.interpolate(expr, merged_vars, env_vars, dynamic, nil, chain))
+      table.insert(assertions, interpolate(expr))
     end
   end
 
@@ -220,6 +306,9 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
     http_version = block.http_version,
     headers = resolved_headers,
     body = resolved_body,
+    validation_body = validation_body,
+    raw_body = raw_body,
+    validation_errors = validation_errors,
     metadata = block.metadata or {},
     assertions = assertions,
     redirect = block.redirect,

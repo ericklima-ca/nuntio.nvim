@@ -1,5 +1,6 @@
 local Format = require("nuntio.ui.format")
 local Utils = require("nuntio.utils")
+local RequestIndex = require("nuntio.parser.request_index")
 
 local M = {}
 
@@ -17,6 +18,8 @@ local M = {}
 ---@field url? string Final resolved URL (populated at execution time)
 ---@field sanitized_url? string Sanitized final URL for safe display
 ---@field fingerprint string Content fingerprint (method + raw url + sorted headers + raw body/file)
+---@field semantic_fingerprint? string Content and block-local variable identity for dependency lookup
+---@field semantic_conflicting? boolean Effective name was ambiguous at execution time
 ---@field ordinal integer 1-based index among runnable blocks in source
 ---@field same_fp_index integer 1-based occurrence index among identical (name, fingerprint) blocks
 ---@field same_name_count integer Number of blocks sharing explicit_name (or heading) in source
@@ -88,14 +91,29 @@ function M.fingerprint(block)
   return vim.fn.sha256(payload):sub(1, 16)
 end
 
+local function semantic_fingerprint(block, fingerprint)
+  local vars = {}
+  for key, value in pairs(block.variables or {}) do
+    vars[#vars + 1] = { key = tostring(key), value = tostring(value) }
+  end
+  table.sort(vars, function(a, b) return a.key < b.key end)
+  return vim.fn.sha256(vim.json.encode({ fingerprint, vars }))
+end
+
 --- Build a NuntioRequestRef for `block` within `bufnr` and its sibling `all_blocks`.
 ---@param block NuntioBlock
 ---@param bufnr? integer
 ---@param all_blocks? NuntioBlock[]
 ---@param resolved_url? string
+---@param source_context? { source_key: string, filepath: string, rel_path: string }
 ---@return NuntioRequestRef
-function M.from_block(block, bufnr, all_blocks, resolved_url)
-  local source_key, filepath, rel_path = M.source_for_buffer(bufnr)
+function M.from_block(block, bufnr, all_blocks, resolved_url, source_context)
+  local source_key, filepath, rel_path
+  if source_context then
+    source_key, filepath, rel_path = source_context.source_key, source_context.filepath, source_context.rel_path
+  else
+    source_key, filepath, rel_path = M.source_for_buffer(bufnr)
+  end
   local fp = M.fingerprint(block)
 
   local ordinal = 1
@@ -104,6 +122,11 @@ function M.from_block(block, bufnr, all_blocks, resolved_url)
   local explicit = block.explicit_name
   local heading = block.heading
   local effective_name = block.name
+  local conflicting = false
+  if all_blocks and effective_name and effective_name ~= "" then
+    local index = RequestIndex.build(all_blocks)
+    conflicting = RequestIndex.resolve(index, effective_name).status == "ambiguous"
+  end
 
   if all_blocks and #all_blocks > 0 then
     local seen_fp = 0
@@ -156,6 +179,8 @@ function M.from_block(block, bufnr, all_blocks, resolved_url)
     url = final_url,
     sanitized_url = Format.sanitize_url(final_url),
     fingerprint = fp,
+    semantic_fingerprint = semantic_fingerprint(block, fp),
+    semantic_conflicting = conflicting,
     ordinal = ordinal,
     same_fp_index = same_fp_index,
     same_name_count = same_name_count,
@@ -175,6 +200,7 @@ function M.same_source(a, b)
   if a.source_key == b.source_key then
     return true
   end
+
   -- If an earlier execution happened while buffer was unsaved ("buf:<nr>") and
   -- the same buffer is still open with a filepath now, match by bufnr.
   if a.bufnr and b.bufnr and a.bufnr == b.bufnr and a.bufnr > 0 then
@@ -183,6 +209,52 @@ function M.same_source(a, b)
     end
   end
   return false
+end
+
+--- Compare stable declaration identity for semantic response lookups.
+--- Unlike historical navigation, this never falls back to names, content alone,
+--- or overlapping line ranges.
+---@param target NuntioRequestRef
+---@param previous NuntioRequestRef
+---@return boolean
+function M.same_semantic_identity(target, previous)
+  return target ~= nil
+    and previous ~= nil
+    and M.same_source(target, previous)
+    and target.start_line == previous.start_line
+    and not target.semantic_conflicting
+    and not previous.semantic_conflicting
+    and target.semantic_fingerprint ~= nil
+    and target.semantic_fingerprint == previous.semantic_fingerprint
+    and (target.name or "") == (previous.name or "")
+    and (target.explicit_name or "") == (previous.explicit_name or "")
+    and ((target.explicit_name or "") ~= "" or (target.heading or "") == (previous.heading or ""))
+end
+
+--- Resolve only executions of the exact current declaration. Repeated executions
+--- share this identity and intentionally return the newest response.
+---@param target NuntioRequestRef
+---@param history NuntioStoredResponse[]
+---@return NuntioStoredResponse|nil resp
+---@return { status: "matched"|"none"|"ambiguous", candidates?: NuntioStoredResponse[] }
+function M.match_semantic_history(target, history)
+  local matches = {}
+  for i = #(history or {}), 1, -1 do
+    local response = history[i]
+    if response.request_ref and M.same_semantic_identity(target, response.request_ref) then
+      table.insert(matches, response)
+    end
+  end
+
+  if #matches == 0 then return nil, { status = "none" } end
+
+  local identity = matches[1].request_ref
+  for _, response in ipairs(matches) do
+    if not M.same_semantic_identity(identity, response.request_ref) then
+      return nil, { status = "ambiguous", candidates = matches }
+    end
+  end
+  return matches[1], { status = "matched" }
 end
 
 --- Check if two line ranges overlap.

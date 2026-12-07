@@ -6,6 +6,7 @@ local Inlay = require("nuntio.ui.inlay")
 local Processors = require("nuntio.processors")
 local Request = require("nuntio.request")
 local RequestId = require("nuntio.request_id")
+local RequestIndex = require("nuntio.parser.request_index")
 local RequestVars = require("nuntio.parser.request_vars")
 local Session = require("nuntio.ui.session")
 local Store = require("nuntio.store")
@@ -68,18 +69,49 @@ end
 ---@param on_complete? fun(success: boolean, resp: NuntioStoredResponse|nil)
 ---@param all_blocks? NuntioBlock[]
 ---@param chain_ctx? table
-function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_complete, all_blocks, chain_ctx)
+function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_complete, all_blocks, chain_ctx, request_ctx)
   if block.is_shared and block.url == "" then
     if on_complete then on_complete(true, nil) end
     return
   end
 
-  -- Check and resolve unexecuted dependencies if all_blocks provided
-  if all_blocks and Config.get().auto_run_dependencies ~= false then
-    local prereqs, err = RequestVars.resolve_dependency_order(block, all_blocks, buffer_dir)
+  all_blocks = all_blocks or { block }
+  local source_key, source_filepath, source_rel_path = RequestId.source_for_buffer(bufnr)
+  local source_context = {
+    source_key = source_key,
+    filepath = source_filepath,
+    rel_path = source_rel_path,
+  }
+  request_ctx = request_ctx or {
+    index = RequestIndex.build(all_blocks, source_key),
+    all_blocks = all_blocks,
+    bufnr = bufnr,
+    source = source_context,
+  }
+  request_ctx.source = request_ctx.source or source_context
+
+  -- Validate the complete graph before any prerequisite or target HTTP call.
+  if not (chain_ctx and (chain_ctx.is_prereq or chain_ctx.skip_dependency_validation)) then
+    local env_vars = Env.resolve(buffer_dir, bufnr)
+    local variable_context = {
+      doc_vars = doc_vars,
+      env_vars = env_vars,
+      globals = Store.globals,
+      shared_block = shared_block,
+    }
+    local prereqs, err = RequestVars.resolve_dependency_order(
+      block,
+      all_blocks,
+      buffer_dir,
+      request_ctx,
+      shared_block,
+      variable_context
+    )
     if err then
-      vim.notify("Nuntio: " .. err, vim.log.levels.WARN)
-    elseif prereqs and #prereqs > 0 then
+      vim.notify("Nuntio: Cannot execute request. " .. err, vim.log.levels.ERROR)
+      if on_complete then on_complete(false, nil) end
+      return
+    elseif prereqs and #prereqs > 0 and Config.get().auto_run_dependencies ~= false then
       local chain_id = "ch_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
       local total_steps = #prereqs + 1
       local chain_steps = {}
@@ -98,7 +130,8 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
             total = total_steps,
             steps = chain_steps,
           }
-          M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_complete, nil, target_chain_ctx)
+          target_chain_ctx.skip_dependency_validation = true
+          M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_complete, all_blocks, target_chain_ctx, request_ctx)
           return
         end
 
@@ -124,7 +157,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
             local refs = RequestVars.get_block_variable_references(block, all_blocks, buffer_dir)
             local expr_list = refs[p_block.name] or {}
             for _, expr in ipairs(expr_list) do
-              local val = RequestVars.resolve(expr)
+              local val = RequestVars.resolve(expr, nil, request_ctx)
               if val == nil then
                 val = Store.get_global(expr)
               end
@@ -157,26 +190,51 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
           end
 
           run_prereq_step(idx + 1)
-        end, nil, p_chain_ctx)
+        end, all_blocks, p_chain_ctx, request_ctx)
       end
 
       run_prereq_step(1)
       return
-    end
-  elseif Config.get().auto_run_dependencies == false then
-    local deps = RequestVars.get_block_dependencies(block, buffer_dir)
-    for _, d in ipairs(deps) do
-      if not Store.get_by_name(d) and not Store.get_request_by_name(d) then
-        vim.notify(string.format("Nuntio: warning: referenced request '%s' has not been executed yet.", d), vim.log.levels.WARN)
+    elseif Config.get().auto_run_dependencies == false then
+      local required = {}
+      for _, reference in ipairs(RequestVars.get_request_references(block, buffer_dir, shared_block)) do
+        required[reference.name] = true
+      end
+      for _, dependency in ipairs(RequestVars.get_block_dependencies(block, all_blocks, buffer_dir)) do
+        required[dependency] = required[dependency] or false
+      end
+      for dependency, is_request_ref in pairs(required) do
+        local available = Store.get_by_name(dependency, request_ctx) ~= nil
+        if not is_request_ref then available = available or Store.get_global(dependency) ~= nil end
+        if not available then
+          vim.notify(string.format("Nuntio: Cannot execute request. Referenced request or variable '%s' has not been executed yet.", dependency), vim.log.levels.ERROR)
+          if on_complete then on_complete(false, nil) end
+          return
+        end
       end
     end
   end
 
   handle_prompts(block)
 
-  local resolved = Request.resolve(block, doc_vars, buffer_dir, bufnr, shared_block)
+  local resolved = Request.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, {
+    chain = chain_ctx and chain_ctx.owns and chain_ctx or nil,
+    request_ctx = request_ctx,
+  })
+  local valid, validation_errors = Request.validate_resolved(resolved)
+  if not valid then
+    local details = {}
+    for _, validation_error in ipairs(validation_errors) do
+      details[#details + 1] = validation_error.message or "Unresolved request reference"
+    end
+    local message = table.concat(details, "; ")
+    Inlay.set_error(bufnr, resolve_status_line(bufnr, block, resolved.icon_line), message)
+    vim.notify("Nuntio: Cannot execute request. " .. message, vim.log.levels.ERROR)
+    if on_complete then on_complete(false, nil) end
+    return
+  end
   local status_line = resolve_status_line(bufnr, block, resolved.icon_line)
-  local request_ref = RequestId.from_block(block, bufnr, all_blocks, resolved.url)
+  local request_ref = RequestId.from_block(block, bufnr, all_blocks, resolved.url, request_ctx.source)
 
   -- Set loading inlay indicator
   Inlay.set_loading(bufnr, status_line)
@@ -251,7 +309,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
         local refs = RequestVars.get_block_variable_references(block, all_blocks, buffer_dir)
         for _, expr_list in pairs(refs) do
           for _, expr in ipairs(expr_list) do
-            local val = RequestVars.resolve(expr)
+            local val = RequestVars.resolve(expr, nil, request_ctx)
             if val == nil then
               val = Store.get_global(expr)
             end
@@ -288,11 +346,11 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       local total_injected = {}
 
       for dep_name, expr_list in pairs(refs) do
-        local up_resp = Store.get_by_name(dep_name)
+        local up_resp = Store.get_by_name(dep_name, request_ctx)
         if up_resp then
           local exported = {}
           for _, expr in ipairs(expr_list) do
-            local val = RequestVars.resolve(expr)
+            local val = RequestVars.resolve(expr, nil, request_ctx)
             if val == nil then
               val = Store.get_global(expr)
             end
@@ -345,7 +403,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
 
         -- Also link chain to upstream responses in Store
         for dep_name, _ in pairs(refs) do
-          local up_resp = Store.get_by_name(dep_name)
+          local up_resp = Store.get_by_name(dep_name, request_ctx)
           if up_resp then
             up_resp.chain = stored.chain
           end
@@ -379,7 +437,8 @@ end
 ---@param buffer_dir string
 ---@param shared_block? NuntioBlock
 ---@param on_finished? fun(results?: table[])
-function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finished)
+---@param all_blocks? NuntioBlock[] Full semantic document, defaults to queue
+function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finished, all_blocks)
   local idx = 1
   local results = {}
 
@@ -434,7 +493,7 @@ function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finish
         return
       end
       vim.schedule(step)
-    end, queue)
+    end, all_blocks or queue)
   end
 
   step()

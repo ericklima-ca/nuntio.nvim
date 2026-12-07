@@ -41,6 +41,7 @@ function M.create_server()
             resolveProvider = false,
           },
           hoverProvider = true,
+          definitionProvider = true,
           documentSymbolProvider = true,
           codeActionProvider = true,
           documentFormattingProvider = true,
@@ -74,6 +75,14 @@ function M.create_server()
       local lnum = params.position and params.position.line or 0
       local col = params.position and params.position.character or 0
       return Hover.get_hover(bufnr, lnum, col)
+    end,
+
+    ["textDocument/definition"] = function(params)
+      local uri = params.textDocument and params.textDocument.uri
+      local bufnr = resolve_bufnr(uri)
+      local lnum = params.position and params.position.line or 0
+      local col = params.position and params.position.character or 0
+      return CodeActions.get_definitions(bufnr, lnum, col)
     end,
 
     ["textDocument/documentSymbol"] = function(params)

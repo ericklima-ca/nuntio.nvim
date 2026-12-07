@@ -1,4 +1,5 @@
 local M = {}
+local RequestIndex = require("nuntio.parser.request_index")
 
 ---@class NuntioThink
 ---@field min integer Milliseconds
@@ -83,24 +84,11 @@ function M.parse_header(value)
   return header
 end
 
---- Index request blocks by name
----@param blocks NuntioBlock[]
----@return table<string, NuntioBlock>
-local function index_by_name(blocks)
-  local by_name = {}
-  for _, b in ipairs(blocks) do
-    if b.name and b.name ~= "" and not b.is_shared then
-      by_name[b.name] = b
-    end
-  end
-  return by_name
-end
-
 --- Build one scenario from its plan block
 ---@param plan NuntioBlock
----@param by_name table<string, NuntioBlock>
+---@param request_index table
 ---@return NuntioScenario|nil scenario, string|nil err
-local function build_scenario(plan, by_name)
+local function build_scenario(plan, request_index)
   local header, err = M.parse_header(plan.metadata["scenario"][1])
   if not header then return nil, err end
 
@@ -112,10 +100,17 @@ local function build_scenario(plan, by_name)
 
   local steps = {}
   for _, name in ipairs(step_names) do
-    local block = by_name[name]
-    if not block then
+    local resolution = RequestIndex.resolve(request_index, name)
+    if resolution.status == "undefined" then
       return nil, string.format("scenario '%s': unknown request '%s' (name it with # @name %s)", header.name, name, name)
+    elseif resolution.status == "ambiguous" then
+      local lines = {}
+      for _, candidate in ipairs(resolution.candidates) do
+        table.insert(lines, tostring(candidate.line))
+      end
+      return nil, string.format("scenario '%s': ambiguous request '%s' declared at lines %s", header.name, name, table.concat(lines, " and "))
     end
+    local block = resolution.declaration.block
     table.insert(steps, block)
   end
 
@@ -136,11 +131,11 @@ end
 ---@param plans NuntioBlock[] All plan blocks in the document
 ---@return NuntioPlan|nil plan, string|nil err
 function M.build(plan, blocks, plans)
-  local by_name = index_by_name(blocks)
+  local request_index = RequestIndex.build(blocks)
   local scenarios = {}
 
   if plan.metadata["scenario"] then
-    local sc, err = build_scenario(plan, by_name)
+    local sc, err = build_scenario(plan, request_index)
     if not sc then return nil, err end
     table.insert(scenarios, sc)
   else
@@ -159,7 +154,7 @@ function M.build(plan, blocks, plans)
       if not available[name] then
         return nil, string.format("# @load-mix: unknown scenario '%s'", name)
       end
-      local sc, err = build_scenario(available[name], by_name)
+      local sc, err = build_scenario(available[name], request_index)
       if not sc then return nil, err end
       table.insert(scenarios, sc)
     end
@@ -168,8 +163,12 @@ function M.build(plan, blocks, plans)
   local owns, max_steps, total_weight = {}, 0, 0
   local labels = {}
   for _, sc in ipairs(scenarios) do
-    for _, name in ipairs(sc.step_names) do
+    for i, name in ipairs(sc.step_names) do
       owns[name] = true
+      local block = sc.steps[i]
+      for _, alias in ipairs({ block.explicit_name or "", block.heading or "", block.name or "" }) do
+        if alias ~= "" then owns[alias] = true end
+      end
     end
     max_steps = math.max(max_steps, #sc.steps)
     total_weight = total_weight + sc.weight
@@ -215,11 +214,15 @@ end
 ---@param block NuntioBlock
 ---@return NuntioPlan
 function M.single(block)
+  local owns = {}
+  for _, name in ipairs({ block.name or "", block.explicit_name or "", block.heading or "" }) do
+    if name ~= "" then owns[name] = true end
+  end
   return {
     kind = "single",
     title = string.format("%s %s", block.method or "GET", block.url),
     scenarios = { { name = block.name or "request", weight = 1, step_names = { block.name or "request" }, steps = { block } } },
-    owns = {},
+    owns = owns,
     max_steps = 1,
     total_weight = 1,
   }
