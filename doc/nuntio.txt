@@ -426,8 +426,15 @@ HEADER & QUERY COMPLETION:                         *nuntio-lsp-header-values*
 - Query parameter names (after `?` / `&`) and values (after `name=`) from
   request URLs in the workspace and URLs sent from it during this session,
   merged with OpenAPI parameters and enums when a spec is active.
-- Values are only offered from requests targeting the same API origin
-  (`https://host[:port]` or the same leading `{{baseUrl}}` variable).
+- Values are only offered from requests targeting the same concrete API
+  origin (`scheme://host[:port]`). A leading `{{baseUrl}}` is resolved in its
+  own document and environment (block and document variables, globals, then
+  the active environment), so files whose `{{BASE}}` points at different
+  hosts never share values. If an origin cannot be resolved, no values are
+  reused.
+- Query parameter names are matched and inserted exactly as written: case is
+  preserved and percent-encoding is kept (`category%26type` is never turned
+  into `category&type`); the decoded form is shown only in the item detail.
 - Values of sensitive names (percent-encoded names included) are offered only
   when they consist entirely of valid templates, such as `Bearer {{token}}`;
   mixed values like `session=abc; tenant={{t}}`, JWTs and resolved values of
@@ -435,6 +442,10 @@ HEADER & QUERY COMPLETION:                         *nuntio-lsp-header-values*
 - Completing inside an existing value, name or path replaces the whole token
   under the cursor (header values up to a `;` parameter, query values up to
   the next `&`), so no stale suffix is left behind.
+- List-valued headers (`Accept`, `Accept-Encoding`, `Accept-Language`,
+  `Cache-Control`, `Prefer`, ...) complete only the member under the cursor,
+  keep its parameters (`;q=0.8`) and the other members, and offer only
+  members that are not already listed.
 
 POSITION ENCODING:
 The server negotiates UTF-8 positions with Nuntio's own client and falls back

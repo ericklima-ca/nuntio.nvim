@@ -263,6 +263,28 @@ M.header_values = {
   },
 }
 
+--- Headers whose value is a comma-separated list (RFC 9110 §5.6.1); completion
+--- replaces only the list member under the cursor.
+M.list_headers = {
+  ["accept"] = true,
+  ["accept-charset"] = true,
+  ["accept-encoding"] = true,
+  ["accept-language"] = true,
+  ["cache-control"] = true,
+  ["connection"] = true,
+  ["content-encoding"] = true,
+  ["if-match"] = true,
+  ["if-none-match"] = true,
+  ["pragma"] = true,
+  ["prefer"] = true,
+  ["te"] = true,
+  ["transfer-encoding"] = true,
+  ["upgrade"] = true,
+  ["via"] = true,
+  ["x-forwarded-for"] = true,
+  ["access-control-request-headers"] = true,
+}
+
 --- Headers that may appear at most once in a request (RFC 9110 / 9112).
 --- Repeating them is either invalid or yields server-specific behavior.
 M.singleton_headers = {

@@ -90,6 +90,43 @@ local function block_context(lines, lnum)
   return ctx
 end
 
+--- Percent-encode characters that would change query structure in a
+--- parameter name taken from a decoded source (OpenAPI): `&`, `=`, `#`, `?`,
+--- `+`, `%` and whitespace. Names learned from URLs are inserted as written.
+---@param name string
+---@return string
+local function encode_query_name(name)
+  return (name:gsub("[&=#?+%%%s]", function(ch) return string.format("%%%02X", ch:byte()) end))
+end
+
+--- Replacement range of the active member of a comma-separated header value:
+--- from after the previous `,` to before the next `,` or `;` (parameters such
+--- as `;q=0.9` belong to the member and are kept).
+---@param line string
+---@param value_start integer 0-based column where the header value begins
+---@param col integer 0-based cursor column
+---@return integer start, integer finish, string[] others Other members (lowercase, without parameters)
+local function list_member_range(line, value_start, col)
+  local before = line:sub(value_start + 1, col)
+  local last_comma = before:match("^.*(),")
+  local start = last_comma and (value_start + last_comma) or value_start
+  while start < col and line:sub(start + 1, start + 1):match("%s") do start = start + 1 end
+  local finish = ResponseCompletion.token_end(line, col, "[^,;]")
+  while finish > col and line:sub(finish, finish):match("%s") do finish = finish - 1 end
+  local others = {}
+  local value = line:sub(value_start + 1)
+  local pos = value_start
+  for member in (value .. ","):gmatch("([^,]*),") do
+    local m_start, m_end = pos, pos + #member
+    if m_end < start or m_start > finish then
+      local bare = vim.trim((member:gsub(";.*$", ""))):lower()
+      if bare ~= "" then others[#others + 1] = bare end
+    end
+    pos = m_end + 1
+  end
+  return start, finish, others
+end
+
 --- Header names already present in the request block containing `lnum`.
 local function block_header_names(lines, lnum)
   local present = {}
@@ -313,23 +350,50 @@ function M.get_completions(bufnr, lnum, col)
   end
   local in_headers, in_body, is_method_line = ctx.in_headers, ctx.in_body, ctx.is_method_line
   local req_method, req_url = ctx.method, ctx.url
+  local origin_cache
+  local function current_origin()
+    if origin_cache == nil then origin_cache = UsageIndex.current_origin(bufnr, lines, lnum) or false end
+    return origin_cache or nil
+  end
 
   -- 5. Header value context: `Name: <value>`
   local header_name, header_val_prefix = prefix:match("^%s*([%w_%-]+)%s*:%s*(.*)$")
   if header_name and not is_method_line and not in_body then
     local h_lower = header_name:lower()
     local value_start = #prefix - #header_val_prefix
-    -- Replace the whole value under the cursor, up to a `;` parameter or the end
-    -- of the line, so completing inside `applica|tion/xml` leaves no stale suffix
-    local value_end = ResponseCompletion.token_end(line, col, "[^;]")
-    while value_end > col and line:sub(value_end, value_end):match("%s") do value_end = value_end - 1 end
+    local value_end
+    local present = {} -- other members of a list-valued header
+    local is_list = Sources.list_headers[h_lower] == true
+    if is_list then
+      -- `Accept: application/json, text/ht|ml` completes only the active member
+      local others
+      value_start, value_end, others = list_member_range(line, value_start, col)
+      for _, m in ipairs(others) do present[m] = true end
+    else
+      -- Replace the whole value under the cursor, up to a `;` parameter or the
+      -- end of the line, so `applica|tion/xml` leaves no stale suffix
+      value_end = ResponseCompletion.token_end(line, col, "[^;]")
+      while value_end > col and line:sub(value_end, value_end):match("%s") do value_end = value_end - 1 end
+    end
+    local has_others = next(present) ~= nil
     local seen_values = {}
-    local function add_value(label, detail, doc, sort_group)
+    local function add_one(label, detail, doc, sort_group)
       if seen_values[label] then return end
       seen_values[label] = true
       table.insert(items, make_edit_item(
         label, Sources.kinds.EnumMember, detail, doc, label, lnum, value_start, value_end,
         sort_group .. string.format("%03d", #items)))
+    end
+    local function add_value(label, detail, doc, sort_group)
+      if not (is_list and has_others) then
+        return add_one(label, detail, doc, sort_group)
+      end
+      -- Other members exist: offer individual members not already listed
+      for member in label:gmatch("[^,]+") do
+        member = vim.trim(member)
+        local bare = vim.trim((member:gsub(";.*$", ""))):lower()
+        if member ~= "" and not present[bare] then add_one(member, detail, doc, sort_group) end
+      end
     end
 
     if h_lower == "content-type" or h_lower == "accept" then
@@ -351,7 +415,7 @@ function M.get_completions(bufnr, lnum, col)
 
     -- Values already used for this header in the document, other open .http buffers
     if in_headers then
-      local used = UsageIndex.headers(bufnr, lines, UsageIndex.origin_of(req_url))[UsageIndex.key(header_name)]
+      local used = UsageIndex.headers(bufnr, lines, current_origin())[UsageIndex.header_key(header_name)]
       if used then
         for _, value in ipairs(used.value_order) do
           if value ~= header_val_prefix then
@@ -429,7 +493,7 @@ function M.get_completions(bufnr, lnum, col)
     local value_name, value_partial = url_prefix:match("[?&]([^&=?#]+)=([^&#]*)$")
     local name_partial = not value_name and url_prefix:match("[?&]([^&=?#]*)$") or nil
     if value_name or name_partial then
-      local usage = UsageIndex.query_params(bufnr, lines, UsageIndex.origin_of(req_url))
+      local usage = UsageIndex.query_params(bufnr, lines, current_origin())
       if value_name then
         local start_col = col - #value_partial
         -- The value runs until the next `&`, `#` or whitespace
@@ -447,7 +511,7 @@ function M.get_completions(bufnr, lnum, col)
             end
           end
         end
-        local entry = usage[UsageIndex.key(value_name)]
+        local entry = usage[UsageIndex.query_key(value_name)]
         if entry then
           for _, v in ipairs(entry.value_order) do
             if not seen[v] and v ~= value_partial then
@@ -465,17 +529,18 @@ function M.get_completions(bufnr, lnum, col)
       local has_value = line:sub(end_col + 1, end_col + 1) == "="
       local seen = {}
       for _, item in ipairs(items) do
-        seen[UsageIndex.key(item.label)] = true
-        -- OpenAPI names (inserted above) get the same full-token replacement
+        -- OpenAPI names (inserted above) are decoded: encode them for the URL
+        local raw = encode_query_name(item.label)
+        seen[UsageIndex.query_key(raw)] = true
         item.textEdit = {
-          newText = has_value and item.label or (item.label .. "="),
+          newText = has_value and raw or (raw .. "="),
           range = { start = { line = lnum, character = start_col }, ["end"] = { line = lnum, character = end_col } },
         }
         item.insertText = nil
-        item.filterText = item.label
+        item.filterText = raw
       end
       local typed_here = {}
-      for _, pair in ipairs(UsageIndex.query_pairs(url_prefix)) do typed_here[UsageIndex.key(pair.name)] = true end
+      for _, pair in ipairs(UsageIndex.query_pairs(url_prefix)) do typed_here[UsageIndex.query_key(pair.name)] = true end
       local names = vim.tbl_keys(usage)
       table.sort(names, function(a, b)
         if usage[a].count ~= usage[b].count then return usage[a].count > usage[b].count end
@@ -483,9 +548,13 @@ function M.get_completions(bufnr, lnum, col)
       end)
       for _, key in ipairs(names) do
         local entry = usage[key]
-        if not seen[key] and (not typed_here[key] or key == UsageIndex.key(name_partial)) then
+        if not seen[key] and (not typed_here[key] or key == UsageIndex.query_key(name_partial)) then
           seen[key] = true
-          table.insert(items, make_edit_item(entry.name, Sources.kinds.Field, "Query param · used in " .. UsageIndex.describe_origin(entry.origins), nil, has_value and entry.name or (entry.name .. "="), lnum, start_col, end_col, "1" .. string.format("%03d", #items)))
+          -- Label and insertion keep the name exactly as written in the URL
+          -- (`category%26type` stays encoded); the decoded form is only shown
+          local detail = "Query param · used in " .. UsageIndex.describe_origin(entry.origins)
+          if entry.decoded ~= entry.name then detail = detail .. " · decoded: " .. entry.decoded end
+          table.insert(items, make_edit_item(entry.name, Sources.kinds.Field, detail, nil, has_value and entry.name or (entry.name .. "="), lnum, start_col, end_col, "1" .. string.format("%03d", #items)))
         end
       end
       return { isIncomplete = false, items = items }
@@ -592,7 +661,7 @@ function M.get_completions(bufnr, lnum, col)
       end
     end
     -- Custom headers discovered in this document and other open .http buffers
-    for key, entry in pairs(UsageIndex.headers(bufnr, lines, UsageIndex.origin_of(req_url))) do
+    for key, entry in pairs(UsageIndex.headers(bufnr, lines, current_origin())) do
       if not seen_h[key] then
         seen_h[key] = true
         local examples = {}

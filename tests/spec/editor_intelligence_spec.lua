@@ -525,10 +525,14 @@ describe("Editor intelligence: workspace and origin scoping", function()
     assert_nil(items["west"], "other workspace")
   end)
 
-  it("derives origins from hosts and base-URL variables", function()
+  it("derives concrete origins only", function()
     assert_equal(UsageIndex.origin_of("https://API.a.test:8443/x?y=1"), "https://api.a.test:8443")
-    assert_equal(UsageIndex.origin_of("{{ baseUrl }}/products"), "{{baseUrl}}")
+    assert_nil(UsageIndex.origin_of("{{ baseUrl }}/products"), "a variable name is not an origin")
+    assert_nil(UsageIndex.origin_of("https://{{host}}/x"), "templated authority")
     assert_nil(UsageIndex.origin_of("/relative"))
+    local lookup = function(name) return ({ BASE = "{{HOST}}/v1", HOST = "https://Api.Test" })[name] end
+    assert_equal(UsageIndex.resolve_origin("{{BASE}}/products", lookup), "https://api.test")
+    assert_nil(UsageIndex.resolve_origin("{{MISSING}}/products", lookup))
   end)
 
   for _, b in ipairs({ current, sibling, foreign }) do vim.api.nvim_buf_delete(b, { force = true }) end
@@ -819,4 +823,145 @@ describe("Editor intelligence: LSP position encoding", function()
     stop(client)
     vim.api.nvim_buf_delete(buf, { force = true })
   end)
+end)
+
+describe("Editor intelligence: base-URL variables resolve per document", function()
+  local root = vim.fn.tempname()
+  vim.fn.mkdir(root .. "/.git", "p")
+  local function named_buf(path, lines)
+    local buf = new_buf(lines)
+    vim.api.nvim_buf_set_name(buf, path)
+    return buf
+  end
+
+  local dev = named_buf(root .. "/development.http", {
+    "@BASE = https://dev.example.com",
+    "",
+    "### Products",
+    "GET {{BASE}}/products?channel=dev-channel",
+    "X-Tenant: development-tenant",
+    "",
+  })
+  local staging = named_buf(root .. "/staging.http", {
+    "@BASE = https://prod.example.com/api",
+    "",
+    "### Products",
+    "GET {{BASE}}/products?channel=prod-channel",
+    "X-Tenant: production-tenant-shared",
+    "",
+  })
+  local prod = named_buf(root .. "/production.http", {
+    "@BASE = https://prod.example.com",
+    "",
+    "### Products",
+    "GET {{BASE}}/products?channel=",
+    "X-Tenant: ",
+    "",
+  })
+
+  it("never shares values between different hosts behind the same variable name", function()
+    local items = complete(prod, 4)
+    assert_nil(items["development-tenant"], "dev values must not reach production")
+    assert_not_nil(items["production-tenant-shared"], "same resolved host shares values")
+    items = complete(prod, 3)
+    assert_nil(items["dev-channel"])
+    assert_not_nil(items["prod-channel"])
+  end)
+
+  it("does not reuse values when the origin cannot be resolved", function()
+    local unresolved = named_buf(root .. "/unresolved.http", {
+      "### Products",
+      "GET {{UNKNOWN_BASE}}/products?channel=",
+      "X-Tenant: ",
+      "",
+    })
+    local items = complete(unresolved, 2)
+    assert_nil(items["development-tenant"])
+    assert_nil(items["production-tenant-shared"])
+    items = complete(unresolved, 1)
+    assert_nil(items["dev-channel"])
+    assert_nil(items["prod-channel"])
+    vim.api.nvim_buf_delete(unresolved, { force = true })
+  end)
+
+  for _, b in ipairs({ dev, staging, prod }) do vim.api.nvim_buf_delete(b, { force = true }) end
+  vim.fn.delete(root, "rf")
+end)
+
+describe("Editor intelligence: query names keep their URL encoding", function()
+  local buf = new_buf({
+    "### Search",
+    "GET https://api.test/search?category%26type=book&Page=2&page=3",
+    "",
+    "### Edit",
+    "GET https://api.test/search?",
+    "",
+  })
+
+  it("inserts encoded names verbatim and shows the decoded form", function()
+    set_line(buf, 4, "GET https://api.test/search?cat")
+    local _, list = complete(buf, 4)
+    local item
+    for _, it_ in ipairs(list) do if it_.label == "category%26type" then item = it_ end end
+    assert_not_nil(item, "label keeps the encoding")
+    assert_equal(item.textEdit.newText, "category%26type=")
+    assert_true(item.detail:find("decoded: category&type", 1, true) ~= nil)
+    assert_equal(accept(buf, 4, nil, "category%26type"), "GET https://api.test/search?category%26type=")
+  end)
+
+  it("keeps case-distinct names and their values apart", function()
+    set_line(buf, 4, "GET https://api.test/search?")
+    local items = complete(buf, 4)
+    assert_not_nil(items["Page"])
+    assert_not_nil(items["page"])
+    set_line(buf, 4, "GET https://api.test/search?Page=")
+    items = complete(buf, 4)
+    assert_not_nil(items["2"])
+    assert_nil(items["3"], "values of `page` do not leak into `Page`")
+  end)
+
+  vim.api.nvim_buf_delete(buf, { force = true })
+end)
+
+describe("Editor intelligence: list-valued header members", function()
+  local buf = new_buf({
+    "### Request",
+    "GET https://api.test/items",
+    "Accept: application/json, text/html",
+    "",
+  })
+
+  it("replaces only the active member of a list header", function()
+    assert_equal(accept(buf, 2, #"Accept: application/json, text/ht", "text/plain"), "Accept: application/json, text/plain")
+    set_line(buf, 2, "Accept: applica, text/html;q=0.8")
+    assert_equal(accept(buf, 2, #"Accept: applica", "application/json"), "Accept: application/json, text/html;q=0.8")
+  end)
+
+  it("keeps member parameters such as q-values", function()
+    set_line(buf, 2, "Accept-Language: en-US, pt;q=0.8")
+    local items = complete(buf, 2, #"Accept-Language: en-US, pt")
+    local item = items["pt-BR"]
+    assert_not_nil(item, "individual members are offered when others exist")
+    vim.lsp.util.apply_text_edits({ item.textEdit }, buf, "utf-8")
+    assert_equal(vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1], "Accept-Language: en-US, pt-BR;q=0.8")
+  end)
+
+  it("offers members not already listed instead of whole lists", function()
+    set_line(buf, 2, "Accept-Encoding: gzip, ")
+    local items = complete(buf, 2)
+    assert_not_nil(items["br"])
+    assert_nil(items["gzip"], "already present")
+    assert_nil(items["gzip, deflate, br"], "whole lists would duplicate members")
+    assert_equal(accept(buf, 2, nil, "br"), "Accept-Encoding: gzip, br")
+
+    set_line(buf, 2, "Cache-Control: no-cache, max-age=0")
+    assert_equal(accept(buf, 2, #"Cache-Control: no-c", "no-store"), "Cache-Control: no-store, max-age=0")
+  end)
+
+  it("still replaces whole single-value headers", function()
+    set_line(buf, 2, "Content-Type: application/json, extra")
+    assert_equal(accept(buf, 2, #"Content-Type: appl", "text/plain"), "Content-Type: text/plain")
+  end)
+
+  vim.api.nvim_buf_delete(buf, { force = true })
 end)

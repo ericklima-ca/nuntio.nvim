@@ -7,12 +7,19 @@
 ---   workspace (nearest `.git` / `http-client.env.json` root, else its
 ---   directory). Unnamed buffers only ever see their own content.
 --- - Names may come from anywhere in that workspace, but values are offered
----   only from requests that target the same API origin as the request being
----   edited (`https://host[:port]` or a leading `{{baseUrl}}` variable).
+---   only from requests that target the same concrete API origin
+---   (`scheme://host[:port]`) as the request being edited. A leading
+---   `{{baseUrl}}` is resolved in its own document and environment, so two
+---   files whose `{{BASE}}` points at different hosts never share values; when
+---   an origin cannot be established, values are not reused at all.
+--- - Query parameter names are kept exactly as written (case and
+---   percent-encoding preserved) for lookup and insertion; only sensitivity
+---   checks see the decoded form.
 --- - Values of sensitive names are offered only when they consist entirely of
 ---   valid templates (`Bearer {{token}}`); credential-looking literals never.
 
 local Document = require("nuntio.parser.document")
+local Env = require("nuntio.env")
 local Sensitive = require("nuntio.sensitive")
 local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
@@ -51,16 +58,60 @@ function M.in_workspace(path, root)
   return path == root or path:sub(1, #root + 1) == root .. "/"
 end
 
---- API origin of a raw URL template: `scheme://host[:port]` (lowercased) or a
---- leading `{{variable}}`. Relative or unparsable URLs have no origin.
+--- Concrete API origin of a URL: `scheme://host[:port]`, lowercased.
+--- Templated, relative, or unparsable URLs have no origin.
 ---@param url? string
 ---@return string|nil
 function M.origin_of(url)
   url = vim.trim(url or "")
-  local var = url:match("^({{%s*[%w_%-%.%$]+%s*}})")
-  if var then return (var:gsub("%s", "")) end
-  local origin = url:match("^(%a[%w+.-]*://[^/?#]+)")
-  return origin and origin:lower() or nil
+  local origin = url:match("^(%a[%w+.-]*://[^/?#{}]+)")
+  if not origin or origin:find("{{", 1, true) then return nil end
+  -- A template inside the authority (`https://{{host}}`) cannot be compared
+  local after = url:sub(#origin + 1, #origin + 2)
+  if after == "{{" then return nil end
+  return origin:lower()
+end
+
+--- Variable scope of a buffer for origin resolution, mirroring request
+--- interpolation order: block variables, document variables, script globals,
+--- then the buffer's active environment.
+---@param buf integer
+---@param doc_vars table<string, string>
+---@return fun(name: string, block?: NuntioBlock): string|nil
+function M.variable_lookup(buf, doc_vars)
+  local env_vars
+  return function(name, block)
+    if block and block.variables and block.variables[name] ~= nil then return tostring(block.variables[name]) end
+    if doc_vars and doc_vars[name] ~= nil then return tostring(doc_vars[name]) end
+    local global = Store.get_global(name)
+    if global ~= nil then return tostring(global) end
+    if env_vars == nil then
+      local path = buffer_path(buf)
+      local dir = path and vim.fs.dirname(path) or vim.uv.cwd()
+      local ok, resolved = pcall(Env.resolve, dir, buf)
+      env_vars = ok and resolved or {}
+    end
+    local value = env_vars[name]
+    return value ~= nil and tostring(value) or nil
+  end
+end
+
+--- Resolve the concrete origin of a block's URL template, expanding leading
+--- `{{variables}}` in the block's own document and environment.
+---@param url? string
+---@param lookup fun(name: string, block?: NuntioBlock): string|nil
+---@param block? NuntioBlock
+---@return string|nil
+function M.resolve_origin(url, lookup, block)
+  url = vim.trim(url or "")
+  for _ = 1, 5 do
+    local name, rest = url:match("^{{%s*([%w_%-%.]+)%s*}}(.*)$")
+    if not name then break end
+    local value = lookup(name, block)
+    if value == nil then return nil end
+    url = vim.trim(value) .. rest
+  end
+  return M.origin_of(url)
 end
 
 local function http_buffers(current, root)
@@ -78,18 +129,26 @@ local function http_buffers(current, root)
   return list
 end
 
---- Normalized lookup key for a header or parameter name.
+--- Lookup key for a header name (header names are case-insensitive).
 ---@param name string
 ---@return string
-function M.key(name)
-  return Sensitive.percent_decode(name):lower()
+function M.header_key(name)
+  return name:lower()
 end
 
-local function add(map, name, value, origin_label, value_allowed)
-  local key = M.key(name)
+--- Lookup key for a query parameter name: exactly as written, because query
+--- names are case-sensitive and `a%26b` is not `a&b`.
+---@param name string
+---@return string
+function M.query_key(name)
+  return name
+end
+
+local function add(map, key_fn, name, value, origin_label, value_allowed)
+  local key = key_fn(name)
   local entry = map[key]
   if not entry then
-    entry = { name = Sensitive.percent_decode(name), values = {}, value_order = {}, origins = {}, count = 0 }
+    entry = { name = name, decoded = Sensitive.percent_decode(name), values = {}, value_order = {}, origins = {}, count = 0 }
     map[key] = entry
   end
   entry.count = entry.count + 1
@@ -124,10 +183,11 @@ local function each_block(bufnr, lines, fn)
   local root = M.workspace_root(bufnr)
   for _, buf in ipairs(http_buffers(bufnr, root)) do
     local buf_lines = (buf == bufnr and lines) or vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-    local ok, blocks = pcall(Document.parse_document, buf_lines)
+    local ok, blocks, doc_vars = pcall(Document.parse_document, buf_lines)
     if ok then
+      local lookup = M.variable_lookup(buf, doc_vars)
       for _, block in ipairs(blocks or {}) do
-        fn(block, buf == bufnr and "document" or "workspace", buf == bufnr)
+        fn(block, buf == bufnr and "document" or "workspace", buf == bufnr, lookup)
       end
     end
   end
@@ -137,20 +197,20 @@ end
 --- Collect header names (workspace) and values (same API origin).
 ---@param bufnr integer
 ---@param lines? string[] Current buffer lines (avoids re-reading)
----@param origin? string API origin of the request being edited (see `origin_of`)
----@return table<string, table> map normalized name -> { name, values, value_order, origins, count }
+---@param origin? string Concrete API origin of the request being edited (see `current_origin`)
+---@return table<string, table> map header_key -> { name, decoded, values, value_order, origins, count }
 function M.headers(bufnr, lines, origin)
   local map = {}
-  each_block(bufnr, lines, function(block, label, is_current)
+  each_block(bufnr, lines, function(block, label, is_current, lookup)
     -- Shared-block headers apply to their own document only
     local allowed
     if block.is_shared then
-      allowed = is_current
+      allowed = is_current and origin ~= nil
     else
-      allowed = origin ~= nil and M.origin_of(block.url) == origin
+      allowed = origin ~= nil and M.resolve_origin(block.url, lookup, block) == origin
     end
     for _, h in ipairs(block.headers_list or {}) do
-      if h.name and h.name ~= "" then add(map, h.name, Utils.trim(h.value or ""), label, allowed) end
+      if h.name and h.name ~= "" then add(map, M.header_key, h.name, Utils.trim(h.value or ""), label, allowed) end
     end
   end)
   return map
@@ -160,13 +220,13 @@ end
 --- including URLs sent during this session from requests in the workspace.
 ---@param bufnr integer
 ---@param lines? string[]
----@param origin? string API origin of the request being edited
----@return table<string, table>
+---@param origin? string Concrete API origin of the request being edited
+---@return table<string, table> map query_key -> entry
 function M.query_params(bufnr, lines, origin)
   local map = {}
-  local root = each_block(bufnr, lines, function(block, label)
-    local allowed = origin ~= nil and M.origin_of(block.url) == origin
-    for _, p in ipairs(M.query_pairs(block.url)) do add(map, p.name, p.value, label, allowed) end
+  local root = each_block(bufnr, lines, function(block, label, _, lookup)
+    local allowed = origin ~= nil and M.resolve_origin(block.url, lookup, block) == origin
+    for _, p in ipairs(M.query_pairs(block.url)) do add(map, M.query_key, p.name, p.value, label, allowed) end
   end)
 
   local current_source = require("nuntio.request_id").source_for_buffer(bufnr)
@@ -175,21 +235,34 @@ function M.query_params(bufnr, lines, origin)
     local ref = resp.request_ref
     local in_scope = ref and (ref.source_key == current_source or M.in_workspace(ref.filepath, root))
     if in_scope then
-      local same_origin = origin ~= nil and M.origin_of(ref.raw_url) == origin
+      -- The sent URL is already resolved: its origin is the one actually contacted
+      local snapshot = resp.request_snapshot
+      local url = (snapshot and snapshot.url) or resp.url
+      local same_origin = origin ~= nil and M.origin_of(url) == origin
       -- Sent URLs are resolved: a value is reused only when the request template
       -- held it as a literal, so resolved variables and secrets never resurface
       local literal = {}
       for _, p in ipairs(M.query_pairs(ref.raw_url)) do
-        if p.value and not p.value:find("{{", 1, true) then literal[M.key(p.name)] = p.value end
+        if p.value and not p.value:find("{{", 1, true) then literal[M.query_key(p.name)] = p.value end
       end
-      local snapshot = resp.request_snapshot
-      local url = (snapshot and snapshot.url) or resp.url
       for _, p in ipairs(M.query_pairs(url)) do
-        add(map, p.name, p.value, "history", same_origin and literal[M.key(p.name)] == p.value)
+        add(map, M.query_key, p.name, p.value, "history", same_origin and literal[M.query_key(p.name)] == p.value)
       end
     end
   end
   return map
+end
+
+--- Concrete origin of the request at `lnum` in the current buffer.
+---@param bufnr integer
+---@param lines string[]
+---@param lnum integer 0-based
+---@return string|nil
+function M.current_origin(bufnr, lines, lnum)
+  local blocks, doc_vars = Document.parse_document(lines)
+  local block = Document.get_block_at_line(blocks, lnum + 1)
+  if not block or block.is_shared then return nil end
+  return M.resolve_origin(block.url, M.variable_lookup(bufnr, doc_vars), block)
 end
 
 local ORIGIN_LABEL = { document = "this document", workspace = "workspace .http files", history = "sent requests" }
