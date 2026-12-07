@@ -61,7 +61,6 @@ describe("jq contextual completion", function()
       { ".itens | unique_by(.preco) | map({", "preco", "total" },
       { ".itens | min_by(.preco) | .", "preco", "total" },
       { ".itens | max_by(.preco) | .", "preco", "total" },
-      { ".itens | group_by(.preco) | .[] | map({", "preco", "total" },
       { ".itens | map({nome_produto, id_material}) | map({", "id_material", "preco" },
       { ".itens | map({product: {", "nome_produto", "total" },
     }
@@ -122,6 +121,56 @@ describe("jq contextual completion", function()
     assert_not_nil(candidates["[]"])
     assert_eq(apply(query, result, candidates["[]"]), ".itens | map(.estoques[])")
     assert_not_nil(labels(complete(".itens | map(.estoques[0].")).loja)
+  end)
+
+  it("resolves indices against synthetic transformed arrays", function()
+    local query = ".itens | map({id_material}) | .[0]."
+    local completion = complete(query)
+    local result = labels(completion)
+    assert_not_nil(result.id_material)
+    assert_nil(result.total)
+    if vim.fn.executable("jq") == 1 then
+      local output = vim.fn.system({ "jq", "-c", query .. "id_material" }, body)
+      assert_eq(vim.v.shell_error, 0, output)
+      assert_eq(vim.trim(output), '"4000691"')
+    end
+  end)
+
+  it("preserves separate map output streams and declines unknown group membership", function()
+    local streamed = Completion.get_tree('{"groups":[[{"first":1}],[{"second":2},{"second_only":3}]]}')
+    local query = ".groups[] | map(.) | .[1]."
+    local result = Completion.complete({ tree = streamed, expression = query, cursor_col = #query, dialect = "jq" })
+    local candidates = labels(result)
+    assert_not_nil(candidates.second_only)
+    assert_nil(candidates.first)
+    assert_nil(candidates.second)
+    if vim.fn.executable("jq") == 1 then
+      local output = vim.fn.system({ "jq", "-c", query .. "second_only" },
+        '{"groups":[[{"first":1}],[{"second":2},{"second_only":3}]]}')
+      assert_eq(vim.v.shell_error, 0, output)
+      assert_eq(vim.trim(output), "null\n3")
+    end
+
+    local grouped = ".itens | group_by(.preco) | .[] | ."
+    local unknown = Completion.complete({ tree = tree, expression = grouped, cursor_col = #grouped, dialect = "jq" })
+    assert_eq(#unknown.candidates, 0)
+    assert_eq(unknown.status, "unsupported")
+  end)
+
+  it("inserts only a quoted key when replacing an explicit constructor key", function()
+    local query = ".itens | map({first: .id_material})"
+    local cursor = #".itens | map({first"
+    local result = complete(query, cursor)
+    local candidate = labels(result)["first-name"]
+    assert_not_nil(candidate)
+    assert_eq(candidate.insert_text, '"first-name"')
+    local completed = apply(query, result, candidate)
+    assert_eq(completed, '.itens | map({"first-name": .id_material})')
+    if vim.fn.executable("jq") == 1 then
+      local output = vim.fn.system({ "jq", "-c", completed }, body)
+      assert_eq(vim.v.shell_error, 0, output)
+      assert_eq(vim.trim(output), '[{"first-name":"4000691"}]')
+    end
   end)
 
   it("completes literal has and getpath arguments without changing their meaning", function()

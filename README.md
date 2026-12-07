@@ -405,9 +405,11 @@ ordinary strings.
 Supported argument contexts are `map`, `map_values`, `select`, `sort_by`,
 `group_by`, `unique_by`, `min_by`, `max_by`, and the one-argument array forms
 of `any` and `all`. Simple `map` object constructors, `select`, `sort_by`,
-`unique_by`, `group_by`, `min_by`, and `max_by` also provide output structure
-for subsequent stages. Dynamic paths, arbitrary functions, generator overloads,
-and complex output expressions are not inferred; unsupported contexts yield no
+`unique_by`, `min_by`, and `max_by` also provide output structure for
+subsequent stages. `group_by` argument completion is supported, but its output
+shape is deliberately unknown because group membership cannot be recovered
+structurally. Dynamic paths, arbitrary functions, generator overloads, and
+complex output expressions are not inferred; unsupported contexts yield no
 structural suggestions and do not limit jq evaluation. Completion respects
 `filter.completion` settings (`enabled`, `auto_trigger`, `max_items`,
 `max_array_samples`, `max_response_bytes`, preview and masking options);

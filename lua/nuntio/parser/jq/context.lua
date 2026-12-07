@@ -177,10 +177,16 @@ infer = function(t, a, b, nodes, api, depth)
     if not inputs then return nil end
     if spec.output == "identity" then return nodes end
     if spec.output == "elements" then return inputs end
-    if spec.output == "groups" then return { array({ array(inputs) }) } end
-    local outputs = infer(t, a + 2, b - 1, inputs, api, depth + 1)
-    if not outputs then return nil end
-    return { array(outputs) }
+    if spec.output == "groups" then return nil end
+    local outputs = {}
+    for _, input in ipairs(nodes) do
+      local input_nodes = argument_nodes(name, { input }, api.resolve, api.max_samples)
+      if not input_nodes then return nil end
+      local mapped = infer(t, a + 2, b - 1, input_nodes, api, depth + 1)
+      if not mapped then return nil end
+      outputs[#outputs + 1] = array(mapped)
+    end
+    return outputs
   end
   return nil
 end

@@ -444,12 +444,14 @@ as `.`, `{`, `,`, `(`, `:`, and `[`, but not inside ordinary strings.
 Argument contexts are supported for `map`, `map_values`, `select`, `sort_by`,
 `group_by`, `unique_by`, `min_by`, `max_by`, and the single-argument array
 forms of `any` and `all`. Simple map object constructors, select, sort_by,
-unique_by, group_by, min_by and max_by can supply output structure to later
-stages. Arbitrary functions, dynamic paths, generator overloads and complex
-output expressions are not inferred. Such contexts produce no structural
-suggestions, but can still be evaluated by jq. Token and nesting limits bound
-inference in addition to the configured response, sample and candidate limits.
-Incomplete jq input keeps the last valid preview.
+unique_by, min_by and max_by can supply output structure to later stages.
+`group_by` argument completion is supported, but its output shape is unknown
+because group membership cannot be inferred structurally. Arbitrary functions,
+dynamic paths, generator overloads and complex output expressions are not
+inferred. Such contexts produce no structural suggestions, but can still be
+evaluated by jq. Token and nesting limits bound inference in addition to the
+configured response, sample and candidate limits. Incomplete jq input keeps
+the last valid preview.
 
 ==============================================================================
 13. ADVANCED FUZZY REQUEST PICKER                             *nuntio-picker*

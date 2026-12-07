@@ -180,7 +180,7 @@ local function resolve_nodes(tree, tokens, max_samples, initial_nodes)
         if child then next_nodes[#next_nodes + 1] = child end
       elseif token.kind == "index" and node.kind == "array" then
         local child = node.children[token.value + 1]
-        if child and child.index == token.value then next_nodes[#next_nodes + 1] = child end
+        if child then next_nodes[#next_nodes + 1] = child end
       elseif token.kind == "wildcard" then
         local children = node.children or {}
         stage_sample.used = true
@@ -442,10 +442,13 @@ function M.complete(opts)
           end
         end
       elseif inferred.kind == "object_key" then
+        local explicit_key = expression:sub(inferred.replace_end + 1):match("^%s*:") ~= nil
         for _, candidate in ipairs(candidates) do
           local key = candidate.label
           if key:match("^[%a_][%w_]*$") then
             candidate.insert_text = key
+          elseif explicit_key then
+            candidate.insert_text = vim.json.encode(key)
           else
             local quoted = vim.json.encode(key)
             candidate.insert_text = quoted .. ": .[" .. quoted .. "]"
