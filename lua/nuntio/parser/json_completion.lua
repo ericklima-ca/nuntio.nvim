@@ -230,17 +230,17 @@ local function make_candidate(label, insert_text, node, coverage, opts)
   }
 end
 
-local function key_insert(key, dialect)
+local function key_insert(key, dialect, jq_root)
   if key:match("^[%a_][%w_]*$") then
     return dialect == "jq" and ("." .. key) or ("." .. key)
   end
   if dialect == "jq" then
-    return "[" .. vim.json.encode(key) .. "]"
+    return (jq_root and "." or "") .. "[" .. vim.json.encode(key) .. "]"
   end
   return "['" .. key:gsub("\\", "\\\\"):gsub("'", "\\'") .. "']"
 end
 
-local function key_candidates(nodes, partial, dialect, opts, sample)
+local function key_candidates(nodes, partial, dialect, opts, sample, jq_root)
   local selected, selected_count = {}, 0
   local key_limit = math.max(1, opts.max_items or DEFAULT_LIMIT)
   for _, node in ipairs(nodes) do
@@ -297,7 +297,7 @@ local function key_candidates(nodes, partial, dialect, opts, sample)
     end
     local candidate = make_candidate(
       key,
-      key_insert(key, dialect),
+      key_insert(key, dialect, jq_root),
       first_node[key],
       coverage,
       opts
@@ -377,7 +377,7 @@ end
 
 local function jq_context(expression, cursor_col)
   local before = expression:sub(1, cursor_col)
-  local _, partial_end, partial = word_range(expression, cursor_col)
+  local partial_start, partial_end, partial = word_range(expression, cursor_col)
   local stages, starts = split_pipeline(before)
   local rhs_start = starts[#starts]
   while before:sub(rhs_start, rhs_start):match("%s") do rhs_start = rhs_start + 1 end
@@ -389,12 +389,12 @@ local function jq_context(expression, cursor_col)
     rhs = rhs:sub(#select_prefix + 1)
     lhs = lhs or "."
   end
-  local dot_pos = rhs:match("^.*()%.")
-  if not dot_pos then return nil end
+  if partial_start < rhs_start or before:sub(partial_start, partial_start) ~= "." then return nil end
+  local dot_pos = partial_start - rhs_start + 1
   local base = rhs:sub(1, dot_pos - 1)
   if base == "" then base = "." end
   local replace_start = rhs_start + dot_pos - 2
-  return "properties", base, partial, replace_start, partial_end, lhs
+  return "properties", base, partial, replace_start, partial_end, lhs, dot_pos == 1
 end
 
 local function resolve_jq_pipeline(tree, expression, max_samples)
@@ -485,7 +485,7 @@ function M.complete(opts)
   end
 
   local context = dialect == "jq" and { jq_context(expression, cursor_col) } or { jsonpath_context(expression, cursor_col) }
-  local kind, parent_path, partial, replace_start, replace_end, pipe_parent = unpack(context)
+  local kind, parent_path, partial, replace_start, replace_end, pipe_parent, jq_root = unpack(context)
   if not kind then return { candidates = {}, replace_start = cursor_col, replace_end = cursor_col, status = "unsupported" } end
 
   local base_dialect = dialect
@@ -532,7 +532,7 @@ function M.complete(opts)
       end
     end
   elseif kind == "properties" then
-    candidates = key_candidates(parent_nodes, partial or "", dialect, settings, sample)
+    candidates = key_candidates(parent_nodes, partial or "", dialect, settings, sample, jq_root)
   end
 
   local wildcard = kind == "indices" and (dialect == "jq" and "[]" or "[*]") or nil

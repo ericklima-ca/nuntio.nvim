@@ -336,6 +336,8 @@ allowed until referenced. Undefined references are also diagnosed and blocked.
 The same explicit name in separate documents is independent. Re-executing a
 request updates only that request's stored response. These checks also run
 without the LSP; LSP diagnostics are an additional live editor aid.
+Visual selections queue the selected requests (and may auto-run prerequisites)
+but resolve references against the complete document.
 Semantic response reuse is stricter than historical browsing: a cached response
 is usable only for the exact current declaration (source, location, request
 content, block-local variables, and effective name). If edits change that
@@ -421,7 +423,8 @@ with no values displays and copies `[]`, never the original unfiltered body.
 Nested wildcards sample separately at each stage. Coverage describes the last
 sampled stage among the sampled parent nodes.
 Standalone jq functions such as `length`, `keys`, and `type` are supported when
-the optional `jq` executable is installed.
+the optional `jq` executable is installed. Other non-native expressions also
+fall back to jq, independently of whether structural completion supports them.
 
 ==============================================================================
 13. ADVANCED FUZZY REQUEST PICKER                             *nuntio-picker*

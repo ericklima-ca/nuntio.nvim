@@ -71,7 +71,7 @@ function M.classify(expression)
     local _, status = JsonPath.parse(query)
     if status == "complete" or status == "incomplete" then return "jsonpath" end
   end
-  return "invalid"
+  return "jq"
 end
 
 return M

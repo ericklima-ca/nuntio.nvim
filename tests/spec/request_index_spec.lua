@@ -145,6 +145,65 @@ GET /{{collision.response.body.id}}
     vim.api.nvim_buf_delete(bufnr, { force = true })
   end)
 
+  it("uses the whole document for semantic validation during visual execution", function()
+    Store.clear_history()
+    local old_buf = vim.api.nvim_get_current_buf()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_set_current_buf(bufnr)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
+      "### Hidden", "# @name collision", "GET /hidden", "",
+      "### Selected", "# @name collision", "GET /selected", "",
+      "### Target", "GET /target/{{collision.response.body.id}}",
+    })
+    vim.api.nvim_buf_set_mark(bufnr, "<", 5, 0, {})
+    vim.api.nvim_buf_set_mark(bufnr, ">", 10, 0, {})
+    vim.api.nvim_win_set_cursor(0, { 5, 0 })
+    local calls = {}
+    local old_execute = Curl.execute
+    Curl.execute = function(request, callback)
+      calls[#calls + 1] = request.url
+      callback({ status = 200, status_text = "OK", headers = {}, raw_headers = "",
+        cookies = {}, body = '{"id":"old"}', duration_ms = 1, stats = {} })
+    end
+    vim.keymap.set("x", "Z", function() require("nuntio").run() end, { buffer = bufnr })
+    local keys = vim.api.nvim_replace_termcodes("V5jZ", true, false, true)
+    vim.api.nvim_feedkeys(keys, "xt", false)
+    vim.wait(200, function() return #calls > 1 end, 10)
+    Curl.execute = old_execute
+    vim.api.nvim_set_current_buf(old_buf)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    Store.clear_history()
+    assert_eq(#calls, 1, vim.inspect(calls))
+    assert_eq(calls[1], "/selected")
+  end)
+
+  it("runs a valid visual command range with full-document variables and identity", function()
+    Store.clear_history()
+    local old_buf = vim.api.nvim_get_current_buf()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_set_current_buf(bufnr)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, {
+      "@base = api", "### First", "# @name first", "GET /{{base}}/one", "",
+      "### Target", "GET /target/{{first.response.body.id}}", "",
+      "### Outside", "GET /never",
+    })
+    if vim.fn.exists(":Nuntio") == 0 then vim.cmd("runtime plugin/nuntio.lua") end
+    local calls = {}
+    local old_execute = Curl.execute
+    Curl.execute = function(request, callback)
+      calls[#calls + 1] = request.url
+      callback({ status = 200, status_text = "OK", headers = {}, raw_headers = "",
+        cookies = {}, body = '{"id":"old"}', duration_ms = 1, stats = {} })
+    end
+    vim.cmd("2,7Nuntio run")
+    vim.wait(1000, function() return #calls >= 2 end, 10)
+    Curl.execute = old_execute
+    vim.api.nvim_set_current_buf(old_buf)
+    vim.api.nvim_buf_delete(bufnr, { force = true })
+    Store.clear_history()
+    assert_eq(vim.inspect(calls), vim.inspect({ "/api/one", "/target/old" }))
+  end)
+
   it("does not use a historical name alias for a changed logical declaration", function()
     Store.clear_history()
     local bufnr = vim.api.nvim_create_buf(false, true)

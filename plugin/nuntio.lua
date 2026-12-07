@@ -75,12 +75,17 @@ vim.api.nvim_create_user_command("Nuntio", function(opts)
     for i = 2, #opts.fargs do
       table.insert(rest_args, opts.fargs[i])
     end
-    cmd(unpack(rest_args))
+    if arg == "run" and opts.range > 0 then
+      require("nuntio").run({ opts.line1, opts.line2 })
+    else
+      cmd(unpack(rest_args))
+    end
   else
     vim.notify("Nuntio: unknown subcommand '" .. arg .. "'. Run :Nuntio help for available commands.", vim.log.levels.ERROR)
   end
 end, {
   nargs = "*",
+  range = true,
   complete = function(arglead, line)
     local words = vim.split(vim.trim(line), "%s+")
     local trailing_space = line:match("%s$") ~= nil

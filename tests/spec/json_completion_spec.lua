@@ -135,6 +135,31 @@ describe("JSON completion", function()
     end
   end)
 
+  it("inserts special jq keys as property access at pipeline roots and nested paths", function()
+    if vim.fn.executable("jq") ~= 1 then return end
+    local Filter = require("nuntio.ui.filter")
+    local keys = { "first-name", "first name", "first.name", 'first"name', "first|name" }
+    local values = {}
+    for i, key in ipairs(keys) do values[key] = i end
+    local json = vim.json.encode({ items = { vim.tbl_extend("force", values, { nested = values }) } })
+    local special_tree = JsonCursor.parse_tree(json)
+    for _, query in ipairs({ ".items[] | .", ".items[] | .nested." }) do
+      local result = JsonCompletion.complete({ tree = special_tree, expression = query, cursor_col = #query, dialect = "jq" })
+      local candidates = labels(result)
+      for i, key in ipairs(keys) do
+        assert_not_nil(candidates[key], key)
+        local applied = query:sub(1, result.replace_start) .. candidates[key].insert_text .. query:sub(result.replace_end + 1)
+        local expected = (query == ".items[] | ." and ".items[] | ." or ".items[] | .nested") .. "[" .. vim.json.encode(key) .. "]"
+        assert_eq(applied, expected)
+        local ok, value = Filter.eval(json, applied)
+        assert_true(ok, applied)
+        assert_eq(vim.json.decode(value), i, applied)
+        local finished = JsonCompletion.complete({ tree = special_tree, expression = applied, cursor_col = #applied, dialect = "jq" })
+        assert_eq(#finished.candidates, 0, "a completed bracket key must not reopen property completion")
+      end
+    end
+  end)
+
   it("samples nested wildcard stages without exhausting later stages", function()
     local nested_tree = JsonCursor.parse_tree('{"orders":[{"items":[{"id":1},{"id":2}]},{"items":[{"id":3}]}]}')
     local query = "$.orders[*].items[*]."

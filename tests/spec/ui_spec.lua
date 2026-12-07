@@ -470,6 +470,47 @@ describe("Modern UI and Chain View", function()
     Completion.invalidate("wildcard-regression")
   end)
 
+  it("falls back to jq for general valid expressions in committed and live evaluation", function()
+    if vim.fn.executable("jq") ~= 1 then return end
+    local Filter = require("nuntio.ui.filter")
+    local Expression = require("nuntio.parser.filter_expression")
+    local sample = '{"items":[1,2,3,4],"user":{"name":"A"}}'
+    for _, expression in ipairs({ "add", "flatten", "to_entries", ".items[-1]", ".items[1:3]", ".user?" }) do
+      local body = (expression == "add" or expression == "flatten") and "[[1],[2,3]]" or sample
+      local expected = vim.fn.system({ "jq", expression }, body)
+      assert_eq(vim.v.shell_error, 0, expression)
+      assert_eq(Expression.classify(expression), "jq", expression)
+      local ok, result = Filter.eval(body, expression)
+      assert_true(ok, expression)
+      assert_eq(result, expected, expression)
+    end
+    assert_eq(Expression.classify("$.items[1:3]"), "invalid")
+    local old_path = vim.env.PATH
+    vim.env.PATH = ""
+    local unavailable, _, status = Filter.eval(sample, ".items[-1]")
+    vim.env.PATH = old_path
+    assert_true(not unavailable)
+    assert_eq(status, "unavailable")
+
+    local Session = require("nuntio.ui.session")
+    local response = { id = "jq-fallback-preview", method = "GET", url = "/", status = 200,
+      headers = { ["content-type"] = "application/json" }, body = sample, raw_headers = "" }
+    Store.add_response(response)
+    View.display(response)
+    Filter.open()
+    vim.api.nvim_buf_set_lines(Filter.filter_bufnr, 0, -1, false, { ".items[-1]" })
+    vim.api.nvim_exec_autocmds("TextChanged", { buffer = Filter.filter_bufnr })
+    local ok = vim.wait(2000, function()
+      return Filter.live_timer == nil and Filter.live_job == nil
+    end, 10)
+    local preview = table.concat(vim.api.nvim_buf_get_lines(Session.state.bufnr, 0, -1, false), "\n")
+    vim.api.nvim_buf_delete(Filter.filter_bufnr, { force = true })
+    View.close()
+    Store.clear_history()
+    assert_true(ok)
+    assert_eq(vim.trim(preview), "4")
+  end)
+
   it("previews root JSON values consistently with committed evaluation", function()
     local Filter = require("nuntio.ui.filter")
     local Session = require("nuntio.ui.session")

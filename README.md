@@ -379,7 +379,8 @@ properties. The array wildcard remains available even when the candidate limit
 is small. Standalone jq functions such as `length`, `keys`, and `type` use the
 optional `jq` executable. Nested wildcards sample at most the configured limit
 at each stage; coverage describes the last sampled stage among the sampled
-parent nodes.
+parent nodes. Expressions outside the native JSONPath subset are evaluated with
+optional jq; structural completion supports only inferable jq paths.
 
 ### Document Formatter
 
@@ -455,8 +456,11 @@ backward-compatible aliases when unique, but duplicate headings are ambiguous
 only when referenced. Explicit names and headings share one namespace, so a
 collision between different requests is also ambiguous. Identical names in
 separate documents are independent, and rerunning a request replaces only that
-request's response. Reusing an earlier response for chaining requires an exact
-match to the current declaration, including block-local variables; edits that
+request's response. Visual selections queue the selected requests (and may
+auto-run prerequisites), while references are validated against the entire
+document. Reusing an earlier
+response for chaining requires an exact match to the current declaration,
+including block-local variables; edits that
 change its content or location require re-executing it. Responses produced
 while a declaration's effective name conflicted must also be re-executed after
 the conflict is removed. Historical response browsing retains its separate,

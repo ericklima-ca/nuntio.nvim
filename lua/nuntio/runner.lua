@@ -437,7 +437,8 @@ end
 ---@param buffer_dir string
 ---@param shared_block? NuntioBlock
 ---@param on_finished? fun(results?: table[])
-function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finished)
+---@param all_blocks? NuntioBlock[] Full semantic document, defaults to queue
+function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finished, all_blocks)
   local idx = 1
   local results = {}
 
@@ -492,7 +493,7 @@ function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finish
         return
       end
       vim.schedule(step)
-    end, queue)
+    end, all_blocks or queue)
   end
 
   step()
