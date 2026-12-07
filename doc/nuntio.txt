@@ -346,7 +346,8 @@ the request again. History navigation keeps its separate best-effort matching.
 
 The `validation` options control duplicate-name and ambiguous-reference
 diagnostics (`enabled`, `duplicate_names`, `ambiguous_references`, and
-`debounce_ms`). Runtime validation is always active.
+`debounce_ms`), plus header checks (`headers`). Runtime validation is always
+active.
 
 ==============================================================================
 9. BODY FILES, MULTIPART & COOKIES                              *nuntio-files*
@@ -385,10 +386,77 @@ buffers:
   document/environment variables, directives, and chained response paths.
 - Hover inspection: live variable values, source files, and RFC header docs.
 - Diagnostics: missing body files, undefined variables, empty URLs, malformed
-  assertions, and invalid load directives.
+  assertions, invalid load directives, repeated singleton headers
+  (`Content-Type`, `Authorization`, `Host`, ...), and JSON bodies sent without
+  a `Content-Type` header (hint).
 - Document symbols: structured request/variable outlines.
 - Code actions: run request, view request response, copy cURL, inspect, switch
-  environments, cookies, and history.
+  environments, cookies, and history; quick fixes add
+  `Content-Type: application/json` or remove a duplicate header.
+
+RESPONSE-AWARE COMPLETION:                         *nuntio-lsp-response-aware*
+Assertions and chaining references are completed from the latest response of
+the exact request declaration (the same strict semantic identity used for
+request chaining, see |nuntio-chaining|). If the request was edited since it
+last ran, or a referenced name is ambiguous, no response is used: run the
+request again to refresh suggestions.
+>http
+    # @assert body $.itens[0].|      -> id_material, nome_produto, preco ...
+    # @assert body $.total |         -> ==, !=, >, >=, <, <=, exists ...
+    # @assert body $.total == |      -> 206 (observed in latest response)
+    # @assert header |               -> headers of the latest response
+    Authorization: Bearer {{auth.response.body.$.|  -> access_token ...
+<
+Properties show their JSON type and a value preview. Values under sensitive
+names (tokens, passwords, secrets, API keys, cookies, sessions, including any
+descendant of such a key) are shown as `[masked]` and are never offered as
+expected values. The same detection is used by the live filter, the JSON
+Explorer, assertion generation and URL sanitizing. Template contexts (`{{`)
+take precedence inside `# @assert` lines, so variable and chaining completion
+work in expected values. Limits follow `filter.completion`
+(`max_items`, `max_array_samples`, `max_response_bytes`, previews, masking).
+
+HEADER & QUERY COMPLETION:                         *nuntio-lsp-header-values*
+- Values for common headers: `Cache-Control`, `Accept-Encoding`,
+  `Accept-Language`, `Connection`, `Prefer`, `Expect`, and more.
+- Custom header names and values already used in the current document and
+  other loaded `.http` buffers of the same workspace (nearest `.git` or
+  `http-client.env.json` root). Singleton headers already present in the
+  request are not offered again.
+- Query parameter names (after `?` / `&`) and values (after `name=`) from
+  request URLs in the workspace and URLs sent from it during this session,
+  merged with OpenAPI parameters and enums when a spec is active.
+- Values are only offered from requests targeting the same concrete API
+  origin (`scheme://host[:port]`). URLs are resolved exactly as request
+  execution resolves them (request, `### Shared` and document variables,
+  then globals and the document's active environment), so files whose
+  `{{BASE}}` points at different hosts never share values. If an origin
+  cannot be resolved, no values are reused.
+- Query parameter names are matched and inserted exactly as written: case is
+  preserved and percent-encoding is kept (`category%26type` is never turned
+  into `category&type`); the decoded form is shown only in the item detail.
+- Values of sensitive names (percent-encoded names included) are offered only
+  when they consist entirely of valid templates, such as `Bearer {{token}}`;
+  mixed values like `session=abc; tenant={{t}}`, JWTs and resolved values of
+  templated parameters from sent requests are never suggested.
+- Completing inside an existing value, name or path replaces the whole token
+  under the cursor (header values up to a `;` parameter, query values up to
+  the next `&`), so no stale suffix is left behind.
+- List-valued headers (`Accept`, `Accept-Encoding`, `Accept-Language`,
+  `Cache-Control`, `Prefer`, ...) complete only the member under the cursor,
+  keep its parameters (`;q=0.8`) and the other members, and offer only
+  members that are not already listed. Commas and semicolons inside quoted
+  strings (`example="a,b"`) do not separate members; inside a quoted string
+  no completion is offered.
+
+POSITION ENCODING:
+The server negotiates UTF-8 positions with Nuntio's own client and falls back
+to the protocol default UTF-16 (with conversion) for any other client, so
+accented and multibyte text never shifts cursor columns or edit ranges.
+
+REQUEST SNIPPETS:                                    *nuntio-lsp-snippets*
+At the start of a request (outside headers and bodies): `req:bearer`,
+`req:json`, `req:paginated`, `req:login`, `req:upload`, and `req:form`.
 
 ==============================================================================
 11. DOCUMENT FORMATTER                                     *nuntio-formatter*
@@ -496,6 +564,15 @@ OPERATORS:
   contains !contains  Substring, or membership for JSON arrays
   matches             Lua pattern match
   exists !exists      Presence check (a JSON `null` field exists)
+
+VALUES:
+  Numbers, `true`, `false` and `null` are typed. Double-quoted strings use
+  JSON escapes (`\"`, `\\`, `\n`, `\t`, `\u00e7`), so
+  `# @assert body $.msg == "Hello \"World\""` compares against
+  `Hello "World"`. A double-quoted value that is not a valid JSON string, and
+  any single-quoted value, is taken verbatim (`"C:\path"`, `'say "hi"'`).
+  Values generated by completion, the JSON Explorer and
+  |nuntio-generate-tests| always round-trip to the observed value.
 
 RESULTS:
 - Inline on request headers: `201 · 45ms · ✔ 5/5` (HTTP status and assertion

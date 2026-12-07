@@ -1,6 +1,7 @@
 local CodeActions = require("nuntio.lsp.code_actions")
 local Completion = require("nuntio.lsp.completion")
 local Hover = require("nuntio.lsp.hover")
+local Position = require("nuntio.lsp.position")
 local Symbols = require("nuntio.lsp.symbols")
 
 local M = {}
@@ -28,16 +29,37 @@ end
 --- Create a new in-process LSP RPC server dispatcher
 ---@return fun(dispatchers: table): table
 function M.create_server()
+  -- Negotiated in `initialize`; the protocol default is UTF-16
+  local encoding = "utf-16"
+
+  local function line_text(bufnr, lnum)
+    return vim.api.nvim_buf_get_lines(bufnr, lnum, lnum + 1, false)[1] or ""
+  end
+
+  --- Incoming LSP position -> 0-based line and UTF-8 byte column
+  local function byte_position(bufnr, position)
+    local lnum = position and position.line or 0
+    local character = position and position.character or 0
+    return lnum, Position.to_byte(line_text(bufnr, lnum), character, encoding)
+  end
+
+  --- Outgoing result: byte-column ranges -> negotiated encoding
+  local function encode_ranges(bufnr, result)
+    return Position.convert_ranges(result, function(lnum) return line_text(bufnr, lnum) end, encoding)
+  end
+
   local handlers = {
     ["initialize"] = function(params)
+      encoding = Position.negotiate(params)
       return {
         serverInfo = {
           name = "nuntio-lsp",
           version = "1.2.1",
         },
         capabilities = {
+          positionEncoding = encoding,
           completionProvider = {
-            triggerCharacters = { "@", "#", "{", "$", ":", "<", "/", ".", "-", "?", "&", '"' },
+            triggerCharacters = { "@", "#", "{", "$", ":", "<", "/", ".", "-", "?", "&", '"', "=", "[" },
             resolveProvider = false,
           },
           hoverProvider = true,
@@ -64,25 +86,22 @@ function M.create_server()
     ["textDocument/completion"] = function(params)
       local uri = params.textDocument and params.textDocument.uri
       local bufnr = resolve_bufnr(uri)
-      local lnum = params.position and params.position.line or 0
-      local col = params.position and params.position.character or 0
-      return Completion.get_completions(bufnr, lnum, col)
+      local lnum, col = byte_position(bufnr, params.position)
+      return encode_ranges(bufnr, Completion.get_completions(bufnr, lnum, col))
     end,
 
     ["textDocument/hover"] = function(params)
       local uri = params.textDocument and params.textDocument.uri
       local bufnr = resolve_bufnr(uri)
-      local lnum = params.position and params.position.line or 0
-      local col = params.position and params.position.character or 0
-      return Hover.get_hover(bufnr, lnum, col)
+      local lnum, col = byte_position(bufnr, params.position)
+      return encode_ranges(bufnr, Hover.get_hover(bufnr, lnum, col))
     end,
 
     ["textDocument/definition"] = function(params)
       local uri = params.textDocument and params.textDocument.uri
       local bufnr = resolve_bufnr(uri)
-      local lnum = params.position and params.position.line or 0
-      local col = params.position and params.position.character or 0
-      return CodeActions.get_definitions(bufnr, lnum, col)
+      local lnum, col = byte_position(bufnr, params.position)
+      return encode_ranges(bufnr, CodeActions.get_definitions(bufnr, lnum, col))
     end,
 
     ["textDocument/documentSymbol"] = function(params)
@@ -95,7 +114,7 @@ function M.create_server()
       local uri = params.textDocument and params.textDocument.uri
       local bufnr = resolve_bufnr(uri)
       local lnum = params.range and params.range.start and params.range.start.line or 0
-      return CodeActions.get_code_actions(bufnr, lnum)
+      return encode_ranges(bufnr, CodeActions.get_code_actions(bufnr, lnum))
     end,
 
     ["textDocument/formatting"] = function(params)

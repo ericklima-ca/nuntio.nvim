@@ -542,12 +542,7 @@ function M.assertion_options(node)
   if node.kind == "string" then
     local val = tostring(node.value or "")
     if #val <= 80 and not val:find("\n", 1, true) then
-      local quoted = nil
-      if not val:find('"', 1, true) then
-        quoted = '"' .. val .. '"'
-      elseif not val:find("'", 1, true) then
-        quoted = "'" .. val .. "'"
-      end
+      local quoted = require("nuntio.assertions").encode_literal(val)
       if quoted then
         table.insert(opts, {
           label = string.format("Equals:      # @assert body %s == %s", path, quoted),
@@ -555,7 +550,7 @@ function M.assertion_options(node)
         })
         if #val >= 3 then
           local sub = val:sub(1, math.min(24, #val))
-          local qsub = not sub:find('"', 1, true) and ('"' .. sub .. '"') or ("'" .. sub .. "'")
+          local qsub = require("nuntio.assertions").encode_literal(sub)
           table.insert(opts, {
             label = string.format("Contains:    # @assert body %s contains %s", path, qsub),
             directive = string.format("# @assert body %s contains %s", path, qsub),

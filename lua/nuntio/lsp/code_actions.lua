@@ -1,4 +1,5 @@
 local Document = require("nuntio.parser.document")
+local HeaderChecks = require("nuntio.lsp.header_checks")
 local RequestIndex = require("nuntio.parser.request_index")
 
 local M = {}
@@ -44,6 +45,53 @@ function M.get_code_actions(bufnr, lnum)
           },
         })
         break
+      end
+    end
+  end
+
+  if block and HeaderChecks.missing_json_content_type(block, blocks) then
+    local insert_at = HeaderChecks.header_insert_line(block, lines)
+    table.insert(actions, {
+      title = "Nuntio: Add Content-Type: application/json",
+      kind = "quickfix",
+      isPreferred = true,
+      edit = {
+        changes = {
+          [vim.uri_from_bufnr(bufnr)] = {
+            {
+              range = {
+                start = { line = insert_at, character = 0 },
+                ["end"] = { line = insert_at, character = 0 },
+              },
+              newText = "Content-Type: application/json\n",
+            },
+          },
+        },
+      },
+    })
+  end
+
+  if block then
+    for _, issue in ipairs(HeaderChecks.duplicate_singletons(block)) do
+      local l = issue.header.line - 1
+      if l == lnum then
+        table.insert(actions, {
+          title = string.format("Nuntio: Remove duplicate '%s' header", issue.header.name),
+          kind = "quickfix",
+          edit = {
+            changes = {
+              [vim.uri_from_bufnr(bufnr)] = {
+                {
+                  range = {
+                    start = { line = l, character = 0 },
+                    ["end"] = { line = l + 1, character = 0 },
+                  },
+                  newText = "",
+                },
+              },
+            },
+          },
+        })
       end
     end
   end

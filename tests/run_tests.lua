@@ -83,6 +83,7 @@ local test_files = {
   "tests/spec/openapi_auth_spec.lua",
   "tests/spec/integration_spec.lua",
   "tests/spec/lsp_spec.lua",
+  "tests/spec/editor_intelligence_spec.lua",
 }
 
 for _, file in ipairs(test_files) do

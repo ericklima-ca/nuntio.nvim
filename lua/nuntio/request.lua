@@ -89,6 +89,31 @@ end
 ---@field chain? NuntioChainContext Per-virtual-user responses for {{name.response...}}
 ---@field request_ctx? NuntioRequestContext Document-scoped semantic request index
 
+--- Variables visible to a block, in execution precedence: document variables,
+--- overridden by the `### Shared` block's, overridden by the block's own.
+--- Environment variables, globals and dynamic variables are layered on top
+--- of this by `Vars.interpolate`. Shared by request execution and editor
+--- features (completion origin resolution) so both always agree.
+---@param block NuntioBlock
+---@param doc_vars? table<string, string>
+---@param shared_block? NuntioBlock
+---@return table<string, string>
+function M.merge_variables(block, doc_vars, shared_block)
+  local merged_vars = {}
+  for k, v in pairs(doc_vars or {}) do
+    merged_vars[k] = v
+  end
+  if shared_block and shared_block.variables then
+    for k, v in pairs(shared_block.variables) do
+      merged_vars[k] = v
+    end
+  end
+  for k, v in pairs((block and block.variables) or {}) do
+    merged_vars[k] = v
+  end
+  return merged_vars
+end
+
 --- Resolve an NuntioBlock into a ready-to-execute request
 ---@param block NuntioBlock
 ---@param doc_vars table<string, string>
@@ -112,19 +137,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   local chain = opts.chain
   local interpolation_errors = {}
 
-  -- Merge variables: doc_vars -> shared_vars -> block_vars
-  local merged_vars = {}
-  for k, v in pairs(doc_vars or {}) do
-    merged_vars[k] = v
-  end
-  if shared_block and shared_block.variables then
-    for k, v in pairs(shared_block.variables) do
-      merged_vars[k] = v
-    end
-  end
-  for k, v in pairs(block.variables or {}) do
-    merged_vars[k] = v
-  end
+  local merged_vars = M.merge_variables(block, doc_vars, shared_block)
   local function interpolate(text)
     local value, errors = Vars.interpolate(text, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
     append_errors(interpolation_errors, errors)

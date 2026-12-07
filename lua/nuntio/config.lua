@@ -94,6 +94,7 @@ local M = {}
 ---@field enabled? boolean Enable live semantic request diagnostics only
 ---@field duplicate_names? boolean Diagnose duplicate explicit request names
 ---@field ambiguous_references? boolean Diagnose undefined or ambiguous request references
+---@field headers? boolean Diagnose repeated singleton headers and JSON bodies without Content-Type
 ---@field debounce_ms? integer
 
 ---@class NuntioFilterCompletionConfig
@@ -350,6 +351,7 @@ M.defaults = {
     enabled = true,
     duplicate_names = true,
     ambiguous_references = true,
+    headers = true,
     debounce_ms = 180,
   },
   filter = {

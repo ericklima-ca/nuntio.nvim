@@ -214,6 +214,158 @@ M.auth_schemes = {
   { name = "Digest ", insert_text = "Digest ", doc = "HTTP Digest authentication: `Digest username=...`" },
 }
 
+--- Common values for request headers (keyed by lowercase header name)
+M.header_values = {
+  ["cache-control"] = {
+    { "no-cache", "Revalidate with the origin before using a cached copy" },
+    { "no-store", "Never store the request or response in any cache" },
+    { "max-age=0", "Treat cached responses as immediately stale" },
+    { "only-if-cached", "Use only a cached response; do not contact the origin" },
+  },
+  pragma = { { "no-cache", "HTTP/1.0 equivalent of `Cache-Control: no-cache`" } },
+  ["accept-encoding"] = {
+    { "gzip, deflate, br", "Accept the common compression algorithms" },
+    { "gzip", "Accept gzip-compressed responses" },
+    { "br", "Accept Brotli-compressed responses" },
+    { "identity", "Disable response compression" },
+  },
+  ["accept-language"] = {
+    { "en-US,en;q=0.9", "English (United States)" },
+    { "pt-BR,pt;q=0.9,en;q=0.8", "Portuguese (Brazil), English fallback" },
+    { "es-ES,es;q=0.9", "Spanish (Spain)" },
+  },
+  connection = {
+    { "keep-alive", "Keep the TCP connection open after the response" },
+    { "close", "Close the connection after the response" },
+  },
+  prefer = {
+    { "return=representation", "Ask the server to return the created/updated resource (RFC 7240)" },
+    { "return=minimal", "Ask the server to return a minimal response (RFC 7240)" },
+    { "respond-async", "Ask the server to process the request asynchronously (RFC 7240)" },
+    { "wait=10", "Maximum seconds the client is willing to wait (RFC 7240)" },
+  },
+  ["content-encoding"] = {
+    { "gzip", "Request body is gzip-compressed" },
+    { "br", "Request body is Brotli-compressed" },
+  },
+  expect = { { "100-continue", "Ask the server to confirm before the body is sent" } },
+  ["x-requested-with"] = { { "XMLHttpRequest", "Mark the request as an AJAX call" } },
+  ["upgrade-insecure-requests"] = { { "1", "Prefer an encrypted, authenticated response" } },
+  dnt = { { "1", "Do Not Track: the user prefers not to be tracked" } },
+  te = { { "trailers", "Accept trailer fields in a chunked response" } },
+  ["if-none-match"] = { { "*", "Match any current representation" } },
+  ["if-match"] = { { "*", "Match any current representation" } },
+  ["sec-fetch-mode"] = { { "cors", "CORS request" }, { "navigate", "Navigation request" }, { "no-cors", "No-CORS request" } },
+  ["access-control-request-method"] = {
+    { "GET", "Preflight for a GET request" }, { "POST", "Preflight for a POST request" },
+    { "PUT", "Preflight for a PUT request" }, { "PATCH", "Preflight for a PATCH request" },
+    { "DELETE", "Preflight for a DELETE request" },
+  },
+}
+
+--- Headers whose value is a comma-separated list (RFC 9110 §5.6.1); completion
+--- replaces only the list member under the cursor.
+M.list_headers = {
+  ["accept"] = true,
+  ["accept-charset"] = true,
+  ["accept-encoding"] = true,
+  ["accept-language"] = true,
+  ["cache-control"] = true,
+  ["connection"] = true,
+  ["content-encoding"] = true,
+  ["if-match"] = true,
+  ["if-none-match"] = true,
+  ["pragma"] = true,
+  ["prefer"] = true,
+  ["te"] = true,
+  ["transfer-encoding"] = true,
+  ["upgrade"] = true,
+  ["via"] = true,
+  ["x-forwarded-for"] = true,
+  ["access-control-request-headers"] = true,
+}
+
+--- Headers that may appear at most once in a request (RFC 9110 / 9112).
+--- Repeating them is either invalid or yields server-specific behavior.
+M.singleton_headers = {
+  ["authorization"] = true,
+  ["content-length"] = true,
+  ["content-type"] = true,
+  ["content-encoding"] = true,
+  ["host"] = true,
+  ["user-agent"] = true,
+  ["referer"] = true,
+  ["from"] = true,
+  ["max-forwards"] = true,
+  ["proxy-authorization"] = true,
+  ["if-modified-since"] = true,
+  ["if-unmodified-since"] = true,
+  ["if-range"] = true,
+  ["date"] = true,
+  ["expect"] = true,
+  ["origin"] = true,
+}
+
+--- Convert a template written with `<<n:default>>` tab stops into LSP snippet
+--- syntax, escaping literal `$`, `}` and `\` (which appear in `{{vars}}` and JSON).
+---@param template string
+---@return string
+function M.to_snippet(template)
+  local function esc(text)
+    return (text:gsub("[\\%$}]", "\\%0"))
+  end
+  local out, pos = {}, 1
+  while true do
+    local s, e, n, default = template:find("<<(%d+):(.-)>>", pos)
+    if not s then break end
+    out[#out + 1] = esc(template:sub(pos, s - 1))
+    out[#out + 1] = "${" .. n .. ":" .. esc(default) .. "}"
+    pos = e + 1
+  end
+  out[#out + 1] = esc(template:sub(pos))
+  return table.concat(out)
+end
+
+--- Request snippets offered at the start of a request line (`<<n:default>>` tab stops)
+M.request_snippets = {
+  {
+    name = "req:bearer",
+    detail = "Authenticated GET (Bearer token)",
+    doc = "GET request that sends a bearer token from an environment variable or a chained login response.",
+    template = "GET <<1:{{baseUrl}}>>/<<2:resource>>\nAuthorization: Bearer <<3:{{token}}>>\nAccept: application/json\n",
+  },
+  {
+    name = "req:json",
+    detail = "JSON POST",
+    doc = "POST request with a JSON body and matching `Content-Type`.",
+    template = "POST <<1:{{baseUrl}}>>/<<2:resource>>\nContent-Type: application/json\nAccept: application/json\n\n{\n  \"<<3:key>>\": \"<<4:value>>\"\n}\n",
+  },
+  {
+    name = "req:paginated",
+    detail = "Paginated GET",
+    doc = "GET request with page and size query parameters.",
+    template = "GET <<1:{{baseUrl}}>>/<<2:resource>>?page=<<3:1>>&size=<<4:20>>\nAccept: application/json\n",
+  },
+  {
+    name = "req:login",
+    detail = "Login and chain the token",
+    doc = "Named login request asserting success; reference its token with `{{login.response.body.$.access_token}}`.",
+    template = "# @name <<1:login>>\n# @assert status == 200\nPOST <<2:{{baseUrl}}>>/<<3:auth/login>>\nContent-Type: application/json\n\n{\n  \"username\": \"<<4:{{username}}>>\",\n  \"password\": \"<<5:{{password}}>>\"\n}\n",
+  },
+  {
+    name = "req:upload",
+    detail = "Multipart file upload",
+    doc = "Multipart upload using Nuntio's simplified `field = < ./file` syntax (boundaries are generated).",
+    template = "POST <<1:{{baseUrl}}>>/<<2:upload>>\nContent-Type: multipart/form-data\n\n<<3:file>> = < <<4:./file.json>>; type=<<5:application/json>>\n",
+  },
+  {
+    name = "req:form",
+    detail = "URL-encoded form POST",
+    doc = "POST request with an `application/x-www-form-urlencoded` body.",
+    template = "POST <<1:{{baseUrl}}>>/<<2:resource>>\nContent-Type: application/x-www-form-urlencoded\n\n<<3:field>>=<<4:value>>\n",
+  },
+}
+
 --- Built-in Dynamic Variables
 M.dynamic_vars = {
   {
