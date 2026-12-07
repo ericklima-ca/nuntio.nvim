@@ -14,29 +14,7 @@ local M = {}
 ---@field reason string Human-readable rationale shown in selector UI
 ---@field already_exists boolean True when the originating request already contains this assertion
 
---- Patterns identifying sensitive fields whose literal values must NEVER appear in generated assertions.
-local SENSITIVE_KEY_PATTERNS = {
-  "token",
-  "secret",
-  "password",
-  "passwd",
-  "pwd",
-  "api_?key",
-  "private_?key",
-  "access_?key",
-  "client_?secret",
-  "authorization",
-  "auth_?header",
-  "cookie",
-  "session",
-  "jwt",
-  "bearer",
-  "credential",
-  "signature",
-  "csrf",
-  "otp",
-  "pin",
-}
+--- Sensitive-field detection is shared with the LSP and filter: see `nuntio.sensitive`.
 
 --- Patterns identifying volatile/ephemeral keys whose exact values change across executions.
 local VOLATILE_KEY_PATTERNS = {
@@ -89,14 +67,7 @@ local STABLE_FLAG_KEYS = {
 ---@param key? string
 ---@return boolean
 function M.is_sensitive_key(key)
-  if not key or key == "" then return false end
-  local low = key:lower()
-  for _, pat in ipairs(SENSITIVE_KEY_PATTERNS) do
-    if low:find(pat) then
-      return true
-    end
-  end
-  return false
+  return require("nuntio.sensitive").is_sensitive_name(key)
 end
 
 --- Check whether a field name looks volatile (timestamps, request IDs, nonces, cursors).
@@ -196,12 +167,7 @@ local function format_assert_literal(node)
     if val:find("\n", 1, true) or #val > 64 then
       return nil
     end
-    if not val:find('"', 1, true) then
-      return '"' .. val .. '"'
-    elseif not val:find("'", 1, true) then
-      return "'" .. val .. "'"
-    end
-    return nil
+    return require("nuntio.assertions").encode_literal(val)
   elseif node.kind == "number" or node.kind == "boolean" then
     return node.raw
   elseif node.kind == "null" then

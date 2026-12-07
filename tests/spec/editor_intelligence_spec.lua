@@ -278,7 +278,10 @@ describe("Editor intelligence: headers, query parameters and snippets", function
   end)
 
   it("completes query parameter names and values from documents and history", function()
-    Store.add_response({ id = Store.next_id(), status = 200, headers = {}, body = "", url = "https://api.test/products?size=50&api_key=zzz" },
+    local blocks = Document.parse_document(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    local ref = RequestId.from_block(blocks[2], buf, blocks)
+    Store.add_response({ id = Store.next_id(), status = 200, headers = {}, body = "", request_ref = ref,
+      url = "https://api.test/products?size=50&api_key=zzz" },
       { method = "GET", url = "https://api.test/products?size=50&api_key=zzz", headers = {}, body = "" })
 
     set_line(buf, 7, "GET https://api.test/products/1?")
@@ -398,6 +401,422 @@ describe("Editor intelligence: header diagnostics and quick fixes", function()
       '{"name": "x"}',
     })
     assert_equal(#diags(buf), 0)
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+end)
+
+---------------------------------------------------------------------------
+-- Review follow-ups: secrets, scoping, ranges, literals, precedence, encoding
+---------------------------------------------------------------------------
+
+local Assertions = require("nuntio.assertions")
+local JsonCompletion = require("nuntio.parser.json_completion")
+local Position = require("nuntio.lsp.position")
+local Sensitive = require("nuntio.sensitive")
+local UsageIndex = require("nuntio.lsp.usage_index")
+
+--- Apply the completion item labelled `label` and return the resulting line.
+local function accept(buf, lnum, col, label)
+  local line = vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1] or ""
+  local res = Completion.get_completions(buf, lnum, col or #line)
+  for _, item in ipairs(res.items) do
+    if item.label == label then
+      assert_not_nil(item.textEdit, "item should carry a text edit: " .. label)
+      vim.lsp.util.apply_text_edits({ item.textEdit }, buf, "utf-8")
+      return vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1]
+    end
+  end
+  error("completion item not found: " .. label)
+end
+
+describe("Editor intelligence: shared sensitive-data detection", function()
+  it("normalizes separators, camelCase and percent-encoding", function()
+    for _, name in ipairs({ "api_key", "api-key", "apiKey", "api%5Fkey", "passwd", "session", "sessionId", "X-Api-Key", "pin" }) do
+      assert_true(Sensitive.is_sensitive_name(name), name .. " should be sensitive")
+    end
+    for _, name in ipairs({ "shipping", "spinner", "monkey", "nome_produto", "page", "preco" }) do
+      assert_true(not Sensitive.is_sensitive_name(name), name .. " should not be sensitive")
+    end
+  end)
+
+  it("accepts only fully templated credentials", function()
+    assert_true(Sensitive.is_template_only("Bearer {{token}}"))
+    assert_true(Sensitive.is_template_only("{{auth.response.body.$.access_token}}"))
+    assert_true(not Sensitive.is_template_only("session=literal-secret; tenant={{tenant}}"), "mixed literal")
+    assert_true(not Sensitive.is_template_only("Bearer {{token}}abc"), "literal suffix")
+    assert_true(not Sensitive.is_template_only("Bearer abc"), "plain literal")
+    assert_true(not Sensitive.is_template_only("{{not a var}}"), "invalid template body")
+    assert_true(not Sensitive.is_safe_usage_value("X-Trace", "eyJhbGciOi.eyJzdWIi.c2ln"), "JWT under a neutral name")
+  end)
+
+  it("masks the same keys in filter completion and assertion completion", function()
+    local body = vim.json.encode({ passwd = "p-secret", apikey = "k-secret", session = { value = "s-secret" }, ok = "visible" })
+    local tree = JsonCompletion.get_tree(body, "sensitive-consistency")
+    local result = JsonCompletion.complete({ tree = tree, expression = "$.", cursor_col = 2 })
+    local previews = {}
+    for _, c in ipairs(result.candidates) do previews[c.label] = c.preview end
+    assert_equal(previews.passwd, "[masked]")
+    assert_equal(previews.apikey, "[masked]")
+    assert_true(previews.ok:find("visible", 1, true) ~= nil)
+    local nested = JsonCompletion.complete({ tree = tree, expression = "$.session.", cursor_col = 10 })
+    assert_equal(nested.candidates[1].preview, "[masked]", "ancestor key masks descendants")
+  end)
+end)
+
+describe("Editor intelligence: workspace and origin scoping", function()
+  local root_a = vim.fn.tempname()
+  local root_b = vim.fn.tempname()
+  vim.fn.mkdir(root_a .. "/.git", "p")
+  vim.fn.mkdir(root_b .. "/.git", "p")
+
+  local function named_buf(path, lines)
+    local buf = new_buf(lines)
+    vim.api.nvim_buf_set_name(buf, path)
+    return buf
+  end
+
+  local current = named_buf(root_a .. "/current.http", {
+    "### Edit",
+    "GET https://api.a.test/items",
+    "",
+  })
+  local sibling = named_buf(root_a .. "/sub/other.http", {
+    "### Same origin",
+    "GET https://api.a.test/orders?region=north",
+    "X-Tenant: tenant-a",
+    "Cookie: session=literal-secret; tenant={{tenant}}",
+    "",
+    "### Other origin",
+    "GET https://api.other.test/things?region=south",
+    "X-Tenant: tenant-other",
+    "",
+  })
+  local foreign = named_buf(root_b .. "/foreign.http", {
+    "### Another project",
+    "GET https://api.a.test/x?region=west",
+    "X-Foreign-Header: from-b",
+    "",
+  })
+
+  it("scopes header names to the workspace", function()
+    set_line(current, 2, "X")
+    local items = complete(current, 2)
+    assert_not_nil(items["X-Tenant"], "sibling file in the same workspace contributes")
+    assert_nil(items["X-Foreign-Header"], "another workspace never contributes")
+  end)
+
+  it("scopes header values to the request's API origin", function()
+    set_line(current, 2, "X-Tenant: ")
+    local items = complete(current, 2)
+    assert_not_nil(items["tenant-a"], "same origin value")
+    assert_nil(items["tenant-other"], "values for another API origin are not offered")
+
+    set_line(current, 2, "Cookie: ")
+    items = complete(current, 2)
+    assert_nil(items["session=literal-secret; tenant={{tenant}}"], "mixed literal credentials are never offered")
+  end)
+
+  it("scopes query values to origin and workspace", function()
+    set_line(current, 2, "")
+    set_line(current, 1, "GET https://api.a.test/items?region=")
+    local items = complete(current, 1)
+    assert_not_nil(items["north"], "same origin")
+    assert_nil(items["south"], "other origin")
+    assert_nil(items["west"], "other workspace")
+  end)
+
+  it("derives origins from hosts and base-URL variables", function()
+    assert_equal(UsageIndex.origin_of("https://API.a.test:8443/x?y=1"), "https://api.a.test:8443")
+    assert_equal(UsageIndex.origin_of("{{ baseUrl }}/products"), "{{baseUrl}}")
+    assert_nil(UsageIndex.origin_of("/relative"))
+  end)
+
+  for _, b in ipairs({ current, sibling, foreign }) do vim.api.nvim_buf_delete(b, { force = true }) end
+  vim.fn.delete(root_a, "rf")
+  vim.fn.delete(root_b, "rf")
+end)
+
+describe("Editor intelligence: sent-request history hardening", function()
+  Store.clear_history()
+  local buf = new_buf({
+    "### Search",
+    "GET https://api.test/search?size=50&q={{term}}&api%5Fkey=literal",
+    "",
+    "### Edit",
+    "GET https://api.test/search?",
+    "",
+  })
+  local blocks = Document.parse_document(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  Store.add_response({
+    id = Store.next_id(), status = 200, headers = {}, body = "",
+    request_ref = RequestId.from_block(blocks[1], buf, blocks),
+    url = "https://api.test/search?size=50&q=resolved-secret&api%5Fkey=literal",
+  }, { method = "GET", url = "https://api.test/search?size=50&q=resolved-secret&api%5Fkey=literal", headers = {}, body = "" })
+
+  it("reuses literal values but never resolved template values", function()
+    set_line(buf, 4, "GET https://api.test/search?q=")
+    local items = complete(buf, 4)
+    assert_nil(items["resolved-secret"], "a resolved {{term}} must not resurface")
+    set_line(buf, 4, "GET https://api.test/search?size=")
+    items = complete(buf, 4)
+    assert_not_nil(items["50"], "literal values are reused")
+  end)
+
+  it("decodes percent-encoded names before sensitivity checks", function()
+    set_line(buf, 4, "GET https://api.test/search?api_key=")
+    local items = complete(buf, 4)
+    assert_nil(items["literal"], "api%5Fkey is api_key")
+  end)
+
+  vim.api.nvim_buf_delete(buf, { force = true })
+  Store.clear_history()
+end)
+
+describe("Editor intelligence: full-token replacement", function()
+  Store.clear_history()
+  local buf = new_buf({
+    "### Login",
+    "# @name auth",
+    "POST https://api.test/login",
+    "",
+    "### Search",
+    "# @name search",
+    "# @assert body $.total == 1",
+    "GET https://api.test/search?store=001&page=2",
+    "Accept: text/html",
+    "",
+    "### Scratch",
+    "GET https://api.test/search?store=001&page=2",
+    "Content-Type: application/xml",
+    "X-Token: {{auth.response.body.$.access_token}}",
+    "",
+  })
+  record(buf, 1, vim.json.encode({ access_token = "abc", expires_in = 3600 }))
+  record(buf, 2, vim.json.encode({ total = 206, totalPages = 21 }))
+  local ASSERT, REQUEST, HEADER, TOKEN = 6, 11, 12, 13
+
+  it("replaces a whole header value when completing mid-token", function()
+    assert_equal(accept(buf, HEADER, #"Content-Type: applica", "application/json"), "Content-Type: application/json")
+  end)
+
+  it("keeps header parameters after `;`", function()
+    set_line(buf, HEADER, "Content-Type: application/xml; charset=utf-8")
+    assert_equal(accept(buf, HEADER, #"Content-Type: appl", "application/json"), "Content-Type: application/json; charset=utf-8")
+  end)
+
+  it("replaces only the query value under the cursor", function()
+    set_line(buf, REQUEST, "GET https://api.test/search?store=0x1&page=2")
+    assert_equal(accept(buf, REQUEST, #"GET https://api.test/search?store=0", "001"), "GET https://api.test/search?store=001&page=2")
+  end)
+
+  it("keeps an existing `=value` when completing a query name", function()
+    set_line(buf, REQUEST, "GET https://api.test/search?stx=001&page=2")
+    assert_equal(accept(buf, REQUEST, #"GET https://api.test/search?st", "store"), "GET https://api.test/search?store=001&page=2")
+  end)
+
+  it("replaces whole JSONPath keys in assertions and chaining", function()
+    set_line(buf, ASSERT, "# @assert body $.totalXX == 1")
+    assert_equal(accept(buf, ASSERT, #"# @assert body $.tot", "totalPages"), "# @assert body $.totalPages == 1")
+    set_line(buf, TOKEN, "X-Token: {{auth.response.body.$.accXX}}")
+    assert_equal(accept(buf, TOKEN, #"X-Token: {{auth.response.body.$.acc", "access_token"), "X-Token: {{auth.response.body.$.access_token}}")
+  end)
+
+  it("replaces whole assertion tokens and the expected value", function()
+    set_line(buf, ASSERT, "# @assert bo $.total == 1")
+    assert_equal(accept(buf, ASSERT, #"# @assert b", "body"), "# @assert body $.total == 1")
+    set_line(buf, ASSERT, "# @assert body $.total == 999")
+    assert_equal(accept(buf, ASSERT, #"# @assert body $.total == ", "206"), "# @assert body $.total == 206")
+  end)
+
+  it("does not duplicate a reference path that already continues", function()
+    set_line(buf, TOKEN, "X-Token: {{auth.response.bo.$.access_token}}")
+    assert_equal(accept(buf, TOKEN, #"X-Token: {{auth.response.bo", "body.$."), "X-Token: {{auth.response.body.$.access_token}}")
+  end)
+
+  vim.api.nvim_buf_delete(buf, { force = true })
+  Store.clear_history()
+end)
+
+describe("Editor intelligence: assertion literals match runtime semantics", function()
+  local samples = {
+    { "quotes", [[{"v": "Hello \"World\""}]] },
+    { "backslash", [[{"v": "C:\\path\\file"}]] },
+    { "newline", [[{"v": "line1\nline2"}]] },
+    { "unicode", [[{"v": "ação 日本 😀"}]] },
+    { "escaped unicode", [[{"v": "\u00e7\u00e3o"}]] },
+    { "slash", [[{"v": "application/json"}]] },
+    { "true", [[{"v": true}]] },
+    { "false", [[{"v": false}]] },
+    { "null", [[{"v": null}]] },
+    { "integer", [[{"v": 3600}]] },
+    { "negative", [[{"v": -42}]] },
+    { "float", [[{"v": 0.30000000000000004}]] },
+    { "exponent", [[{"v": 1.5e300}]] },
+    { "empty", [[{"v": ""}]] },
+  }
+
+  for _, sample in ipairs(samples) do
+    it("round-trips " .. sample[1] .. " through completion, parse and evaluate", function()
+      Store.clear_history()
+      local buf = new_buf({
+        "### Literal",
+        "# @assert body $.v == ",
+        "GET https://api.test/literal",
+        "",
+      })
+      local resp = record(buf, 1, sample[2])
+      local _, list = complete(buf, 1)
+      local suggestion
+      for _, item in ipairs(list) do
+        if item.detail == "Observed in latest response" then suggestion = item end
+      end
+      assert_not_nil(suggestion, "an observed value should be suggested")
+      vim.lsp.util.apply_text_edits({ suggestion.textEdit }, buf, "utf-8")
+      local line = vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1]
+      local expr = line:match("@assert%s+(.*)$")
+      local assertion, err = Assertions.parse(expr)
+      assert_not_nil(assertion, err)
+      local ok, _, msg = Assertions.evaluate(assertion, resp)
+      assert_true(ok, "generated assertion must pass against its own response: " .. expr .. " " .. tostring(msg))
+      vim.api.nvim_buf_delete(buf, { force = true })
+      Store.clear_history()
+    end)
+  end
+
+  it("keeps legacy literals that are not valid JSON strings", function()
+    local a = Assertions.parse([[body $.path == "C:\path"]])
+    assert_equal(a.expected, [[C:\path]])
+    a = Assertions.parse([[body $.v == 'single "quoted"']])
+    assert_equal(a.expected, [[single "quoted"]])
+  end)
+end)
+
+describe("Editor intelligence: template contexts take precedence in assertions", function()
+  Store.clear_history()
+  local buf = new_buf({
+    "@product_id = 42",
+    "",
+    "### Login",
+    "# @name auth",
+    "POST https://api.test/login",
+    "",
+    "### Product",
+    "# @assert body $.id == {{product_",
+    "GET https://api.test/products/1",
+    "",
+  })
+  record(buf, 1, vim.json.encode({ access_token = "abc", user_id = 7 }))
+
+  it("runs variable completion inside an assertion value", function()
+    local items = complete(buf, 7)
+    assert_not_nil(items["product_id"], "document variables are completed inside # @assert")
+    assert_nil(items["=="], "assertion operators do not hijack template contexts")
+  end)
+
+  it("runs chaining completion inside an assertion value", function()
+    set_line(buf, 7, "# @assert body $.id == {{auth.response.body.$.")
+    local items = complete(buf, 7)
+    assert_not_nil(items["user_id"], "chained response structure is completed")
+  end)
+
+  vim.api.nvim_buf_delete(buf, { force = true })
+  Store.clear_history()
+end)
+
+describe("Editor intelligence: LSP position encoding", function()
+  it("converts UTF-16 code units and UTF-8 bytes", function()
+    local line = "q=ação😀x"
+    -- "ç" and "ã" are 2 bytes / 1 unit, "😀" is 4 bytes / 2 units
+    assert_equal(Position.to_byte(line, 4, "utf-16"), 5)
+    assert_equal(Position.from_byte(line, 7, "utf-16"), 5)
+    assert_equal(Position.from_byte(line, #line, "utf-16"), 9)
+    assert_equal(Position.to_byte(line, 9, "utf-16"), #line)
+    assert_equal(Position.to_byte(line, 7, "utf-8"), 7)
+  end)
+
+  --- Request completion through a real client and apply the chosen item.
+  local function client_accept(client, buf, lnum, byte_col, label)
+    local line = vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1]
+    local params = {
+      textDocument = { uri = vim.uri_from_bufnr(buf) },
+      position = { line = lnum, character = Position.from_byte(line, byte_col, client.offset_encoding) },
+    }
+    local result
+    local function handler(err, res)
+      assert_nil(err)
+      result = res
+    end
+    -- Neovim 0.11 made `request` a method; earlier releases expose a closure
+    if vim.fn.has("nvim-0.11") == 1 then
+      client:request("textDocument/completion", params, handler, buf)
+    else
+      client.request("textDocument/completion", params, handler, buf)
+    end
+    assert_true(vim.wait(2000, function() return result ~= nil end, 10), "completion response")
+    for _, item in ipairs(result.items or result) do
+      if item.label == label then
+        vim.lsp.util.apply_text_edits({ item.textEdit }, buf, client.offset_encoding)
+        return vim.api.nvim_buf_get_lines(buf, lnum, lnum + 1, false)[1]
+      end
+    end
+    error("item not returned by the server: " .. label)
+  end
+
+  local lines = {
+    "### Search",
+    "GET https://api.test/products?q=ação&size=20",
+    "X-Note: café 😀 {{$uuid}}",
+    "",
+    "### Edit",
+    "GET https://api.test/products?q=ação&si",
+    "Cache-Control: no-ca",
+    "",
+  }
+
+  local function check(client, buf)
+    local got = client_accept(client, buf, 5, #lines[6], "size")
+    assert_equal(got, "GET https://api.test/products?q=ação&size=")
+    got = client_accept(client, buf, 6, #"Cache-Control: no-ca", "no-cache")
+    assert_equal(got, "Cache-Control: no-cache")
+    -- Multibyte text (including a surrogate pair) before the cursor
+    vim.api.nvim_buf_set_lines(buf, 5, 6, false, { "GET https://api.test/products?note=😀ação&size=2" })
+    got = client_accept(client, buf, 5, #"GET https://api.test/products?note=😀ação&size=", "20")
+    assert_equal(got, "GET https://api.test/products?note=😀ação&size=20")
+  end
+
+  local function stop(client)
+    if vim.fn.has("nvim-0.11") == 1 then client:stop(true) else client.stop(true) end
+  end
+
+  it("negotiates UTF-8 with Nuntio's own client and edits multibyte lines correctly", function()
+    local buf = new_buf(lines)
+    vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. "-utf8.http")
+    local client_id = require("nuntio.lsp").attach(buf)
+    assert_not_nil(client_id)
+    local client = vim.lsp.get_client_by_id(client_id)
+    assert_equal(client.offset_encoding, "utf-8")
+    assert_equal(client.server_capabilities.positionEncoding, "utf-8")
+    check(client, buf)
+    stop(client)
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it("falls back to UTF-16 for clients that do not request UTF-8", function()
+    local buf = new_buf(lines)
+    vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. "-utf16.http")
+    local client_id = vim.lsp.start({
+      name = "nuntio-lsp-utf16-test",
+      cmd = require("nuntio.lsp.server").create_server(),
+      root_dir = vim.fn.tempname(),
+      bufnr = buf,
+    })
+    local client = vim.lsp.get_client_by_id(client_id)
+    assert_true(vim.wait(2000, function() return client.initialized or client.server_capabilities ~= nil end, 10))
+    assert_equal(client.offset_encoding, "utf-16")
+    assert_equal(client.server_capabilities.positionEncoding, "utf-16")
+    -- Cursor after "ação": byte and UTF-16 columns differ by two here
+    check(client, buf)
+    stop(client)
     vim.api.nvim_buf_delete(buf, { force = true })
   end)
 end)

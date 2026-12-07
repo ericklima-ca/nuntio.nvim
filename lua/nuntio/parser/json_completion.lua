@@ -1,5 +1,6 @@
 local JsonCursor = require("nuntio.parser.json_cursor")
 local JqContext = require("nuntio.parser.jq.context")
+local Sensitive = require("nuntio.sensitive")
 
 local M = {}
 
@@ -202,13 +203,7 @@ local function resolve_nodes(tree, tokens, max_samples, initial_nodes)
 end
 
 local function sensitive_key(key)
-  local lower = (key or ""):lower()
-  return lower:find("token", 1, true)
-    or lower:find("password", 1, true)
-    or lower:find("authorization", 1, true)
-    or lower:find("secret", 1, true)
-    or lower:find("api_key", 1, true)
-    or lower:find("api-key", 1, true)
+  return Sensitive.is_sensitive_name(key)
 end
 
 local function make_candidate(label, insert_text, node, coverage, opts)

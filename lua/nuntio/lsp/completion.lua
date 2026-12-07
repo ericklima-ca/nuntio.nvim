@@ -261,17 +261,19 @@ function M.get_completions(bufnr, lnum, col)
   local items = {}
   local blocks = Document.parse_document(lines)
 
-  -- 0a. Response-aware `# @assert` completion (subjects, JSONPath, headers, operators, observed values)
+  -- 0a. Response-aware chaining: {{name.response.body.$.<path>, .headers.<name>, ...
+  --     Template contexts always take precedence, including inside `# @assert` lines.
+  local chain_items = ResponseCompletion.chain_completions(bufnr, blocks, line, lnum, col)
+  if chain_items then
+    return { isIncomplete = true, items = chain_items }
+  end
+
+  -- 0b. Response-aware `# @assert` completion (subjects, JSONPath, headers, operators,
+  --     observed values). Returns nil inside an open `{{` so variable completion runs.
   local assert_items = ResponseCompletion.assert_completions(
     bufnr, blocks, Document.get_block_at_line(blocks, lnum + 1), line, lnum, col)
   if assert_items then
     return { isIncomplete = true, items = assert_items }
-  end
-
-  -- 0b. Response-aware chaining: {{name.response.body.$.<path>, .headers.<name>, ...
-  local chain_items = ResponseCompletion.chain_completions(bufnr, blocks, line, lnum, col)
-  if chain_items then
-    return { isIncomplete = true, items = chain_items }
   end
 
   -- 1. Check for template variable {{...}}
@@ -317,12 +319,16 @@ function M.get_completions(bufnr, lnum, col)
   if header_name and not is_method_line and not in_body then
     local h_lower = header_name:lower()
     local value_start = #prefix - #header_val_prefix
+    -- Replace the whole value under the cursor, up to a `;` parameter or the end
+    -- of the line, so completing inside `applica|tion/xml` leaves no stale suffix
+    local value_end = ResponseCompletion.token_end(line, col, "[^;]")
+    while value_end > col and line:sub(value_end, value_end):match("%s") do value_end = value_end - 1 end
     local seen_values = {}
     local function add_value(label, detail, doc, sort_group)
       if seen_values[label] then return end
       seen_values[label] = true
       table.insert(items, make_edit_item(
-        label, Sources.kinds.EnumMember, detail, doc, label, lnum, value_start, col,
+        label, Sources.kinds.EnumMember, detail, doc, label, lnum, value_start, value_end,
         sort_group .. string.format("%03d", #items)))
     end
 
@@ -335,7 +341,7 @@ function M.get_completions(bufnr, lnum, col)
       for _, auth in ipairs(Sources.auth_schemes) do
         table.insert(items, make_edit_item(
           auth.name, Sources.kinds.EnumMember, "Auth Scheme", auth.doc, auth.insert_text,
-          lnum, value_start, col, "1" .. string.format("%03d", #items)))
+          lnum, value_start, value_end, "1" .. string.format("%03d", #items)))
         seen_values[auth.insert_text] = true
       end
     end
@@ -345,7 +351,7 @@ function M.get_completions(bufnr, lnum, col)
 
     -- Values already used for this header in the document, other open .http buffers
     if in_headers then
-      local used = UsageIndex.headers(bufnr, lines)[h_lower]
+      local used = UsageIndex.headers(bufnr, lines, UsageIndex.origin_of(req_url))[UsageIndex.key(header_name)]
       if used then
         for _, value in ipairs(used.value_order) do
           if value ~= header_val_prefix then
@@ -423,9 +429,11 @@ function M.get_completions(bufnr, lnum, col)
     local value_name, value_partial = url_prefix:match("[?&]([^&=?#]+)=([^&#]*)$")
     local name_partial = not value_name and url_prefix:match("[?&]([^&=?#]*)$") or nil
     if value_name or name_partial then
-      local usage = UsageIndex.query_params(bufnr, lines)
+      local usage = UsageIndex.query_params(bufnr, lines, UsageIndex.origin_of(req_url))
       if value_name then
         local start_col = col - #value_partial
+        -- The value runs until the next `&`, `#` or whitespace
+        local end_col = ResponseCompletion.token_end(line, col, "[^&#%s]")
         local seen = {}
         local ep = oa_spec and req_method and OpenApiSpec.match_request(oa_spec, req_method, url_prefix) or nil
         for _, p in ipairs((ep and ep.parameters) or {}) do
@@ -434,17 +442,17 @@ function M.get_completions(bufnr, lnum, col)
               local v = tostring(ev)
               if not seen[v] then
                 seen[v] = true
-                table.insert(items, make_edit_item(v, Sources.kinds.EnumMember, "OpenAPI enum (" .. value_name .. ")", p.description, v, lnum, start_col, col, "0" .. string.format("%03d", #items)))
+                table.insert(items, make_edit_item(v, Sources.kinds.EnumMember, "OpenAPI enum (" .. value_name .. ")", p.description, v, lnum, start_col, end_col, "0" .. string.format("%03d", #items)))
               end
             end
           end
         end
-        local entry = usage[value_name:lower()]
+        local entry = usage[UsageIndex.key(value_name)]
         if entry then
           for _, v in ipairs(entry.value_order) do
             if not seen[v] and v ~= value_partial then
               seen[v] = true
-              table.insert(items, make_edit_item(v, Sources.kinds.Value, "Used in " .. UsageIndex.describe_origin(entry.values[v]), nil, v, lnum, start_col, col, "1" .. string.format("%03d", #items)))
+              table.insert(items, make_edit_item(v, Sources.kinds.Value, "Used in " .. UsageIndex.describe_origin(entry.values[v]), nil, v, lnum, start_col, end_col, "1" .. string.format("%03d", #items)))
             end
           end
         end
@@ -452,10 +460,22 @@ function M.get_completions(bufnr, lnum, col)
       end
 
       local start_col = col - #name_partial
+      -- The name runs until `=`, `&`, `#` or whitespace; keep an existing `=value`
+      local end_col = ResponseCompletion.token_end(line, col, "[^=&#%s]")
+      local has_value = line:sub(end_col + 1, end_col + 1) == "="
       local seen = {}
-      for _, item in ipairs(items) do seen[item.label:lower()] = true end
+      for _, item in ipairs(items) do
+        seen[UsageIndex.key(item.label)] = true
+        -- OpenAPI names (inserted above) get the same full-token replacement
+        item.textEdit = {
+          newText = has_value and item.label or (item.label .. "="),
+          range = { start = { line = lnum, character = start_col }, ["end"] = { line = lnum, character = end_col } },
+        }
+        item.insertText = nil
+        item.filterText = item.label
+      end
       local typed_here = {}
-      for _, pair in ipairs(UsageIndex.query_pairs(url_prefix)) do typed_here[pair.name:lower()] = true end
+      for _, pair in ipairs(UsageIndex.query_pairs(url_prefix)) do typed_here[UsageIndex.key(pair.name)] = true end
       local names = vim.tbl_keys(usage)
       table.sort(names, function(a, b)
         if usage[a].count ~= usage[b].count then return usage[a].count > usage[b].count end
@@ -463,9 +483,9 @@ function M.get_completions(bufnr, lnum, col)
       end)
       for _, key in ipairs(names) do
         local entry = usage[key]
-        if not seen[key] and (not typed_here[key] or key == name_partial:lower()) then
+        if not seen[key] and (not typed_here[key] or key == UsageIndex.key(name_partial)) then
           seen[key] = true
-          table.insert(items, make_edit_item(entry.name, Sources.kinds.Field, "Query param · used in " .. UsageIndex.describe_origin(entry.origins), nil, entry.name .. "=", lnum, start_col, col, "1" .. string.format("%03d", #items)))
+          table.insert(items, make_edit_item(entry.name, Sources.kinds.Field, "Query param · used in " .. UsageIndex.describe_origin(entry.origins), nil, has_value and entry.name or (entry.name .. "="), lnum, start_col, end_col, "1" .. string.format("%03d", #items)))
         end
       end
       return { isIncomplete = false, items = items }
@@ -572,7 +592,7 @@ function M.get_completions(bufnr, lnum, col)
       end
     end
     -- Custom headers discovered in this document and other open .http buffers
-    for key, entry in pairs(UsageIndex.headers(bufnr, lines)) do
+    for key, entry in pairs(UsageIndex.headers(bufnr, lines, UsageIndex.origin_of(req_url))) do
       if not seen_h[key] then
         seen_h[key] = true
         local examples = {}

@@ -42,6 +42,10 @@ function M.attach(bufnr)
     name = M.SERVER_NAME,
     cmd = Server.create_server(),
     root_dir = root_dir,
+    -- Providers compute UTF-8 byte columns; agree on UTF-8 on both ends so
+    -- accented and multibyte text never shifts positions or replacement ranges
+    offset_encoding = "utf-8",
+    init_options = { position_encoding = "utf-8" },
     bufnr = bufnr,
     on_attach = function(client, b)
       if lsp_cfg.diagnostics ~= false then

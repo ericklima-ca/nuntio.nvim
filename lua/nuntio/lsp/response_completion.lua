@@ -13,6 +13,7 @@ local JsonCompletion = require("nuntio.parser.json_completion")
 local JsonPath = require("nuntio.parser.jsonpath")
 local RequestId = require("nuntio.request_id")
 local RequestIndex = require("nuntio.parser.request_index")
+local Sensitive = require("nuntio.sensitive")
 local Sources = require("nuntio.lsp.sources")
 local Store = require("nuntio.store")
 
@@ -33,14 +34,17 @@ local function completion_settings()
   return filter_cfg.completion or {}
 end
 
-local function sensitive_name(name)
-  local lower = (name or ""):lower()
-  for _, needle in ipairs({ "token", "password", "passwd", "secret", "authorization", "api_key", "api-key", "apikey", "cookie", "session" }) do
-    if lower:find(needle, 1, true) then return true end
-  end
-  return false
+--- 0-based end column of the token that continues at `col`: the cursor
+--- column plus the run of `class` characters following it on the line.
+---@param line string
+---@param col integer 0-based cursor column
+---@param class string Lua pattern character class, e.g. "%S" or "[%w_%-]"
+---@return integer
+local function token_end(line, col, class)
+  local suffix = line:sub(col + 1):match("^" .. class .. "*") or ""
+  return col + #suffix
 end
-M.sensitive_name = sensitive_name
+M.token_end = token_end
 
 local function text_edit_item(label, kind, detail, doc, new_text, lnum, start_col, end_col, extra)
   local item = {
@@ -106,8 +110,11 @@ end
 ---@param lnum integer 0-based line
 ---@param line_offset integer 0-based column where `expression` begins on the line
 ---@param prefix_text? string Text prepended to every inserted value
+---@param line? string Full line text: the replacement then also covers the rest
+---  of the key or index under the cursor, so completing inside an existing path
+---  never leaves a stale suffix behind
 ---@return table[]
-function M.json_path_items(tree, expression, cursor_in_expr, lnum, line_offset, prefix_text)
+function M.json_path_items(tree, expression, cursor_in_expr, lnum, line_offset, prefix_text, line)
   local cfg = completion_settings()
   local result = JsonCompletion.complete({
     tree = tree,
@@ -120,6 +127,11 @@ function M.json_path_items(tree, expression, cursor_in_expr, lnum, line_offset, 
     mask_sensitive_values = cfg.mask_sensitive_values ~= false,
     preview_max_length = cfg.preview_max_length or 48,
   })
+  local replace_end = line_offset + result.replace_end
+  if line and result.replace_end == cursor_in_expr then
+    local class = result.status == "indices" and "[%d%]]" or "[%w_%-]"
+    replace_end = token_end(line, line_offset + cursor_in_expr, class)
+  end
   local items = {}
   for idx, candidate in ipairs(result.candidates) do
     local detail = candidate.detail or ""
@@ -135,7 +147,7 @@ function M.json_path_items(tree, expression, cursor_in_expr, lnum, line_offset, 
       (prefix_text or "") .. candidate.insert_text,
       lnum,
       line_offset + result.replace_start,
-      line_offset + result.replace_end,
+      replace_end,
       { sortText = string.format("%04d", idx) }
     )
   end
@@ -150,7 +162,7 @@ end
 ---@param end_col integer
 ---@return table[]
 function M.root_items(tree, lnum, start_col, end_col)
-  local items = M.json_path_items(tree, "$.", 2, lnum, 0)
+  local items = M.json_path_items(tree, "$.", 2, lnum, 0, nil)
   for _, item in ipairs(items) do
     item.textEdit.newText = "$" .. item.textEdit.newText
     item.textEdit.range.start.character = start_col
@@ -179,7 +191,7 @@ end
 
 local function masked_preview(name, value)
   if value == nil then return "" end
-  if sensitive_name(name) then return "[masked]" end
+  if Sensitive.is_sensitive_name(name) then return "[masked]" end
   local s = tostring(value)
   if #s > 48 then s = s:sub(1, 45) .. "..." end
   return s
@@ -218,14 +230,14 @@ function M.chain_completions(bufnr, blocks, line, lnum, col)
     if not tree then return {} end
     local path_col = col - #body_path
     if body_path == "" or body_path == "$" then
-      return M.root_items(tree, lnum, path_col, col)
+      return M.root_items(tree, lnum, path_col, token_end(line, col, "[%w_%-%$]"))
     end
     if body_path:sub(1, 1) == "$" then
-      return M.json_path_items(tree, body_path, #body_path, lnum, path_col)
+      return M.json_path_items(tree, body_path, #body_path, lnum, path_col, nil, line)
     end
     -- `body.a.b` (implicit root): evaluate as `$.a.b`, aligning the virtual
     -- `$.` so that its `.` is the real separator after `body`.
-    return M.json_path_items(tree, "$." .. body_path, #body_path + 2, lnum, path_col - 2)
+    return M.json_path_items(tree, "$." .. body_path, #body_path + 2, lnum, path_col - 2, nil, line)
   end
 
   -- {{name.response.headers.<partial>
@@ -233,10 +245,11 @@ function M.chain_completions(bufnr, blocks, line, lnum, col)
   if header_partial then
     local items = {}
     local start_col = col - #header_partial
+    local end_col = token_end(line, col, "[%w_%-]")
     for _, h in ipairs(response_header_names(resp)) do
       items[#items + 1] = text_edit_item(
         h, Sources.kinds.Property, "Response header  " .. masked_preview(h, header_value(resp, h)),
-        nil, h, lnum, start_col, col)
+        nil, h, lnum, start_col, end_col)
     end
     return items
   end
@@ -246,10 +259,12 @@ function M.chain_completions(bufnr, blocks, line, lnum, col)
   if cookie_partial then
     local items = {}
     local start_col = col - #cookie_partial
+    local end_col = token_end(line, col, "[%w_%-]")
+    local continues = line:sub(end_col + 1, end_col + 1) == "."
     local names = vim.tbl_keys((resp and resp.cookies) or {})
     table.sort(names)
     for _, c in ipairs(names) do
-      items[#items + 1] = text_edit_item(c, Sources.kinds.Property, "Response cookie  [masked]", nil, c .. ".value", lnum, start_col, col)
+      items[#items + 1] = text_edit_item(c, Sources.kinds.Property, "Response cookie  [masked]", nil, continues and c or (c .. ".value"), lnum, start_col, end_col)
     end
     return items
   end
@@ -263,8 +278,12 @@ function M.chain_completions(bufnr, blocks, line, lnum, col)
       { "cookies.", "Response cookie" },
       { "status", "HTTP status code" },
     }
+    local end_col = token_end(line, col, "[%w_]")
+    -- When a path already continues after the word (`bo|dy.$.id`), only the word is replaced
+    local continues = line:sub(end_col + 1, end_col + 1) == "."
     for _, t in ipairs(targets) do
-      items[#items + 1] = text_edit_item(t[1], Sources.kinds.Reference, t[2], nil, t[1], lnum, rest_col, col)
+      local new_text = continues and t[1]:match("^[%w_]+") or t[1]
+      items[#items + 1] = text_edit_item(t[1], Sources.kinds.Reference, t[2], nil, new_text, lnum, rest_col, end_col)
     end
     return items
   end
@@ -310,10 +329,8 @@ end
 
 local function literal(value)
   local kind = lua_kind(value)
-  if kind == "null" then return "null" end
-  if kind == "string" then return vim.json.encode(value) end
-  if kind == "number" or kind == "boolean" then return tostring(value) end
-  return nil
+  if kind == "array" or kind == "object" then return nil end
+  return Assertions.encode_literal(value)
 end
 
 --- Resolve the actual value an assertion subject currently has.
@@ -350,6 +367,8 @@ function M.assert_completions(bufnr, blocks, block, line, lnum, col)
   local prefix = line:sub(1, col)
   local expr_start = prefix:match("^%s*#%s*@assert()%s")
   if not expr_start then return nil end
+  -- An open `{{` template takes precedence: variable and chaining completion handle it
+  if prefix:match("{{[^}]*$") then return nil end
   local expr = prefix:sub(expr_start)
   local expr_col = expr_start - 1 -- 0-based column of expr start on the line
 
@@ -365,12 +384,13 @@ function M.assert_completions(bufnr, blocks, block, line, lnum, col)
   local current = typing and tokens[#tokens] or ""
   local current_col = typing and (expr_col + positions[#positions] - 1) or col
   local done = typing and #tokens - 1 or #tokens -- completed tokens
+  local end_col = token_end(line, col, "%S") -- replace the whole token under the cursor
 
   -- 1. Subject
   if done == 0 then
     for _, subject in ipairs(Assertions.subjects) do
       if subject:sub(1, #current) == current then
-        items[#items + 1] = text_edit_item(subject, Sources.kinds.Keyword, "Assertion subject", SUBJECT_DOCS[subject], subject, lnum, current_col, col)
+        items[#items + 1] = text_edit_item(subject, Sources.kinds.Keyword, "Assertion subject", SUBJECT_DOCS[subject], subject, lnum, current_col, end_col)
       end
     end
     return items
@@ -388,11 +408,11 @@ function M.assert_completions(bufnr, blocks, block, line, lnum, col)
       local seen = {}
       for _, h in ipairs(response_header_names(resp)) do
         seen[h:lower()] = true
-        items[#items + 1] = text_edit_item(h, Sources.kinds.Property, "Latest response  " .. masked_preview(h, header_value(resp, h)), nil, h, lnum, current_col, col, { sortText = "0" .. h:lower() })
+        items[#items + 1] = text_edit_item(h, Sources.kinds.Property, "Latest response  " .. masked_preview(h, header_value(resp, h)), nil, h, lnum, current_col, end_col, { sortText = "0" .. h:lower() })
       end
       for _, h in ipairs(COMMON_RESPONSE_HEADERS) do
         if not seen[h:lower()] then
-          items[#items + 1] = text_edit_item(h, Sources.kinds.Property, "Response header", nil, h, lnum, current_col, col, { sortText = "1" .. h:lower() })
+          items[#items + 1] = text_edit_item(h, Sources.kinds.Property, "Response header", nil, h, lnum, current_col, end_col, { sortText = "1" .. h:lower() })
         end
       end
       return items
@@ -405,14 +425,14 @@ function M.assert_completions(bufnr, blocks, block, line, lnum, col)
       local tree = M.tree_for(resp)
       if tree then
         if current == "" or current == "$" then
-          items = M.root_items(tree, lnum, current_col, col)
+          items = M.root_items(tree, lnum, current_col, token_end(line, col, "[%w_%-%$]"))
         else
-          vim.list_extend(items, M.json_path_items(tree, current, #current, lnum, current_col))
+          vim.list_extend(items, M.json_path_items(tree, current, #current, lnum, current_col, nil, line))
         end
       end
       if current == "" then
         for _, op in ipairs({ "contains", "!contains", "matches", "exists" }) do
-          items[#items + 1] = text_edit_item(op, Sources.kinds.Operator, "Raw body operator", nil, op, lnum, current_col, col, { sortText = "z" .. op })
+          items[#items + 1] = text_edit_item(op, Sources.kinds.Operator, "Raw body operator", nil, op, lnum, current_col, end_col, { sortText = "z" .. op })
         end
       end
       return items
@@ -437,7 +457,7 @@ function M.assert_completions(bufnr, blocks, block, line, lnum, col)
       or Assertions.operators
     for idx, op in ipairs(ops) do
       if op:sub(1, #current) == current then
-        items[#items + 1] = text_edit_item(op, Sources.kinds.Operator, "Assertion operator", nil, op, lnum, current_col, col, { sortText = string.format("%02d", idx) })
+        items[#items + 1] = text_edit_item(op, Sources.kinds.Operator, "Assertion operator", nil, op, lnum, current_col, end_col, { sortText = string.format("%02d", idx) })
       end
     end
     return items
@@ -447,7 +467,8 @@ function M.assert_completions(bufnr, blocks, block, line, lnum, col)
   if done == op_index and has_actual then
     local op = tokens[op_index]
     if op == "exists" or op == "!exists" then return items end
-    local sensitive = (subject == "header" and sensitive_name(arg)) or (subject == "body" and sensitive_name(arg))
+    local sensitive = (subject == "header" and Sensitive.is_sensitive_name(arg))
+      or (subject == "body" and Sensitive.is_sensitive_path(arg))
     if sensitive then return items end
     local value = literal(actual)
     if subject == "duration" and type(actual) == "number" then
@@ -456,7 +477,10 @@ function M.assert_completions(bufnr, blocks, block, line, lnum, col)
       value = tostring(budget)
     end
     if value then
-      items[#items + 1] = text_edit_item(value, Sources.kinds.Value, "Observed in latest response", nil, value, lnum, current_col, col)
+      -- The expected value is the remainder of the line
+      local value_end = #(line:gsub("%s+$", ""))
+      if value_end < col then value_end = col end
+      items[#items + 1] = text_edit_item(value, Sources.kinds.Value, "Observed in latest response", nil, value, lnum, current_col, value_end)
     end
   end
   return items

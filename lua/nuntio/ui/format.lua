@@ -343,7 +343,7 @@ function M.sanitize_url(url)
       local k, v = pair:match("^([^=]+)=(.*)$")
       if k and v then
         local lk = k:lower()
-        if SENSITIVE_QUERY_KEYS[lk] or lk:find("token", 1, true) or lk:find("secret", 1, true) or lk:find("password", 1, true) or lk:find("apikey", 1, true) or lk:find("api_key", 1, true) then
+        if SENSITIVE_QUERY_KEYS[lk] or require("nuntio.sensitive").is_sensitive_name(k) then
           table.insert(parts, k .. "=***")
         else
           table.insert(parts, pair)

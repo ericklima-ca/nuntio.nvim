@@ -60,7 +60,14 @@ end
 ---@return any
 local function parse_literal(raw)
   local first, last = raw:sub(1, 1), raw:sub(-1)
-  if #raw >= 2 and (first == '"' or first == "'") and first == last then
+  if #raw >= 2 and first == '"' and last == '"' then
+    -- Double-quoted literals use JSON string escapes (`\"`, `\\`, `\n`, `\u00e7`).
+    -- Text that is not a valid JSON string keeps the legacy verbatim meaning.
+    local ok, decoded = pcall(vim.json.decode, raw)
+    if ok and type(decoded) == "string" then return decoded end
+    return raw:sub(2, -2)
+  end
+  if #raw >= 2 and first == "'" and last == "'" then
     return raw:sub(2, -2)
   end
   if raw == "true" then return true end
@@ -69,6 +76,37 @@ local function parse_literal(raw)
   local num = tonumber(raw)
   if num ~= nil then return num end
   return raw
+end
+
+local JSON_ESCAPES = { ['"'] = '\\"', ["\\"] = "\\\\", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t", ["\b"] = "\\b", ["\f"] = "\\f" }
+
+--- Encode a value as an assertion literal that `parse` reads back as the same
+--- value. Strings become JSON-escaped double-quoted literals (UTF-8 kept as is,
+--- `/` not escaped); numbers use the shortest round-tripping form.
+---@param value any
+---@return string|nil literal nil for tables and other non-scalar values
+function M.encode_literal(value)
+  local t = type(value)
+  if value == nil or value == vim.NIL or value == M.NULL then return "null" end
+  if t == "boolean" then return tostring(value) end
+  if t == "number" then
+    if value ~= value or value == math.huge or value == -math.huge then return nil end
+    if value == math.floor(value) and math.abs(value) < 2 ^ 53 then
+      return string.format("%d", value)
+    end
+    for _, precision in ipairs({ 15, 16, 17 }) do
+      local text = string.format("%." .. precision .. "g", value)
+      if tonumber(text) == value then return text end
+    end
+    return string.format("%.17g", value)
+  end
+  if t == "string" then
+    local escaped = value:gsub('[%c"\\]', function(ch)
+      return JSON_ESCAPES[ch] or string.format("\\u%04x", ch:byte())
+    end)
+    return '"' .. escaped .. '"'
+  end
+  return nil
 end
 
 --- Parse an assertion expression, e.g. `body $.id == 42`
