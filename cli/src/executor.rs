@@ -51,8 +51,8 @@ impl CancelHandle {
 /// Transport-independent response stream exposing response headers separately from
 /// incremental body chunk consumption.
 pub enum ResponseStream {
-    Native(NativeResponseStream),
-    Curl(CurlResponseStream),
+    Native(Box<NativeResponseStream>),
+    Curl(Box<CurlResponseStream>),
 }
 
 impl ResponseStream {
@@ -135,11 +135,11 @@ impl Executor {
             TransportBackend::Native(native) => native
                 .send(request, options, cancel_rx)
                 .await
-                .map(ResponseStream::Native),
+                .map(|s| ResponseStream::Native(Box::new(s))),
             TransportBackend::Curl(curl) => curl
                 .send(request, options, cancel_rx)
                 .await
-                .map(ResponseStream::Curl),
+                .map(|s| ResponseStream::Curl(Box::new(s))),
         }
     }
 }
