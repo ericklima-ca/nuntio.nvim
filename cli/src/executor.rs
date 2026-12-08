@@ -1,0 +1,145 @@
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::sync::watch;
+
+use crate::curl::{CurlResponseStream, CurlTransport};
+use crate::native::{NativeResponseStream, NativeTransport};
+use crate::resolver::ResolvedRequest;
+use crate::transport::{CompletionState, ResponseHead, ResponseTiming, TransportError};
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExecuteOptions {
+    pub timeout: Duration,
+    /// When `true` (explicit `--timeout` or per-request timeout), `timeout` bounds the
+    /// entire transfer even for established SSE streams. When `false` (default deadline),
+    /// an established SSE stream stays open until server close or cancellation.
+    pub enforce_timeout_on_sse: bool,
+}
+
+impl Default for ExecuteOptions {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_TIMEOUT,
+            enforce_timeout_on_sse: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CancelHandle {
+    tx: watch::Sender<bool>,
+}
+
+impl CancelHandle {
+    pub fn new() -> (Self, watch::Receiver<bool>) {
+        let (tx, rx) = watch::channel(false);
+        (Self { tx }, rx)
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+/// Transport-independent response stream exposing response headers separately from
+/// incremental body chunk consumption.
+pub enum ResponseStream {
+    Native(NativeResponseStream),
+    Curl(CurlResponseStream),
+}
+
+impl ResponseStream {
+    pub fn head(&self) -> &ResponseHead {
+        match self {
+            Self::Native(s) => s.head(),
+            Self::Curl(s) => s.head(),
+        }
+    }
+
+    pub fn body_bytes(&self) -> u64 {
+        match self {
+            Self::Native(s) => s.body_bytes(),
+            Self::Curl(s) => s.body_bytes(),
+        }
+    }
+
+    pub fn state(&self) -> CompletionState {
+        match self {
+            Self::Native(s) => s.state(),
+            Self::Curl(s) => s.state(),
+        }
+    }
+
+    pub fn timing(&self) -> ResponseTiming {
+        match self {
+            Self::Native(s) => s.timing(),
+            Self::Curl(s) => s.timing(),
+        }
+    }
+
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
+        match self {
+            Self::Native(s) => s.next_chunk().await,
+            Self::Curl(s) => s.next_chunk().await,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TransportBackend {
+    Native(NativeTransport),
+    Curl(CurlTransport),
+}
+
+/// Reusable request executor decoupled from CLI output and terminal rendering.
+/// Exposes response headers separately from body consumption so finite HTTP,
+/// SSE streams, the Neovim stdio bridge, and the TUI share one execution path.
+#[derive(Debug, Clone)]
+pub struct Executor {
+    backend: TransportBackend,
+}
+
+impl Executor {
+    pub fn new() -> Result<Self, TransportError> {
+        Ok(Self {
+            backend: TransportBackend::Native(NativeTransport::new()?),
+        })
+    }
+
+    pub fn with_transport(transport: NativeTransport) -> Self {
+        Self {
+            backend: TransportBackend::Native(transport),
+        }
+    }
+
+    pub fn with_curl(transport: CurlTransport) -> Self {
+        Self {
+            backend: TransportBackend::Curl(transport),
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        request: &ResolvedRequest,
+        options: ExecuteOptions,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<ResponseStream, TransportError> {
+        match &self.backend {
+            TransportBackend::Native(native) => native
+                .send(request, options, cancel_rx)
+                .await
+                .map(ResponseStream::Native),
+            TransportBackend::Curl(curl) => curl
+                .send(request, options, cancel_rx)
+                .await
+                .map(ResponseStream::Curl),
+        }
+    }
+}

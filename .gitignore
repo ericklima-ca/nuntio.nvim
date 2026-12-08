@@ -25,6 +25,9 @@ robots_output.txt
 *.log
 /tmp/
 
+# Rust CLI build outputs
+cli/target/
+
 # Private environment files (excluding repo examples)
 .env.local
 .env.*.local
