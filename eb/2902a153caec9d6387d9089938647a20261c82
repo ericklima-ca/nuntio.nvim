@@ -1,0 +1,19 @@
+cli/src/stdio.rs
+  s_b55b3d5b2e984a::t_ced7780b7f4bd0 1-288
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "eb2902a153caec9d6387d9089938647a20261c82",
+  "prompts": {},
+  "sessions": {
+    "s_b55b3d5b2e984a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f6e1dff8-ac64-4472-881e-e4968ebba308",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
