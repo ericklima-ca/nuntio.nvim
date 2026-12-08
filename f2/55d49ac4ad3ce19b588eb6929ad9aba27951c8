@@ -1,0 +1,40 @@
+lua/nuntio/store.lua
+  s_9c220d09008784::t_9dbe8066ecf9d6 23
+lua/nuntio/transport/event_stream.lua
+  s_9c220d09008784::t_4c1d02bb78cf59 1-52
+lua/nuntio/transport/curl.lua
+  s_9c220d09008784::t_d110299cbaacd8 11,384,387,389,399-400,439,475,491,499-500
+  s_9c220d09008784::t_0dba45bfafe6ec 2,12-16,30,88,108-113,141,143,155-158,163,303,305,307-308,313,334,340-383,385-386,388,390-398,405,409-418,422-424,426,428-438,440-442,444-445,447-448,457-458,460-461,472-474,476-482
+lua/nuntio/lsp/sources.lua
+  s_9c220d09008784::t_9efcdf250d1fa0 204
+lua/nuntio/ui/view.lua
+  s_9c220d09008784::t_1d2f9e4f6660ee 1430-1431
+  s_9c220d09008784::t_cdada86e9f93b3 222-231,1355-1366,1709-1730
+  s_9c220d09008784::t_cde8819f33a168 1367
+  s_9c220d09008784::t_71ddbb22f6b226 1731-1732
+lua/nuntio/runner.lua
+  s_9c220d09008784::t_9dbe8066ecf9d6 255-287,308-309,420-427,434-438,441-448,450
+README.md
+  s_9c220d09008784::t_9efcdf250d1fa0 39,564-573
+  s_9c220d09008784::t_7dea92fe328664 574
+tests/spec/integration_spec.lua
+  s_9c220d09008784::t_0b58cae0223c6c 7,17-18,21-43,89,135-202,220-233
+  s_9c220d09008784::t_1d2f9e4f6660ee 203-219,234
+  s_9c220d09008784::t_b9ee2dddedad3c 235
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f255d49ac4ad3ce19b588eb6929ad9aba27951c8",
+  "prompts": {},
+  "sessions": {
+    "s_9c220d09008784": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2533c-f193-7622-9681-a8916f35d057",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
