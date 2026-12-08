@@ -650,19 +650,25 @@ Defaults match Vim-friendly and arrow-key navigation (customizable in `~/.config
 | `/` | Contextual search (Projects, Workspace, Response, History, SSE Events) |
 | `Ctrl-p` | Fuzzy-find any request in the workspace |
 | `:` | Open searchable command palette |
-| `r` | Execute selected request explicitly (prompts on protected environments / destructive ops) |
+| `r` | Execute selected request explicitly (prompts on chained dependencies, `# @prompt`/`# @secret`, protected environments, or destructive ops) |
 | `c` | Cancel active execution or SSE stream |
+| `A` | Open Active Requests / Streams drawer (`Enter` inspect, `c` cancel selected, `C` cancel all active) |
 | `e` | Open request source at exact line in external editor (`config.general.editor` → `$VISUAL` → `$EDITOR`) |
-| `E` | Open Environment Manager & variable provenance inspector (`v` temporary secret reveal, `a`/`d`/`X` session overrides) |
-| `p` | Open Project Selector (`a` register, `d` remove without deleting files, `.` open CWD) |
+| `Ctrl-e` | Edit temporary in-memory request body in external `$EDITOR` (never modifies `.http` source files) |
+| `C` | Copy selected request as a POSIX-quoted `curl` command (secrets redacted by default unless `v` revealed) |
+| `E` | Open Environment Manager & variable provenance inspector (`v` temporary secret reveal, `a`/`d`/`X` session overrides; includes `# @env-json-key`/`# @env-header-key` exported vars) |
+| `p` | Open Project Selector (`a` register, `d` remove without deleting files, `.` open CWD; switches use cancellable async workspace indexing) |
 | `H` | Open paginated persistent SQLite Execution History (`Enter` inspect read-only, `D` diff) |
 | `S` | Open Settings & configuration provenance (`T` cycle theme live) |
 | `f` / `X` | Filter response with optional `jq` (with saved filters) / clear filter |
-| `P` / `t` / `w` | Toggle pretty JSON vs raw / interactive lazy JSON Tree (`Y` copy JSONPath) / line wrap |
-| `F` / `Space` | Toggle SSE follow-tail (or favorites filter in Workspace) / pause SSE display while keeping stream open |
-| `y` / `x` / `*` / `R` | Contextual copy / export raw bytes / toggle favorite / refresh workspace from disk |
+| `P` / `t` / `b` / `w` | Toggle pretty JSON vs raw / interactive lazy JSON Tree (`Y` copy JSONPath) / JSON Table view (for arrays of objects) / line wrap |
+| `F` / `Space` | Toggle SSE follow-tail (or favorites filter in Workspace) / toggle selected Param or Header enabled/disabled temporarily (or pause SSE display while keeping stream open) |
+| `y` / `x` / `*` / `R` | Contextual copy / export raw bytes / toggle favorite / async refresh workspace from disk |
 | `a` / `u` / `U` | Add temporary override / reset tab override / reset all temporary overrides |
 | `?` / `Esc` / `q` | Contextual help / close overlay or view / quit (prompts if requests are active) |
+
+Request Inspector tabs: `Params | Headers | Body | Variables | Preview | Source` (`Preview` renders non-mutating `<dynamic: $uuid>` / `<chain: ...>` placeholders and masked headers before hitting `r`).
+Response Inspector tabs: `Body | Headers | Stats | Tests | History | Events` (`Tests` displays `# @assert` pass/fail badges persisted in SQLite v2).
 
 ### Application Management Commands
 
@@ -715,14 +721,19 @@ Nuntio respects XDG conventions on Linux and macOS (`XDG_CONFIG_HOME`, `XDG_DATA
 # List runnable requests with 1-based index, line number, method, and name/heading
 nuntio list examples/demo.http
 
-# Run a single-request file directly
+# Run a single-request file directly (or open an interactive TTY picker on multi-request files)
 nuntio run requests.http
+nuntio run examples/demo.http
 
 # Select by positional name/heading, 1-based index, `#N`, or `<file>:<line>`
 nuntio run examples/demo.http create_session
 nuntio run examples/demo.http 4
 nuntio run examples/demo.http '#4'
 nuntio run examples/demo.http:64
+
+# Run chained requests (auto-resolves transitive prerequisites) & supply prompt/secret vars in CI
+nuntio run examples/demo.http chained_request --output json
+nuntio run examples/demo.http 18 --var userName=alice --var userPass=secret
 
 # Explicit selector flags for scripts/CI (--name, --index, --line are mutually exclusive)
 nuntio run examples/demo.http --name create_session --env dev \
@@ -737,18 +748,20 @@ nuntio run examples/demo.http 19 --transport curl --output json
 
 | Flag (`nuntio run`) | Default | Description |
 | --- | --- | --- |
-| `<file> [target]` | — | `.http`/`.rest` file (or `<file>:<line>`) and optional positional name, heading, `N`, or `#N`. |
+| `<file> [target]` | — | `.http`/`.rest` file (or `<file>:<line>`) and optional positional name, heading, `N`, or `#N`. Omit on a multi-request file in an interactive terminal to open a filterable TTY picker on stderr (stdout stays clean for piping); non-TTY still exits `2`. |
 | `--name <name>` | — | Exact, case-sensitive `# @name` or unique `### Heading` alias. |
 | `--index <N>` | — | 1-based runnable request index (as shown by `nuntio list`). |
 | `--line <N>` | — | 1-based line number inside the request block (equivalent to `<file>:<line>`). |
 | `--env <profile>` | config / `dev` | Environment profile discovered starting from the request file's directory. |
-| `--output body\|json\|jsonl` | `body` | Raw response bytes (no trailing newline), version 1 JSON object, or version 1 JSON Lines stream. |
+| `--output body\|json\|jsonl` | `body` | Raw response bytes (no trailing newline), version 1 JSON object (with optional `"assertions"` summary), or version 1 JSON Lines stream. |
 | `--transport native\|curl` | config / `native` | Native Reqwest client (`native`) or external `curl` compatibility mode (`curl`). |
 | `--timeout <duration>` | config / `60s` | Total request deadline (`500ms`, `10s`, `2m`, `1h`). Default deadline covers SSE establishment only; explicit `--timeout` bounds the full stream. |
+| `--var KEY=VALUE` | — | Repeatable variable override / non-interactive value for `# @prompt` and `# @secret`. |
+| `--no-deps` | off | Refuse to auto-execute chained prerequisites (exits `2` before sending). |
 | `--fail-on-http-error` | off | Exit `4` on HTTP 4xx/5xx after writing the response to stdout. |
 | `--no-history` | off | Skip writing execution metadata to SQLite history for this run. |
 
-**Exit codes**: `0` completed (including 4xx/5xx unless `--fail-on-http-error`), `2` invalid arguments / unreadable inputs / config error / selection error / unresolved variable / unsupported feature / non-TTY `tui` (zero outbound requests), `3` transport/TLS/timeout/incomplete transfer, `4` HTTP 4xx/5xx with `--fail-on-http-error`, `5` output write error, `130` cancelled (`Ctrl-C` / `SIGTERM`).
+**Exit codes**: `0` completed (including 4xx/5xx unless `--fail-on-http-error`), `2` invalid arguments / unreadable inputs / config error / selection error / unresolved variable / dependency cycle or ambiguity / unsupported feature / non-TTY `tui` (zero outbound requests), `3` transport/TLS/timeout/incomplete transfer, `4` HTTP 4xx/5xx with `--fail-on-http-error` (or failed chained prerequisite), `5` output write error, `6` `# @assert` failure (response output is still written first), `130` cancelled (`Ctrl-C` / `SIGTERM`).
 
 ### Standalone Engine vs Neovim Capabilities
 
@@ -757,9 +770,12 @@ Unsupported directives remain discoverable and inspectable in the TUI with exact
 | Capability | `nuntio.nvim` (`curl`) | `nuntio.nvim` (`native`) | Standalone CLI / TUI (`native`) | Standalone CLI / TUI (`--transport curl`) |
 | --- | --- | --- | --- | --- |
 | `.http`/`.rest` parsing, `### Shared`, `.env*`, `http-client*.env.json`, dynamic `$vars` | Yes | Yes | Yes | Yes |
+| `# @assert` assertions (`status`, `header`, JSONPath `body`, `duration`, `### Shared`) | Yes | Yes | Yes (exit `6` in CLI, `Tests` tab in TUI) | Yes |
+| Request chaining (`{{req.response...}}`, `{{req.request...}}`) & `# @env-json-key` / `# @env-header-key` | Yes | Yes | Yes (auto-ordered in CLI; explicit confirm in TUI) | Yes |
+| Body file includes (`<` / `<@`), response exports (`>>` / `>>!`), simplified `multipart/form-data`, `# @prompt` / `# @secret`, `# @jq` | Yes | Yes | Yes | Yes |
 | Live SSE streaming & cancellation | Yes | Yes | Yes (incl. structured SSE viewer) | Yes |
 | `# @curl-*`, `# @cookie-jar`, HTTP/3 | Yes | Rejected pre-send | Rejected pre-send | Yes (reserved output flags blocked) |
-| `# @assert`, request chaining (`{{req.response...}}`), `<` / `<@` body files, `>>` exports, `# @prompt`/`# @secret`, simplified multipart, `:Nuntio load`, OpenAPI | Yes | Yes (Lua-side) | Planned (Stage E; explicitly rejected pre-send) | Planned (Stage E; explicitly rejected pre-send) |
+| Load testing (`# @load`, `# @scenario`, `# @data`), OpenAPI LSP/browser | Yes | Yes (Lua-side) | Explicitly rejected pre-send | Explicitly rejected pre-send |
 
 ### Architecture Decision Records
 
