@@ -10,6 +10,7 @@ use crate::app::sanitize::{sanitize_terminal_inline, sanitize_terminal_text};
 use crate::tui::action::{InputPurpose, Panel, ResponseTab};
 use crate::tui::app::{InspectedResponse, TuiApp};
 use crate::tui::json_view::highlight_json_lines;
+use crate::tui::live_jq::LiveJqStatus;
 use crate::tui::views::{format_bytes, format_duration_clock, panel_block};
 
 pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -264,7 +265,113 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
         ]));
     }
-    if let Some(filter) = &app.applied_filter {
+    // Inline live `jq>` filter bar (pinned at top of Response Body — never covers the response!)
+    if let Some(jq) = &app.live_jq {
+        if let Some(save_name) = &jq.saving_name {
+            banners.push(Line::from(vec![
+                Span::styled(
+                    " Save jq filter as: ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{}_", sanitize_terminal_inline(save_name)),
+                    Style::default().fg(theme.foreground),
+                ),
+                Span::styled(
+                    "   (Enter save · Esc back to jq>)",
+                    Style::default().fg(theme.muted),
+                ),
+            ]));
+            banners.push(Line::from(vec![
+                Span::styled(" Expression: ", Style::default().fg(theme.muted)),
+                Span::styled(
+                    sanitize_terminal_inline(&jq.expression),
+                    Style::default().fg(theme.streaming),
+                ),
+            ]));
+        } else {
+            let safe_expr = sanitize_terminal_inline(&jq.expression);
+            let chars: Vec<char> = safe_expr.chars().collect();
+            let col = jq.cursor_col.min(chars.len());
+            let before: String = chars[..col].iter().collect();
+            let cursor_ch = chars.get(col).copied().unwrap_or(' ');
+            let after: String = if col < chars.len() {
+                chars[col + 1..].iter().collect()
+            } else {
+                String::new()
+            };
+
+            let (status_text, status_color) = match &jq.status {
+                LiveJqStatus::Idle => (" [Live]".to_string(), theme.muted),
+                LiveJqStatus::Running => (" [Filtering…]".to_string(), theme.streaming),
+                LiveJqStatus::Ok { bytes, truncated } => {
+                    let tr = if *truncated { " · TRUNC" } else { "" };
+                    (
+                        format!(" [✓ {}{tr}]", format_bytes(*bytes as u64)),
+                        theme.success,
+                    )
+                }
+                LiveJqStatus::Error(err) => {
+                    let short: String = sanitize_terminal_inline(err).chars().take(48).collect();
+                    (format!(" [⚠ {short}]"), theme.warning)
+                }
+            };
+
+            banners.push(Line::from(vec![
+                Span::styled(
+                    " jq> ",
+                    Style::default()
+                        .fg(theme.streaming)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(before, Style::default().fg(theme.foreground)),
+                Span::styled(
+                    cursor_ch.to_string(),
+                    Style::default()
+                        .bg(theme.accent)
+                        .fg(theme.selection_foreground)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(after, Style::default().fg(theme.foreground)),
+                Span::styled(status_text, Style::default().fg(status_color)),
+            ]));
+
+            // Second inline line: instant JSON key completions + concise hints
+            let mut hint_spans: Vec<Span<'_>> = Vec::new();
+            if !jq.suggestions.is_empty() {
+                hint_spans.push(Span::styled(" Keys: ", Style::default().fg(theme.accent)));
+                for (i, key) in jq.suggestions.iter().take(6).enumerate() {
+                    if i > 0 {
+                        hint_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
+                    }
+                    let is_active = i == jq.suggestion_idx % jq.suggestions.len();
+                    hint_spans.push(Span::styled(
+                        sanitize_terminal_inline(key),
+                        if is_active {
+                            Style::default()
+                                .fg(theme.selection_foreground)
+                                .bg(theme.selection_background)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(theme.syntax_key)
+                        },
+                    ));
+                }
+                hint_spans.push(Span::styled(
+                    "  (Tab complete · ↑/↓ saved · PgUp/Dn scroll · Ctrl-s save · Enter keep · Esc cancel)",
+                    Style::default().fg(theme.muted),
+                ));
+            } else {
+                hint_spans.push(Span::styled(
+                    " Live filter · ↑/↓ saved/history · PgUp/Dn scroll · Ctrl-s save · Ctrl-u clear · Enter keep · Esc cancel",
+                    Style::default().fg(theme.muted),
+                ));
+            }
+            banners.push(Line::from(hint_spans));
+        }
+    } else if let Some(filter) = &app.applied_filter {
         let trunc = if filter.truncated { " [TRUNCATED]" } else { "" };
         banners.push(Line::from(vec![
             Span::styled(
@@ -277,7 +384,7 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 format!("{}{trunc}", sanitize_terminal_inline(&filter.expression)),
                 Style::default().fg(theme.foreground),
             ),
-            Span::styled("  (X clear)", Style::default().fg(theme.muted)),
+            Span::styled("  (f edit · X clear)", Style::default().fg(theme.muted)),
         ]));
     }
     if let Some(label) = app.inspected_capture_state_label()

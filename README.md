@@ -665,8 +665,8 @@ Defaults match Vim-friendly and arrow-key navigation (customizable in `~/.config
 | `E` | Open Environment Manager & variable provenance inspector (`v` temporary secret reveal, `a`/`d`/`X` session overrides; includes `# @env-json-key`/`# @env-header-key` exported vars) |
 | `p` | Open Project Selector (`a` register, `d` remove without deleting files, `.` open CWD; switches use cancellable async workspace indexing) |
 | `H` | Open paginated persistent SQLite Execution History (`Enter` inspect read-only, `D` diff) |
-| `S` | Open Settings & configuration provenance (`T` cycle theme live) |
-| `f` / `X` | Filter response with optional `jq` (with saved filters) / clear filter |
+| `S` | Open Settings & configuration provenance (`T` cycle theme live, `t` switch HTTP transport `Native ↔ Curl` explicitly) |
+| `f` / `X` | Open **inline live `jq>` filter bar** pinned above the response (live debounced filtering, `Tab` JSON key autocomplete, `↑`/`↓` saved & recent filters, `PgUp`/`PgDn` scroll response while typing, `Ctrl-s` save, `Enter` keep, `Esc` cancel) / clear filter |
 | `P` / `t` / `b` / `w` | Toggle pretty JSON vs raw / interactive lazy JSON Tree (`Y` copy JSONPath) / JSON Table view (for arrays of objects) / line wrap |
 | `F` / `Space` | Toggle SSE follow-tail (or favorites filter in Workspace) / toggle selected Param or Header enabled/disabled temporarily (or pause SSE display while keeping stream open) |
 | `y` / `x` / `*` / `R` | Contextual copy / export raw bytes / toggle favorite / async refresh workspace from disk |

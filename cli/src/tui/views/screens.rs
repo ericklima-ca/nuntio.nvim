@@ -366,9 +366,13 @@ pub fn render_history_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
 pub fn render_settings_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
+    let transport_name = match app.effective_config.transport.value {
+        crate::transport::TransportMode::Native => "Native",
+        crate::transport::TransportMode::Curl => "Curl",
+    };
     let block = panel_block(
         format!(
-            "SETTINGS & CONFIGURATION PROVENANCE (Theme: {} · press T to cycle)",
+            "SETTINGS & PROVENANCE (Theme: {} · T cycle | Transport: {transport_name} · t switch)",
             app.theme.name
         ),
         true,

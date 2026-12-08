@@ -325,9 +325,11 @@ pub enum Effect {
         cancel: crate::executor::CancelHandle,
     },
     RunJqFilter {
+        seq: u64,
         execution_id: String,
         expression: String,
         input: Vec<u8>,
+        debounce_ms: u64,
     },
     OpenExternalEditor {
         file: PathBuf,

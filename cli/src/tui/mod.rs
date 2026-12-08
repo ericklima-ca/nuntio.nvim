@@ -6,6 +6,7 @@ pub mod file_picker;
 pub mod json_view;
 pub mod keybindings;
 pub mod layout;
+pub mod live_jq;
 pub mod render;
 pub mod syntax;
 pub mod terminal;
@@ -37,6 +38,7 @@ use crate::tui::render::render_app;
 use crate::tui::terminal::{EventReaderHandle, TerminalGuard};
 
 struct JqTaskResult {
+    seq: u64,
     execution_id: String,
     expression: String,
     result: Result<JqFilterOutput, NuntioError>,
@@ -85,6 +87,7 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut watch_tick_counter: u8 = 0;
     let mut watch_in_flight = false;
+    let mut active_jq_cancel: Option<CancelHandle> = None;
 
     let mut dirty = true;
 
@@ -139,7 +142,12 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                 dirty = true;
             }
             Some(jq_res) = jq_rx.recv() => {
-                app.apply_jq_result(jq_res.execution_id, jq_res.expression, jq_res.result);
+                app.apply_jq_result(
+                    jq_res.seq,
+                    jq_res.execution_id,
+                    jq_res.expression,
+                    jq_res.result,
+                );
                 dirty = true;
             }
             Some((proj_id, fp)) = watch_rx.recv() => {
@@ -223,18 +231,42 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                     });
                 }
                 Effect::RunJqFilter {
+                    seq,
                     execution_id,
                     expression,
                     input,
+                    debounce_ms,
                 } => {
+                    // Cancel any previously debouncing or running jq process immediately
+                    if let Some(prev) = active_jq_cancel.take() {
+                        prev.cancel();
+                    }
+                    let (cancel_handle, mut cancel_rx) = CancelHandle::new();
+                    active_jq_cancel = Some(cancel_handle);
                     let tx = jq_tx.clone();
                     tokio::spawn(async move {
-                        let (_cancel, rx) = CancelHandle::new();
-                        let res =
-                            run_jq_filter(&expression, &input, JqFilterOptions::default(), rx)
-                                .await;
+                        if debounce_ms > 0 {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(debounce_ms)) => {}
+                                _ = cancel_rx.changed() => return,
+                            }
+                        }
+                        if *cancel_rx.borrow() {
+                            return;
+                        }
+                        let res = run_jq_filter(
+                            &expression,
+                            &input,
+                            JqFilterOptions::default(),
+                            cancel_rx,
+                        )
+                        .await;
+                        if matches!(res, Err(NuntioError::Cancelled)) {
+                            return;
+                        }
                         let _ = tx
                             .send(JqTaskResult {
+                                seq,
                                 execution_id,
                                 expression,
                                 result: res,

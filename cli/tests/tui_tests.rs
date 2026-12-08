@@ -1737,3 +1737,147 @@ GET http://{addr}/bench?sku={{{{data.sku}}}}&vu={{{{$vu}}}}
             .any(|r| r.label.contains("Added Externally"))
     );
 }
+
+#[tokio::test]
+async fn tui_inline_live_jq_bar_key_completion_and_explicit_transport_toggle() {
+    let (addr, _hits) = spawn_test_server(|mut stream| async move {
+        let _ = read_http_request(&mut stream).await;
+        let body = r#"{"slideshow":{"author":"Yours Truly","slides":[{"title":"Wake up","type":"all"}]}}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    })
+    .await;
+
+    let app_dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let http_path = ws.path().join("live.http");
+    fs::write(
+        &http_path,
+        format!(
+            r#"@baseUrl = http://{addr}
+
+### 1. JSON Doc
+GET {{{{baseUrl}}}}/json
+
+### 2. Curl Flags
+# @curl-location
+# @curl-connect-timeout 10
+GET {{{{baseUrl}}}}/redirect/2
+Accept: text/html
+"#
+        ),
+    )
+    .unwrap();
+
+    let (mut app, history) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    );
+    let service = ExecutionService::with_native_executor(
+        Executor::with_transport(NativeTransport::without_proxy().unwrap()),
+        Some(history),
+    );
+    let (exec_tx, mut exec_rx) = mpsc::channel(64);
+
+    // Execute request #1 so we have a real JSON response
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+
+    // 1. Press `f` -> opens INLINE live jq bar (NOT a covering modal!), response stays visible!
+    app.handle_key(key(KeyCode::Char('f')));
+    assert!(app.overlay.is_none());
+    assert!(app.live_jq.is_some());
+    let inline_screen = render_to_string(&app, 120, 34);
+    assert!(inline_screen.contains("jq>"));
+    assert!(inline_screen.contains("slideshow")); // visible both as key hint & in response below!
+    assert!(inline_screen.contains("Yours Truly"));
+
+    // 2. Tab autocompletes `.` -> `.slideshow` and emits debounced live RunJqFilter!
+    let tab_effects = app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.live_jq.as_ref().unwrap().expression, ".slideshow");
+    let (seq, exec_id, expr) = tab_effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::RunJqFilter {
+                seq,
+                execution_id,
+                expression,
+                ..
+            } => Some((seq, execution_id, expression)),
+            _ => None,
+        })
+        .expect("expected live RunJqFilter effect on Tab completion");
+    assert_eq!(expr, ".slideshow");
+
+    // 3. Apply live jq result -> updates response underneath live without closing jq bar!
+    app.apply_jq_result(
+        seq,
+        exec_id.clone(),
+        expr,
+        Ok(nuntio::app::filters::JqFilterOutput {
+            stdout: r#"{"author":"Yours Truly","slides":[{"title":"Wake up","type":"all"}]}"#
+                .to_string(),
+            truncated: false,
+        }),
+    );
+    assert!(app.live_jq.is_some());
+    assert!(app.applied_filter.is_some());
+
+    // 4. Mid-typing error (`.slideshow.`) stays non-destructive (shows ⚠ warning, keeps response visible!)
+    let dot_effects = app.handle_key(key(KeyCode::Char('.')));
+    let err_seq = dot_effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::RunJqFilter { seq, .. } => Some(seq),
+            _ => None,
+        })
+        .unwrap();
+    app.apply_jq_result(
+        err_seq,
+        exec_id,
+        ".slideshow.".to_string(),
+        Err(nuntio::error::NuntioError::InvalidArgument(
+            "jq: error: syntax error".to_string(),
+        )),
+    );
+    let err_screen = render_to_string(&app, 120, 34);
+    assert!(err_screen.contains("⚠"));
+    assert!(err_screen.contains("Yours Truly")); // Response stayed visible!
+
+    // Esc cancels and restores original response
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.live_jq.is_none());
+    assert!(app.applied_filter.is_none());
+
+    // 5. Request #2 with `# @curl-*`: Preview resolves URL cleanly without duplicate error,
+    //    and explicit transport toggle (`Native -> Curl`) re-validates workspace to Valid!
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(ctrl('p'));
+    for ch in "Curl Flags".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    app.request_tab = RequestTab::Preview;
+    let preview_native = render_to_string(&app, 120, 34);
+    assert!(preview_native.contains("! UNSUPPORTED"));
+    assert!(preview_native.contains(&format!("http://{addr}/redirect/2")));
+    assert!(!preview_native.contains("incompatible with native transport")); // no duplicate error!
+
+    // Explicit switch via Settings -> `t`
+    app.handle_key(key(KeyCode::Char('S')));
+    app.handle_key(key(KeyCode::Char('t')));
+    assert_eq!(
+        app.effective_config.transport.value,
+        nuntio::transport::TransportMode::Curl
+    );
+    app.handle_key(key(KeyCode::Esc));
+    let after_curl = render_to_string(&app, 120, 34);
+    assert!(after_curl.contains("Curl"));
+    assert!(!after_curl.contains("! UNSUPPORTED"));
+}

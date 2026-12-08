@@ -342,9 +342,16 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
             feature,
             detail,
         } if content_area.height >= 4 => {
+            let needs_curl = detail.contains("--transport curl");
+            let action_hint = if needs_curl {
+                "switch transport: `:` -> Switch transport (or `S` then `t`)"
+            } else {
+                "press `e` to edit externally"
+            };
+            let banner_h = if content_area.width < 90 { 3 } else { 2 };
             let split = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(2), Constraint::Min(1)])
+                .constraints([Constraint::Length(banner_h), Constraint::Min(1)])
                 .split(content_area);
             let warn = Paragraph::new(vec![
                 Line::from(vec![
@@ -364,13 +371,11 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                     ),
                 ]),
                 Line::from(Span::styled(
-                    format!(
-                        "   {} (press e to edit externally)",
-                        sanitize_terminal_inline(detail)
-                    ),
+                    format!("   {} ({action_hint})", sanitize_terminal_inline(detail)),
                     Style::default().fg(theme.muted),
                 )),
-            ]);
+            ])
+            .wrap(Wrap { trim: false });
             frame.render_widget(warn, split[0]);
             split[1]
         }

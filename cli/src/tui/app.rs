@@ -62,6 +62,7 @@ use crate::tui::file_picker::{
 use crate::tui::json_view::{JsonTableView, JsonTreeState};
 use crate::tui::keybindings::{BindableAction, KeyMap};
 use crate::tui::layout::{LayoutMode, WorkspaceLayout, compute_workspace_layout};
+use crate::tui::live_jq::{LiveJqBarState, LiveJqStatus, compact_jq_error};
 use crate::tui::theme::Theme;
 
 /// One flattened row rendered in the Workspace sidebar tree.
@@ -295,6 +296,11 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: BindableAction::CycleTheme,
     },
     PaletteCommand {
+        name: "Switch HTTP transport (Native <-> Curl)",
+        shortcut: "",
+        action: BindableAction::ToggleTransport,
+    },
+    PaletteCommand {
         name: "Show contextual help",
         shortcut: "?",
         action: BindableAction::Help,
@@ -442,6 +448,8 @@ pub struct TuiApp {
     pub request_history_rows: Vec<ExecutionRecord>,
     pub request_history_selected: usize,
     pub applied_filter: Option<AppliedFilter>,
+    pub live_jq: Option<LiveJqBarState>,
+    pub jq_request_seq: u64,
     pub filter_history: Vec<String>,
     pub saved_filters: Vec<SavedFilter>,
 
@@ -614,6 +622,8 @@ impl TuiApp {
             request_history_rows: Vec::new(),
             request_history_selected: 0,
             applied_filter: None,
+            live_jq: None,
+            jq_request_seq: 0,
             filter_history: Vec::new(),
             saved_filters: Vec::new(),
             sse_follow_tail: follow_tail,
@@ -873,6 +883,7 @@ impl TuiApp {
         self.workspace_search.clear();
         self.inspected_response = None;
         self.applied_filter = None;
+        self.live_jq = None;
         self.json_tree = None;
         self.json_table = None;
         self.response_tree_mode = false;
@@ -1486,13 +1497,37 @@ impl TuiApp {
             prompt_values: None,
             preview_mode: true,
         };
-        match resolve_request_plan(
+        let plan_result = resolve_request_plan(
             &doc.parsed,
             &final_block,
             &core_env,
             &doc.abs_path,
             &resolve_ctx,
-        ) {
+        );
+        // When Native mode rejects `# @curl-*` or `HTTP/3`, still resolve the URL/headers in
+        // preview-only mode so the user can inspect the interpolated request without seeing a
+        // duplicate copy of the top `! UNSUPPORTED` banner.
+        let plan_result = match plan_result {
+            Err(crate::error::NuntioError::UnsupportedFeature { .. })
+                if mode == TransportMode::Native =>
+            {
+                let curl_preview_ctx = ResolveContext {
+                    mode: TransportMode::Curl,
+                    chain_store: Some(&self.chain_store),
+                    prompt_values: None,
+                    preview_mode: true,
+                };
+                resolve_request_plan(
+                    &doc.parsed,
+                    &final_block,
+                    &core_env,
+                    &doc.abs_path,
+                    &curl_preview_ctx,
+                )
+            }
+            other => other,
+        };
+        match plan_result {
             Ok(plan) => {
                 let url = if self.req_reveal_secrets {
                     plan.request.url.clone()
@@ -1560,7 +1595,15 @@ impl TuiApp {
                 jq_filter: None,
                 pending_prereqs,
                 prompt_vars,
-                error: Some(dep_error.unwrap_or_else(|| err.to_string())),
+                error: if matches!(
+                    req.validation,
+                    crate::app::workspace::RequestValidationState::Unsupported { .. }
+                ) && matches!(err, crate::error::NuntioError::UnsupportedFeature { .. })
+                {
+                    dep_error
+                } else {
+                    Some(dep_error.unwrap_or_else(|| err.to_string()))
+                },
             }),
         }
     }
@@ -1729,6 +1772,13 @@ impl TuiApp {
         {
             self.applied_filter = None;
         }
+        if self
+            .live_jq
+            .as_ref()
+            .is_some_and(|jq| jq.execution_id != exec_id)
+        {
+            self.live_jq = None;
+        }
         if let Some(exec) = self.executions.get(exec_id) {
             if exec.is_sse && self.response_tab == ResponseTab::Body {
                 self.response_tab = ResponseTab::Events;
@@ -1768,6 +1818,7 @@ impl TuiApp {
                 self.response_tests_selected = 0;
                 self.response_reveal_secrets = false;
                 self.applied_filter = None;
+                self.live_jq = None;
                 if self.response_tab == ResponseTab::Events {
                     self.response_tab = ResponseTab::Body;
                 }
@@ -2066,30 +2117,51 @@ impl TuiApp {
 
     pub fn apply_jq_result(
         &mut self,
+        seq: u64,
         execution_id: String,
         expression: String,
         result: Result<crate::app::filters::JqFilterOutput, crate::error::NuntioError>,
     ) {
+        if seq != 0 && seq < self.jq_request_seq {
+            return;
+        }
+        if self.current_inspected_exec_id() != Some(execution_id.as_str()) {
+            return;
+        }
+
         match result {
             Ok(out) => {
-                if !self.filter_history.contains(&expression) {
-                    self.filter_history.insert(0, expression.clone());
-                    self.filter_history.truncate(20);
-                }
+                let out_bytes = out.stdout.len();
+                let out_trunc = out.truncated;
                 self.applied_filter = Some(AppliedFilter {
                     execution_id,
                     expression: expression.clone(),
                     output: out.stdout,
-                    truncated: out.truncated,
+                    truncated: out_trunc,
                 });
                 self.response_scroll = 0;
-                self.overlay = None;
                 self.rebuild_json_tree_if_needed();
                 self.rebuild_json_table_if_needed();
-                self.set_status(format!("Applied jq filter: {expression}"), false);
+
+                if let Some(jq) = &mut self.live_jq {
+                    jq.status = LiveJqStatus::Ok {
+                        bytes: out_bytes,
+                        truncated: out_trunc,
+                    };
+                } else {
+                    if !self.filter_history.contains(&expression) {
+                        self.filter_history.insert(0, expression.clone());
+                        self.filter_history.truncate(20);
+                    }
+                    self.overlay = None;
+                    self.set_status(format!("Applied jq filter: {expression}"), false);
+                }
             }
             Err(err) => {
-                if let Some(Overlay::FilterEditor { error, .. }) = &mut self.overlay {
+                if let Some(jq) = &mut self.live_jq {
+                    // Non-destructive: keep displaying the last valid filtered/original response underneath!
+                    jq.status = LiveJqStatus::Error(compact_jq_error(&err.to_string()));
+                } else if let Some(Overlay::FilterEditor { error, .. }) = &mut self.overlay {
                     *error = Some(err.to_string());
                 } else {
                     self.set_status(err.to_string(), true);
@@ -2166,6 +2238,11 @@ impl TuiApp {
         // 1. Active modal overlay captures all input
         if self.overlay.is_some() {
             return self.handle_overlay_key(ev);
+        }
+
+        // 1b. Active inline live `jq>` bar captures all typing (keeping response visible!)
+        if self.live_jq.is_some() {
+            return self.handle_live_jq_key(ev);
         }
 
         // 2. Active inline search input captures all typing
@@ -2934,7 +3011,10 @@ impl TuiApp {
                 }
                 _ => None,
             },
-            Screen::Settings => None,
+            Screen::Settings => match ev.code {
+                KeyCode::Char('t') => Some(self.toggle_transport_mode()),
+                _ => None,
+            },
         }
     }
 
@@ -3018,6 +3098,7 @@ impl TuiApp {
                 }
                 Vec::new()
             }
+            BindableAction::ToggleTransport => self.toggle_transport_mode(),
             BindableAction::OpenProjects => {
                 self.env_reveal_secrets = false;
                 self.screen = Screen::ProjectSelector;
@@ -3172,25 +3253,34 @@ impl TuiApp {
                 Vec::new()
             }
             BindableAction::OpenFilter => {
-                if self.current_inspected_bytes().is_some() {
+                if let (Some(exec_id), Some(raw_bytes)) = (
+                    self.current_inspected_exec_id().map(str::to_string),
+                    self.current_inspected_bytes().map(|b| b.to_vec()),
+                ) {
                     self.reload_saved_filters();
                     let initial = self
                         .applied_filter
                         .as_ref()
                         .map(|f| f.expression.clone())
                         .unwrap_or_else(|| ".".to_string());
-                    self.overlay = Some(Overlay::FilterEditor {
-                        expression: initial,
-                        save_name: String::new(),
-                        editing_save_name: false,
-                        saved_selected: 0,
-                        focus_saved_list: false,
-                        error: None,
-                    });
+                    self.screen = Screen::Workspace;
+                    self.focused_panel = Panel::Response;
+                    self.response_tab = ResponseTab::Body;
+                    self.jq_request_seq = self.jq_request_seq.wrapping_add(1);
+                    let seq = self.jq_request_seq;
+                    let bar = LiveJqBarState::new(
+                        exec_id,
+                        initial,
+                        self.applied_filter.clone(),
+                        &raw_bytes,
+                        seq,
+                    );
+                    self.live_jq = Some(bar);
+                    Vec::new()
                 } else {
                     self.set_status("No response payload available to filter", true);
+                    Vec::new()
                 }
-                Vec::new()
             }
             BindableAction::ToggleFavorite => {
                 self.handle_toggle_favorite();
@@ -5883,10 +5973,13 @@ impl TuiApp {
                             focus_saved_list: false,
                             error: Some("Running jq…".to_string()),
                         });
+                        self.jq_request_seq = self.jq_request_seq.wrapping_add(1);
                         return vec![Effect::RunJqFilter {
+                            seq: self.jq_request_seq,
                             execution_id: exec_id,
                             expression,
                             input: bytes,
+                            debounce_ms: 0,
                         }];
                     }
                     error = Some("No response payload available".to_string());
@@ -6887,6 +6980,322 @@ impl TuiApp {
                 self.set_status(format!("Failed to load OpenAPI spec: {e}"), true);
             }
         }
+    }
+
+    fn handle_live_jq_key(&mut self, ev: KeyEvent) -> Vec<Effect> {
+        let Some(mut jq) = self.live_jq.take() else {
+            return Vec::new();
+        };
+        let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+
+        // Sub-mode: inline "Save filter as: ___" prompt
+        if let Some(mut name) = jq.saving_name.take() {
+            match ev.code {
+                KeyCode::Esc => {
+                    self.live_jq = Some(jq);
+                    return Vec::new();
+                }
+                KeyCode::Enter => {
+                    let clean = name.trim().to_string();
+                    let expr = jq.expression.trim().to_string();
+                    if !clean.is_empty() && !expr.is_empty() {
+                        let proj_id = self.active_project.as_ref().map(|p| p.id.clone());
+                        let scope = if proj_id.is_some() {
+                            "project"
+                        } else {
+                            "global"
+                        };
+                        if let Some(store_arc) = &self.history
+                            && let Ok(mut store) = store_arc.lock()
+                        {
+                            let _ = store.save_filter(
+                                &clean,
+                                &expr,
+                                "jq",
+                                scope,
+                                proj_id.as_deref(),
+                                self.selected_request_id.as_deref(),
+                            );
+                        }
+                        self.reload_saved_filters();
+                        self.set_status(format!("Saved jq filter '{clean}'"), false);
+                    }
+                    self.live_jq = Some(jq);
+                    return Vec::new();
+                }
+                KeyCode::Backspace => {
+                    name.pop();
+                    jq.saving_name = Some(name);
+                    self.live_jq = Some(jq);
+                    return Vec::new();
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    name.push(c);
+                    jq.saving_name = Some(name);
+                    self.live_jq = Some(jq);
+                    return Vec::new();
+                }
+                _ => {
+                    jq.saving_name = Some(name);
+                    self.live_jq = Some(jq);
+                    return Vec::new();
+                }
+            }
+        }
+
+        // Ctrl-s: save current filter expression by name inline
+        if ctrl && matches!(ev.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            if !jq.expression.trim().is_empty() {
+                jq.saving_name = Some(String::new());
+            }
+            self.live_jq = Some(jq);
+            return Vec::new();
+        }
+        if ctrl && matches!(ev.code, KeyCode::Char('u') | KeyCode::Char('U')) {
+            jq.clear_expression();
+            self.live_jq = Some(jq);
+            return self.schedule_live_jq_run(0);
+        }
+        if ctrl && matches!(ev.code, KeyCode::Char('w') | KeyCode::Char('W')) {
+            let changed = jq.delete_prev_word();
+            self.live_jq = Some(jq);
+            return if changed {
+                self.schedule_live_jq_run(80)
+            } else {
+                Vec::new()
+            };
+        }
+        if ctrl && matches!(ev.code, KeyCode::Char('a') | KeyCode::Char('A')) {
+            jq.cursor_col = 0;
+            self.live_jq = Some(jq);
+            return Vec::new();
+        }
+        if ctrl && matches!(ev.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+            jq.cursor_col = jq.char_len();
+            self.live_jq = Some(jq);
+            return Vec::new();
+        }
+
+        match ev.code {
+            KeyCode::Esc => {
+                // Cancel live bar & restore pre-edit filter state
+                self.jq_request_seq = self.jq_request_seq.wrapping_add(1);
+                self.applied_filter = jq.previous_applied;
+                self.rebuild_json_tree_if_needed();
+                self.rebuild_json_table_if_needed();
+                self.set_status("jq filter edit cancelled", false);
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let expr = jq.expression.trim().to_string();
+                if expr.is_empty() || expr == "." {
+                    self.applied_filter = None;
+                    self.live_jq = None;
+                    self.rebuild_json_tree_if_needed();
+                    self.rebuild_json_table_if_needed();
+                    self.set_status("Cleared jq filter", false);
+                    return Vec::new();
+                }
+                if !self.filter_history.contains(&expr) {
+                    self.filter_history.insert(0, expr.clone());
+                    self.filter_history.truncate(20);
+                }
+                // If the live filter already applied this exact expression, close immediately
+                if self
+                    .applied_filter
+                    .as_ref()
+                    .is_some_and(|f| f.expression == expr)
+                {
+                    self.set_status(format!("Kept jq filter: {expr} (f edit · X clear)"), false);
+                    return Vec::new();
+                }
+                // Otherwise run immediately with 0ms debounce and close bar on success
+                self.live_jq = None;
+                self.dispatch_immediate_jq(jq.execution_id, expr)
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let reverse = matches!(ev.code, KeyCode::BackTab);
+                let changed = jq.apply_tab_completion(reverse);
+                self.live_jq = Some(jq);
+                if changed {
+                    self.schedule_live_jq_run(40)
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let mut pool: Vec<String> = self
+                    .saved_filters
+                    .iter()
+                    .map(|f| f.expression.clone())
+                    .collect();
+                for h in &self.filter_history {
+                    if !pool.contains(h) {
+                        pool.push(h.clone());
+                    }
+                }
+                if !pool.is_empty() {
+                    let next_idx = match (jq.history_cursor, ev.code) {
+                        (None, KeyCode::Up) => 0,
+                        (Some(i), KeyCode::Up) => (i + 1).min(pool.len() - 1),
+                        (Some(i), KeyCode::Down) => i.saturating_sub(1),
+                        (None, KeyCode::Down) => pool.len() - 1,
+                        _ => 0,
+                    };
+                    jq.history_cursor = Some(next_idx);
+                    jq.set_expression(pool[next_idx].clone());
+                    self.live_jq = Some(jq);
+                    return self.schedule_live_jq_run(40);
+                }
+                self.live_jq = Some(jq);
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                self.response_scroll = self.response_scroll.saturating_add(8);
+                self.live_jq = Some(jq);
+                Vec::new()
+            }
+            KeyCode::PageUp => {
+                self.response_scroll = self.response_scroll.saturating_sub(8);
+                self.live_jq = Some(jq);
+                Vec::new()
+            }
+            KeyCode::Left => {
+                jq.cursor_col = jq.cursor_col.saturating_sub(1);
+                self.live_jq = Some(jq);
+                Vec::new()
+            }
+            KeyCode::Right => {
+                jq.cursor_col = (jq.cursor_col + 1).min(jq.char_len());
+                self.live_jq = Some(jq);
+                Vec::new()
+            }
+            KeyCode::Home => {
+                jq.cursor_col = 0;
+                self.live_jq = Some(jq);
+                Vec::new()
+            }
+            KeyCode::End => {
+                jq.cursor_col = jq.char_len();
+                self.live_jq = Some(jq);
+                Vec::new()
+            }
+            KeyCode::Backspace => {
+                let changed = jq.backspace();
+                self.live_jq = Some(jq);
+                if changed {
+                    self.schedule_live_jq_run(80)
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Delete => {
+                let changed = jq.delete_char();
+                self.live_jq = Some(jq);
+                if changed {
+                    self.schedule_live_jq_run(80)
+                } else {
+                    Vec::new()
+                }
+            }
+            KeyCode::Char(c) if !ctrl => {
+                jq.insert_char(c);
+                self.live_jq = Some(jq);
+                self.schedule_live_jq_run(80)
+            }
+            _ => {
+                self.live_jq = Some(jq);
+                Vec::new()
+            }
+        }
+    }
+
+    fn schedule_live_jq_run(&mut self, debounce_ms: u64) -> Vec<Effect> {
+        let Some(jq) = &mut self.live_jq else {
+            return Vec::new();
+        };
+        let expr = jq.expression.trim().to_string();
+        if expr.is_empty() || expr == "." {
+            self.jq_request_seq = self.jq_request_seq.wrapping_add(1);
+            jq.seq = self.jq_request_seq;
+            jq.status = LiveJqStatus::Idle;
+            self.applied_filter = None;
+            self.response_scroll = 0;
+            self.rebuild_json_tree_if_needed();
+            self.rebuild_json_table_if_needed();
+            return Vec::new();
+        }
+        let exec_id = jq.execution_id.clone();
+        self.jq_request_seq = self.jq_request_seq.wrapping_add(1);
+        let seq = self.jq_request_seq;
+        jq.seq = seq;
+        jq.status = LiveJqStatus::Running;
+
+        let Some(bytes) = self.current_inspected_bytes().map(|b| b.to_vec()) else {
+            return Vec::new();
+        };
+        vec![Effect::RunJqFilter {
+            seq,
+            execution_id: exec_id,
+            expression: expr,
+            input: bytes,
+            debounce_ms,
+        }]
+    }
+
+    fn dispatch_immediate_jq(&mut self, exec_id: String, expr: String) -> Vec<Effect> {
+        let Some(bytes) = self.current_inspected_bytes().map(|b| b.to_vec()) else {
+            return Vec::new();
+        };
+        self.jq_request_seq = self.jq_request_seq.wrapping_add(1);
+        vec![Effect::RunJqFilter {
+            seq: self.jq_request_seq,
+            execution_id: exec_id,
+            expression: expr,
+            input: bytes,
+            debounce_ms: 0,
+        }]
+    }
+
+    /// Explicitly switch HTTP transport (`Native <-> Curl`) for this session and immediately
+    /// re-validate the active workspace (never happens silently!).
+    pub fn toggle_transport_mode(&mut self) -> Vec<Effect> {
+        let next = match self.effective_config.transport.value {
+            TransportMode::Native => TransportMode::Curl,
+            TransportMode::Curl => TransportMode::Native,
+        };
+        self.session_config_overrides.transport = Some(next);
+        // Clear any CLI transport pin so the user's explicit interactive toggle takes effect
+        self.cli_overrides.transport = None;
+        let project_root = self.active_project.as_ref().map(|p| p.root_path.as_path());
+        if let Ok((effective, proj_cfg)) = self.ctx.resolve_effective_config(
+            project_root,
+            None,
+            Some(&self.session_config_overrides),
+            Some(&self.cli_overrides),
+        ) {
+            self.effective_config = effective;
+            self.project_config = proj_cfg;
+        }
+        let label = match next {
+            TransportMode::Native => "Native",
+            TransportMode::Curl => "Curl",
+        };
+        let effects = if self.active_project.is_some() {
+            if self.async_workspace_indexing {
+                self.start_async_workspace_refresh()
+            } else {
+                self.refresh_workspace_from_disk();
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        self.set_status(
+            format!("Switched HTTP transport to {label} (workspace re-validated)"),
+            false,
+        );
+        effects
     }
 
     pub fn compute_layout_for(&self, area: ratatui::layout::Rect) -> WorkspaceLayout {
