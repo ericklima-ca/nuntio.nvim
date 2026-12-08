@@ -1,0 +1,28 @@
+lua/nuntio/config.lua
+  h_e33e178e7fff6d 118-119,152,244-245,474-482
+lua/nuntio/health.lua
+  h_e33e178e7fff6d 15-20,24-35,37
+lua/nuntio/init.lua
+  h_e33e178e7fff6d 336
+lua/nuntio/runner.lua
+  h_e33e178e7fff6d 12,288
+lua/nuntio/transport/init.lua
+  h_e33e178e7fff6d 1-41
+lua/nuntio/transport/native.lua
+  h_e33e178e7fff6d 1-552
+tests/run_tests.lua
+  h_e33e178e7fff6d 78
+tests/spec/native_transport_spec.lua
+  h_e33e178e7fff6d 1-507
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fc25036f2309c207060e05bcf5a3a1a650adf2c2",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
