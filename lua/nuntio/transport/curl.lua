@@ -10,6 +10,7 @@ M.active_jobs = {}
 local job_counter = 0
 local cancelled_jobs = {}
 local STREAM_STATS_PREFIX = "NUNTIO_CURL_STATS "
+local STREAM_UPDATE_INTERVAL = 40
 
 ---@class NuntioEventStream
 ---@field state "open"|"closed"|"cancelled"|"error"
@@ -349,8 +350,12 @@ function M.execute(request, on_complete, on_stream)
     }
   end
 
+  local function stream_established(head)
+    return head.raw_headers:match("\r?\n\r?\n$") ~= nil and EventStream.is_response(head.status, head.headers)
+  end
+
   local system_opts = { text = false, timeout = timeout }
-  local capture, update_timer, deadline_timer
+  local capture, update_stream, update_timer, deadline_timer
   local finished, timed_out = false, false
 
   if stream_output then
@@ -358,37 +363,43 @@ function M.execute(request, on_complete, on_stream)
     capture = EventStream.new(math.max(1, response_cfg.max_size or 1048576))
     system_opts.timeout = nil
     local response_head
-    local ordinary_response = false
+    local received_body = false
+
+    update_stream = function()
+      update_timer = nil
+      if finished or cancelled_jobs[current_id] then return end
+      if not response_head then
+        local head = read_head()
+        if not stream_established(head) then
+          -- Redirect or proxy headers may arrive before the final response head.
+          if not received_body or head.status < 200 then
+            update_timer = vim.defer_fn(update_stream, STREAM_UPDATE_INTERVAL)
+          end
+          return
+        end
+        response_head = head
+      end
+
+      local body, bytes = capture.read(true)
+      on_stream(vim.tbl_extend("force", response_head, {
+        body = body,
+        cookies = {},
+        stream = { state = "open", bytes = bytes },
+        stats = { size_download = bytes },
+        verbose = "",
+        duration_ms = (vim.uv.hrtime() - start_time) / 1e6,
+        temp_files = temp_files,
+      }))
+    end
 
     system_opts.stdout = function(_, chunk)
       if not chunk then return end
+      received_body = true
       capture.push(chunk)
-      if update_timer or ordinary_response then return end
-
-      -- Batch redraws when multiple chunks arrive close together.
-      update_timer = vim.defer_fn(function()
-        update_timer = nil
-        if finished then return end
-        if not response_head then
-          local head = read_head()
-          if not EventStream.is_response(head.status, head.headers) then
-            ordinary_response = head.status >= 200
-            return
-          end
-          response_head = head
-        end
-
-        local body, bytes = capture.read(true)
-        on_stream(vim.tbl_extend("force", response_head, {
-          body = body,
-          cookies = {},
-          stream = { state = "open", bytes = bytes },
-          stats = { size_download = bytes },
-          verbose = "",
-          duration_ms = (vim.uv.hrtime() - start_time) / 1e6,
-          temp_files = temp_files,
-        }))
-      end, 40)
+      if response_head and not update_timer then
+        -- Batch redraws when multiple chunks arrive close together.
+        update_timer = vim.defer_fn(update_stream, STREAM_UPDATE_INTERVAL)
+      end
     end
   end
 
@@ -469,13 +480,17 @@ function M.execute(request, on_complete, on_stream)
   end)
 
   M.active_jobs[current_id] = job
+  if update_stream then
+    -- Open quiet streams as soon as curl writes their headers, before any body arrives.
+    update_timer = vim.defer_fn(update_stream, STREAM_UPDATE_INTERVAL)
+  end
   if stream_output and timeout > 0 then
     deadline_timer = vim.defer_fn(function()
       deadline_timer = nil
       if not M.active_jobs[current_id] then return end
       local head = read_head()
       -- The default deadline still covers failures to establish an SSE response.
-      if not request.timeout and EventStream.is_response(head.status, head.headers) then return end
+      if not request.timeout and stream_established(head) then return end
       timed_out = true
       pcall(function() job:kill("sigterm") end)
     end, timeout)

@@ -219,12 +219,16 @@ end
 ---@return NuntioPreparedBody
 local function prepare_body(resp, active_filter, max_size)
   local raw_body = resp.body or ""
-  if resp.stream and active_filter == "" and raw_body ~= "" then
+  if resp.stream and active_filter == "" then
+    local lines = Utils.split_lines(raw_body)
+    if raw_body == "" then
+      lines = { resp.stream.state == "open" and "Waiting for events…" or "No events received." }
+    end
     return {
-      lines = Utils.split_lines(raw_body),
+      lines = lines,
       filetype = "text",
       is_binary = false,
-      is_empty = false,
+      is_empty = raw_body == "",
       is_filtered = false,
       label = "EVENT STREAM",
     }
