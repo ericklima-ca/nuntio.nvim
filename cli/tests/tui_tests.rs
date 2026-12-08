@@ -1742,7 +1742,7 @@ GET http://{addr}/bench?sku={{{{data.sku}}}}&vu={{{{$vu}}}}
 async fn tui_inline_live_jq_bar_key_completion_and_explicit_transport_toggle() {
     let (addr, _hits) = spawn_test_server(|mut stream| async move {
         let _ = read_http_request(&mut stream).await;
-        let body = r#"{"slideshow":{"author":"Yours Truly","slides":[{"title":"Wake up","type":"all"}]}}"#;
+        let body = r#"{"meta":{"ok":true},"slideshow":{"author":"Yours Truly","slides":[{"title":"Wake up","type":"all"}]}}"#;
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -1789,19 +1789,25 @@ Accept: text/html
     // Execute request #1 so we have a real JSON response
     run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
 
-    // 1. Press `f` -> opens INLINE live jq bar (NOT a covering modal!), response stays visible!
+    // 1. Press `f` -> opens INLINE live jq bar + floating Neovim-style KEYS dropdown (response stays visible!)
     app.handle_key(key(KeyCode::Char('f')));
     assert!(app.overlay.is_none());
     assert!(app.live_jq.is_some());
     let inline_screen = render_to_string(&app, 120, 34);
     assert!(inline_screen.contains("jq>"));
-    assert!(inline_screen.contains("slideshow")); // visible both as key hint & in response below!
+    assert!(inline_screen.contains("KEYS (1/2)"));
+    assert!(inline_screen.contains("meta"));
+    assert!(inline_screen.contains("slideshow"));
     assert!(inline_screen.contains("Yours Truly"));
 
-    // 2. Tab autocompletes `.` -> `.slideshow` and emits debounced live RunJqFilter!
-    let tab_effects = app.handle_key(key(KeyCode::Tab));
+    // 2. Arrow Down moves to the 2nd key (`slideshow`), and Enter accepts it & emits live RunJqFilter!
+    app.handle_key(key(KeyCode::Down));
+    assert_eq!(app.live_jq.as_ref().unwrap().suggestion_idx, 1);
+    assert!(app.live_jq.as_ref().unwrap().popup_navigated);
+    let accept_effects = app.handle_key(key(KeyCode::Enter));
+    assert!(app.live_jq.is_some()); // stays open to drill deeper!
     assert_eq!(app.live_jq.as_ref().unwrap().expression, ".slideshow");
-    let (seq, exec_id, expr) = tab_effects
+    let (seq, exec_id, expr) = accept_effects
         .into_iter()
         .find_map(|e| match e {
             Effect::RunJqFilter {
@@ -1812,10 +1818,10 @@ Accept: text/html
             } => Some((seq, execution_id, expression)),
             _ => None,
         })
-        .expect("expected live RunJqFilter effect on Tab completion");
+        .expect("expected live RunJqFilter effect after arrow + Enter");
     assert_eq!(expr, ".slideshow");
 
-    // 3. Apply live jq result -> updates response underneath live without closing jq bar!
+    // 3. Typing `.s` live-filters the completion popup to only `slides`, then Tab inserts `.slideshow.slides`!
     app.apply_jq_result(
         seq,
         exec_id.clone(),
@@ -1829,7 +1835,7 @@ Accept: text/html
     assert!(app.live_jq.is_some());
     assert!(app.applied_filter.is_some());
 
-    // 4. Mid-typing error (`.slideshow.`) stays non-destructive (shows ⚠ warning, keeps response visible!)
+    // Mid-typing `.slideshow.` shows non-destructive warning while keeping response visible, AND shows child keys
     let dot_effects = app.handle_key(key(KeyCode::Char('.')));
     let err_seq = dot_effects
         .into_iter()
@@ -1848,7 +1854,17 @@ Accept: text/html
     );
     let err_screen = render_to_string(&app, 120, 34);
     assert!(err_screen.contains("⚠"));
-    assert!(err_screen.contains("Yours Truly")); // Response stayed visible!
+    assert!(err_screen.contains("Yours Truly"));
+
+    // Type `s` -> narrows dropdown live to `slides`, then Tab accepts `.slideshow.slides`!
+    app.handle_key(key(KeyCode::Char('s')));
+    assert_eq!(app.live_jq.as_ref().unwrap().suggestions.len(), 1);
+    assert_eq!(app.live_jq.as_ref().unwrap().suggestions[0].label, "slides");
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(
+        app.live_jq.as_ref().unwrap().expression,
+        ".slideshow.slides"
+    );
 
     // Esc cancels and restores original response
     app.handle_key(key(KeyCode::Esc));

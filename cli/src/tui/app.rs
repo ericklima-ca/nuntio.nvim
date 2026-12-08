@@ -6987,6 +6987,7 @@ impl TuiApp {
             return Vec::new();
         };
         let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = ev.modifiers.contains(KeyModifiers::ALT);
 
         // Sub-mode: inline "Save filter as: ___" prompt
         if let Some(mut name) = jq.saving_name.take() {
@@ -7070,10 +7071,29 @@ impl TuiApp {
             self.live_jq = Some(jq);
             return Vec::new();
         }
+        if ctrl && matches!(ev.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+            jq.move_suggestion(1);
+            self.live_jq = Some(jq);
+            return Vec::new();
+        }
+        if ctrl && matches!(ev.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+            jq.move_suggestion(-1);
+            self.live_jq = Some(jq);
+            return Vec::new();
+        }
+        if ctrl && ev.code == KeyCode::Char(' ') {
+            jq.popup_open = !jq.popup_open;
+            jq.popup_navigated = false;
+            self.live_jq = Some(jq);
+            return Vec::new();
+        }
         if ctrl && matches!(ev.code, KeyCode::Char('e') | KeyCode::Char('E')) {
             jq.cursor_col = jq.char_len();
             self.live_jq = Some(jq);
             return Vec::new();
+        }
+        if alt && matches!(ev.code, KeyCode::Up | KeyCode::Down) {
+            return self.cycle_live_jq_history(jq, ev.code == KeyCode::Up);
         }
 
         match ev.code {
@@ -7087,6 +7107,18 @@ impl TuiApp {
                 Vec::new()
             }
             KeyCode::Enter => {
+                // If the user browsed suggestions with arrows / Shift-Tab / Ctrl-n/p, Enter
+                // accepts the selected key (like Neovim's cmp popup) and stays in the bar!
+                if jq.has_visible_popup() && jq.popup_navigated {
+                    let changed = jq.accept_selected_suggestion();
+                    self.live_jq = Some(jq);
+                    return if changed {
+                        self.schedule_live_jq_run(30)
+                    } else {
+                        Vec::new()
+                    };
+                }
+
                 let expr = jq.expression.trim().to_string();
                 if expr.is_empty() || expr == "." {
                     self.applied_filter = None;
@@ -7100,7 +7132,6 @@ impl TuiApp {
                     self.filter_history.insert(0, expr.clone());
                     self.filter_history.truncate(20);
                 }
-                // If the live filter already applied this exact expression, close immediately
                 if self
                     .applied_filter
                     .as_ref()
@@ -7109,46 +7140,40 @@ impl TuiApp {
                     self.set_status(format!("Kept jq filter: {expr} (f edit · X clear)"), false);
                     return Vec::new();
                 }
-                // Otherwise run immediately with 0ms debounce and close bar on success
                 self.live_jq = None;
                 self.dispatch_immediate_jq(jq.execution_id, expr)
             }
-            KeyCode::Tab | KeyCode::BackTab => {
-                let reverse = matches!(ev.code, KeyCode::BackTab);
-                let changed = jq.apply_tab_completion(reverse);
+            KeyCode::Tab => {
+                let changed = jq.accept_selected_suggestion();
                 self.live_jq = Some(jq);
                 if changed {
-                    self.schedule_live_jq_run(40)
+                    self.schedule_live_jq_run(30)
                 } else {
                     Vec::new()
                 }
             }
-            KeyCode::Up | KeyCode::Down => {
-                let mut pool: Vec<String> = self
-                    .saved_filters
-                    .iter()
-                    .map(|f| f.expression.clone())
-                    .collect();
-                for h in &self.filter_history {
-                    if !pool.contains(h) {
-                        pool.push(h.clone());
-                    }
-                }
-                if !pool.is_empty() {
-                    let next_idx = match (jq.history_cursor, ev.code) {
-                        (None, KeyCode::Up) => 0,
-                        (Some(i), KeyCode::Up) => (i + 1).min(pool.len() - 1),
-                        (Some(i), KeyCode::Down) => i.saturating_sub(1),
-                        (None, KeyCode::Down) => pool.len() - 1,
-                        _ => 0,
-                    };
-                    jq.history_cursor = Some(next_idx);
-                    jq.set_expression(pool[next_idx].clone());
-                    self.live_jq = Some(jq);
-                    return self.schedule_live_jq_run(40);
-                }
+            KeyCode::BackTab => {
+                jq.move_suggestion(-1);
                 self.live_jq = Some(jq);
                 Vec::new()
+            }
+            KeyCode::Down => {
+                if jq.has_visible_popup() {
+                    jq.move_suggestion(1);
+                    self.live_jq = Some(jq);
+                    Vec::new()
+                } else {
+                    self.cycle_live_jq_history(jq, false)
+                }
+            }
+            KeyCode::Up => {
+                if jq.has_visible_popup() {
+                    jq.move_suggestion(-1);
+                    self.live_jq = Some(jq);
+                    Vec::new()
+                } else {
+                    self.cycle_live_jq_history(jq, true)
+                }
             }
             KeyCode::PageDown => {
                 self.response_scroll = self.response_scroll.saturating_add(8);
@@ -7198,7 +7223,7 @@ impl TuiApp {
                     Vec::new()
                 }
             }
-            KeyCode::Char(c) if !ctrl => {
+            KeyCode::Char(c) if !ctrl && !alt => {
                 jq.insert_char(c);
                 self.live_jq = Some(jq);
                 self.schedule_live_jq_run(80)
@@ -7208,6 +7233,33 @@ impl TuiApp {
                 Vec::new()
             }
         }
+    }
+
+    fn cycle_live_jq_history(&mut self, mut jq: LiveJqBarState, up: bool) -> Vec<Effect> {
+        let mut pool: Vec<String> = self
+            .saved_filters
+            .iter()
+            .map(|f| f.expression.clone())
+            .collect();
+        for h in &self.filter_history {
+            if !pool.contains(h) {
+                pool.push(h.clone());
+            }
+        }
+        if !pool.is_empty() {
+            let next_idx = match (jq.history_cursor, up) {
+                (None, true) => 0,
+                (Some(i), true) => (i + 1).min(pool.len() - 1),
+                (Some(i), false) => i.saturating_sub(1),
+                (None, false) => pool.len() - 1,
+            };
+            jq.history_cursor = Some(next_idx);
+            jq.set_expression(pool[next_idx].clone());
+            self.live_jq = Some(jq);
+            return self.schedule_live_jq_run(40);
+        }
+        self.live_jq = Some(jq);
+        Vec::new()
     }
 
     fn schedule_live_jq_run(&mut self, debounce_ms: u64) -> Vec<Effect> {

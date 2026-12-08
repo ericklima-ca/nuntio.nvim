@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Clear, List, ListItem, Paragraph, Tabs, Wrap};
 
 use crate::app::execution::ExecutionPhase;
 use crate::app::history::format_relative_timestamp;
@@ -336,40 +336,15 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 ),
                 Span::styled(after, Style::default().fg(theme.foreground)),
                 Span::styled(status_text, Style::default().fg(status_color)),
+                Span::styled(
+                    if jq.has_visible_popup() {
+                        "  (↑/↓ browse · Tab/Enter insert · Alt-↑/↓ history · Ctrl-s save · Esc cancel)"
+                    } else {
+                        "  (PgUp/Dn scroll · ↑/↓ history · Ctrl-s save · Enter keep · Esc cancel)"
+                    },
+                    Style::default().fg(theme.muted),
+                ),
             ]));
-
-            // Second inline line: instant JSON key completions + concise hints
-            let mut hint_spans: Vec<Span<'_>> = Vec::new();
-            if !jq.suggestions.is_empty() {
-                hint_spans.push(Span::styled(" Keys: ", Style::default().fg(theme.accent)));
-                for (i, key) in jq.suggestions.iter().take(6).enumerate() {
-                    if i > 0 {
-                        hint_spans.push(Span::styled(" · ", Style::default().fg(theme.muted)));
-                    }
-                    let is_active = i == jq.suggestion_idx % jq.suggestions.len();
-                    hint_spans.push(Span::styled(
-                        sanitize_terminal_inline(key),
-                        if is_active {
-                            Style::default()
-                                .fg(theme.selection_foreground)
-                                .bg(theme.selection_background)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(theme.syntax_key)
-                        },
-                    ));
-                }
-                hint_spans.push(Span::styled(
-                    "  (Tab complete · ↑/↓ saved · PgUp/Dn scroll · Ctrl-s save · Enter keep · Esc cancel)",
-                    Style::default().fg(theme.muted),
-                ));
-            } else {
-                hint_spans.push(Span::styled(
-                    " Live filter · ↑/↓ saved/history · PgUp/Dn scroll · Ctrl-s save · Ctrl-u clear · Enter keep · Esc cancel",
-                    Style::default().fg(theme.muted),
-                ));
-            }
-            banners.push(Line::from(hint_spans));
         }
     } else if let Some(filter) = &app.applied_filter {
         let trunc = if filter.truncated { " [TRUNCATED]" } else { "" };
@@ -457,6 +432,100 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         area
     };
 
+    render_response_body_content(frame, content_area, app);
+    render_live_jq_completion_popup(frame, content_area, app);
+}
+
+fn render_live_jq_completion_popup(frame: &mut Frame<'_>, content_area: Rect, app: &TuiApp) {
+    let Some(jq) = &app.live_jq else {
+        return;
+    };
+    if !jq.has_visible_popup() || content_area.height < 4 || content_area.width < 28 {
+        return;
+    }
+
+    let theme = &app.theme;
+    let total = jq.suggestions.len();
+    let max_visible = (content_area.height.saturating_sub(2) as usize).clamp(1, 6);
+    let visible_rows = total.min(max_visible);
+    let popup_h = (visible_rows as u16) + 2;
+    let popup_w = content_area.width.saturating_sub(2).clamp(28, 64);
+
+    // Anchor horizontally near the `jq>` cursor while staying strictly inside `content_area`
+    let desired_x = content_area
+        .x
+        .saturating_add(4 + (jq.cursor_col.min(24) as u16));
+    let max_x = content_area
+        .x
+        .saturating_add(content_area.width.saturating_sub(popup_w));
+    let popup_x = desired_x.min(max_x);
+    let popup_rect = Rect::new(popup_x, content_area.y, popup_w, popup_h);
+
+    frame.render_widget(Clear, popup_rect);
+    let sel = jq.suggestion_idx.min(total.saturating_sub(1));
+    let title = format!(
+        " KEYS ({}/{total}) · ↑/↓ browse · Tab/Enter insert ",
+        sel + 1
+    );
+    let block = panel_block(title, true, theme);
+    let inner = block.inner(popup_rect);
+    frame.render_widget(block, popup_rect);
+
+    let scroll = if sel >= visible_rows {
+        sel - visible_rows + 1
+    } else {
+        0
+    };
+    let items: Vec<ListItem<'_>> = jq
+        .suggestions
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible_rows)
+        .map(|(i, item)| {
+            let is_sel = i == sel;
+            let bg = if is_sel {
+                theme.selection_background
+            } else {
+                theme.background
+            };
+            let label_fg = if is_sel {
+                theme.selection_foreground
+            } else {
+                theme.syntax_key
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if is_sel { "> " } else { "  " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<18} ", sanitize_terminal_inline(&item.label)),
+                    Style::default()
+                        .fg(label_fg)
+                        .bg(bg)
+                        .add_modifier(if is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    format!("{:<8} ", sanitize_terminal_inline(&item.type_badge)),
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    sanitize_terminal_inline(&item.preview),
+                    Style::default().fg(theme.muted).bg(bg),
+                ),
+            ]))
+        })
+        .collect();
+    frame.render_widget(List::new(items), inner);
+}
+
+fn render_response_body_content(frame: &mut Frame<'_>, content_area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
     // JSON Table mode for arrays of objects
     if app.response_table_mode
         && let Some(table) = &app.json_table
