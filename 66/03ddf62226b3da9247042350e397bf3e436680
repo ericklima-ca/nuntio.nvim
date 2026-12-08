@@ -1,0 +1,21 @@
+cli/src/app/overrides.rs
+  s_6926fe2b2b1171::t_c1b4eceff74aa4 290-323
+cli/src/native.rs
+  s_6926fe2b2b1171::t_90d3a79e032aa2 10,85,87-92,108-127,180-191
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6603ddf62226b3da9247042350e397bf3e436680",
+  "prompts": {},
+  "sessions": {
+    "s_6926fe2b2b1171": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2576b-f118-7950-8038-d208353da671",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
