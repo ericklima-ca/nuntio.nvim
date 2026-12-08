@@ -1,0 +1,14 @@
+lua/nuntio/lsp/usage_index.lua
+  h_e33e178e7fff6d 34-55,60,71,80-81
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "eba6bb4fba8134a932986f06560cd06058c69c3f",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
