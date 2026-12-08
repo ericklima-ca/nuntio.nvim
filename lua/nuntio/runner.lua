@@ -1,5 +1,4 @@
 local Config = require("nuntio.config")
-local Curl = require("nuntio.transport.curl")
 local Env = require("nuntio.env")
 local Format = require("nuntio.ui.format")
 local Inlay = require("nuntio.ui.inlay")
@@ -10,6 +9,7 @@ local RequestIndex = require("nuntio.parser.request_index")
 local RequestVars = require("nuntio.parser.request_vars")
 local Session = require("nuntio.ui.session")
 local Store = require("nuntio.store")
+local Transport = require("nuntio.transport")
 local View = require("nuntio.ui.view")
 
 local M = {}
@@ -285,7 +285,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
     }
   end
 
-  Curl.execute(resolved, function(raw_res, err)
+  Transport.execute(resolved, function(raw_res, err)
     Session.on_request_finished()
 
     if err or not raw_res then

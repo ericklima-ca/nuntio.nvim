@@ -12,13 +12,29 @@ function M.check()
     vim.health.error("nuntio.nvim requires Neovim >= 0.10")
   end
 
-  -- 2. curl executable check
-  local curl_bin = Config.get().curl_path or "curl"
+  -- 2. HTTP transport backend check
+  local cfg = Config.get()
+  local transport = cfg.transport or "curl"
+  vim.health.info(string.format("Configured HTTP transport: %s", transport))
+
+  local curl_bin = cfg.curl_path or "curl"
   if vim.fn.executable(curl_bin) == 1 then
     local curl_ver = vim.fn.system({ curl_bin, "--version" }):match("curl ([%d%.]+)")
     vim.health.ok(string.format("curl executable found: %s (%s)", curl_bin, curl_ver or "version unknown"))
+  elseif transport == "curl" then
+    vim.health.error(string.format("curl executable not found at '%s'. Required when transport = 'curl'.", curl_bin))
   else
-    vim.health.error(string.format("curl executable not found at '%s'. Required to make HTTP requests.", curl_bin))
+    vim.health.info(string.format("curl executable not found at '%s' (optional when transport = 'native').", curl_bin))
+  end
+
+  local native_bin = cfg.native_path or "nuntio"
+  if vim.fn.executable(native_bin) == 1 then
+    local native_ver = vim.trim(vim.fn.system({ native_bin, "--version" }))
+    vim.health.ok(string.format("native nuntio executable found: %s (%s)", native_bin, native_ver ~= "" and native_ver or "version unknown"))
+  elseif transport == "native" then
+    vim.health.error(string.format("native nuntio executable not found at '%s'. Required when transport = 'native'.", native_bin))
+  else
+    vim.health.info(string.format("native nuntio executable not found at '%s' (optional; needed only for transport = 'native').", native_bin))
   end
 
   -- 3. jq executable check (optional but recommended)
