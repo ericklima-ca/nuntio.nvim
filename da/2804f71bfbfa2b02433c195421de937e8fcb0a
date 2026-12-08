@@ -1,0 +1,32 @@
+README.md
+  h_e33e178e7fff6d 668-669
+cli/src/tui/action.rs
+  h_e33e178e7fff6d 328,332
+cli/src/tui/app.rs
+  h_e33e178e7fff6d 65,298-302,451-452,625-626,886,1500,1506-1530,1598-1606,1775-1781,1821,2120,2125-2131,2134-2135,2140,2145-2158,2161-2164,2243-2247,3014-3017,3101,3256-3259,3266-3279,3282,5976,5978,5982,6985-7300
+cli/src/tui/keybindings.rs
+  h_e33e178e7fff6d 204,257,311
+cli/src/tui/live_jq.rs
+  h_e33e178e7fff6d 1-452
+cli/src/tui/mod.rs
+  h_e33e178e7fff6d 9,41,90,145-150,234,238,240-245,248-266,269
+cli/src/tui/views/response.rs
+  h_e33e178e7fff6d 13,268-374,387
+cli/src/tui/views/screens.rs
+  h_e33e178e7fff6d 369-372,375
+cli/src/tui/views/workspace.rs
+  h_e33e178e7fff6d 345-351,354,374,377-378
+cli/tests/tui_tests.rs
+  h_e33e178e7fff6d 1740-1883
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "da2804f71bfbfa2b02433c195421de937e8fcb0a",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
