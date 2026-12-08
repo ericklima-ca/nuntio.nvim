@@ -31,11 +31,33 @@ local MAX_VALUES = 20
 local MAX_BUFFERS = 30
 local ROOT_MARKERS = { ".git", "http-client.env.json", "http-client.private.env.json" }
 
+--- Resolve symlinked prefixes via the nearest existing ancestor so unsaved paths
+--- under symlinked roots (e.g. macOS `/var` -> `/private/var`) compare consistently.
+local function canonicalize_path(path)
+  if not path or path == "" then return path end
+  path = vim.fs.normalize(path)
+  local real = vim.uv.fs_realpath(path)
+  if real then return vim.fs.normalize(real) end
+  local tail = {}
+  local curr = path
+  while curr and curr ~= "" do
+    local parent = vim.fs.dirname(curr)
+    if not parent or parent == curr then break end
+    table.insert(tail, 1, vim.fs.basename(curr))
+    local parent_real = vim.uv.fs_realpath(parent)
+    if parent_real then
+      return vim.fs.normalize(vim.fs.joinpath(parent_real, table.concat(tail, "/")))
+    end
+    curr = parent
+  end
+  return path
+end
+
 --- Normalized absolute path of a buffer, or nil for unnamed/virtual buffers.
 local function buffer_path(buf)
   local name = vim.api.nvim_buf_get_name(buf)
   if name == "" or name:match("^%a+://") then return nil end
-  return vim.fs.normalize(vim.fn.fnamemodify(name, ":p"))
+  return canonicalize_path(vim.fn.fnamemodify(name, ":p"))
 end
 
 --- Workspace root used to scope learned names and values.
@@ -46,7 +68,7 @@ function M.workspace_root(bufnr)
   if not path then return nil end
   local dir = vim.fs.dirname(path)
   local found = vim.fs.find(ROOT_MARKERS, { upward = true, path = dir, limit = 1 })[1]
-  return found and vim.fs.dirname(found) or dir
+  return canonicalize_path(found and vim.fs.dirname(found) or dir)
 end
 
 --- Whether `path` lies inside `root`.
@@ -55,7 +77,8 @@ end
 ---@return boolean
 function M.in_workspace(path, root)
   if not path or path == "" or not root then return false end
-  path = vim.fs.normalize(path)
+  path = canonicalize_path(path)
+  root = canonicalize_path(root)
   return path == root or path:sub(1, #root + 1) == root .. "/"
 end
 
