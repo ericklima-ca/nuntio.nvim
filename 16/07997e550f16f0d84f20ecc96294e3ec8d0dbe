@@ -1,0 +1,16 @@
+README.md
+  h_e33e178e7fff6d 45,115-116,600-669,672,675-681
+doc/nuntio.txt
+  h_e33e178e7fff6d 25,44-45,540-541,705-734
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1607997e550f16f0d84f20ecc96294e3ec8d0dbe",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
