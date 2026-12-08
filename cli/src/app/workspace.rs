@@ -169,6 +169,111 @@ impl WorkspaceIndex {
         }
         Ok(false)
     }
+
+    /// Synchronize an in-memory `[Scratchpad]` virtual document into the workspace index
+    /// without touching any `.http` files on disk.
+    pub fn upsert_virtual_scratchpad(&mut self, snippets: &[String], mode: TransportMode) {
+        for dir in &mut self.directories {
+            dir.documents.retain(|d| d.rel_path != "[Scratchpad]");
+        }
+        self.directories
+            .retain(|d| !d.documents.is_empty() || d.rel_path != "[Scratchpad]");
+
+        if snippets.is_empty() {
+            return;
+        }
+
+        let raw_content = snippets.join("\n\n");
+        let virtual_path = self.root_path.join("__nuntio_scratchpad__.http");
+        let doc = parse_workspace_document_from_content(
+            &self.project_id,
+            "[Scratchpad]".to_string(),
+            &virtual_path,
+            raw_content,
+            mode,
+        );
+        self.directories.insert(
+            0,
+            WorkspaceDirectory {
+                rel_path: "[Scratchpad]".to_string(),
+                documents: vec![doc],
+            },
+        );
+    }
+}
+
+/// Fast, zero-dependency metadata fingerprint over `.http`/`.rest`/env/config files in a workspace.
+/// Used for debounced external-edit auto-reload without OS watcher descriptor limits.
+pub fn compute_workspace_watch_fingerprint(
+    root: &Path,
+    target: &Path,
+    cfg: Option<&WorkspaceDiscoveryConfig>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+    let mut hash_file = |path: &Path| {
+        if let Ok(meta) = fs::metadata(path) {
+            path.hash(&mut hasher);
+            meta.len().hash(&mut hasher);
+            if let Ok(mtime) = meta.modified()
+                && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+            {
+                dur.as_secs().hash(&mut hasher);
+                dur.subsec_nanos().hash(&mut hasher);
+            }
+        }
+    };
+
+    if target.is_file() {
+        hash_file(target);
+        if let Some(parent) = target.parent() {
+            for name in [
+                "http-client.env.json",
+                "http-client.private.env.json",
+                ".env",
+                "nuntio.toml",
+            ] {
+                hash_file(&parent.join(name));
+            }
+        }
+        return hasher.finish();
+    }
+
+    let _ = cfg;
+    let mut walker = WalkBuilder::new(root);
+    walker
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .max_depth(Some(8));
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dent in walker.build().flatten() {
+        let p = dent.path();
+        if dent.file_type().is_some_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let relevant = is_http_file(p)
+            || name == "http-client.env.json"
+            || name == "http-client.private.env.json"
+            || name == "nuntio.toml"
+            || name == ".env"
+            || name.starts_with(".env.");
+        if relevant {
+            paths.push(p.to_path_buf());
+            if paths.len() >= 2000 {
+                break;
+            }
+        }
+    }
+    paths.sort();
+    for p in paths {
+        hash_file(&p);
+    }
+    hasher.finish()
 }
 
 /// Compute a deterministic SHA-256 semantic fingerprint of a request declaration's template.
@@ -247,12 +352,20 @@ pub fn static_validate_request(
             if matches!(
                 key.as_str(),
                 "no-cookie-jar"
+                    | "cookie-jar"
                     | "assert"
                     | "prompt"
                     | "secret"
                     | "env-json-key"
                     | "env-header-key"
                     | "jq"
+                    | "openapi"
+                    | "load"
+                    | "data"
+                    | "scenario"
+                    | "steps"
+                    | "think"
+                    | "load-mix"
             ) {
                 if key == "assert" {
                     for entry in entries {
@@ -396,6 +509,22 @@ fn parse_workspace_document(
         }
     };
 
+    parse_workspace_document_from_content(
+        project_id,
+        rel_path,
+        file_path,
+        raw_content,
+        transport_mode,
+    )
+}
+
+fn parse_workspace_document_from_content(
+    project_id: &str,
+    rel_path: String,
+    file_path: &Path,
+    raw_content: String,
+    transport_mode: TransportMode,
+) -> WorkspaceDocument {
     let parsed = parse_document(&raw_content);
     let req_index = RequestIndex::build(&parsed);
     let duplicate_names: BTreeSet<String> = req_index
@@ -480,6 +609,66 @@ fn parse_workspace_document(
             url_template: block.url.clone(),
             label,
             block: block.clone(),
+            validation,
+        });
+    }
+
+    // Also surface `# @scenario` / `# @load-mix` plan blocks in the workspace tree
+    for (plan_idx, plan) in parsed.plans.iter().enumerate() {
+        let plan_label = plan
+            .name
+            .clone()
+            .or_else(|| {
+                plan.metadata
+                    .get("scenario")
+                    .and_then(|v| v.first())
+                    .map(|e| format!("scenario: {}", e.value.trim()))
+            })
+            .or_else(|| {
+                plan.metadata
+                    .get("load-mix")
+                    .and_then(|v| v.first())
+                    .map(|e| format!("mix: {}", e.value.trim()))
+            })
+            .unwrap_or_else(|| format!("Load Plan #{}", plan_idx + 1));
+        let stable_id = format!(
+            "{project_id}::{rel_path}::plan::{}::{}",
+            plan_idx + 1,
+            short_hash(&plan_label)
+        );
+        let summary = plan
+            .metadata
+            .get("steps")
+            .and_then(|v| v.first())
+            .map(|e| e.value.clone())
+            .or_else(|| {
+                plan.metadata
+                    .get("load-mix")
+                    .and_then(|v| v.first())
+                    .map(|e| e.value.clone())
+            })
+            .unwrap_or_default();
+        let validation = static_validate_request(&parsed, plan, transport_mode);
+        let req_index_num = requests.len() + 1;
+        requests.push(WorkspaceRequest {
+            identity: RequestIdentity {
+                project_id: project_id.to_string(),
+                source_rel_path: rel_path.clone(),
+                explicit_name: plan.explicit_name.clone(),
+                heading: plan.heading.clone(),
+                occurrence: plan_idx + 1,
+                source_line: plan.display_line(),
+                stable_id,
+                semantic_fingerprint: compute_request_fingerprint(plan, shared_block),
+                duplicate_name: false,
+            },
+            source_path: file_path.to_path_buf(),
+            block_index: plan_idx,
+            request_index: req_index_num,
+            method: "LOAD".to_string(),
+            url_template: summary,
+            label: plan_label,
+            block: plan.clone(),
             validation,
         });
     }
@@ -717,6 +906,10 @@ GET https://api.example.com/health
 ### With Load Directive
 # @load requests=100 concurrency=10
 GET https://api.example.com/load
+
+### With Curl-Only Directive
+# @curl-insecure
+GET https://api.example.com/insecure
 "#,
         )
         .unwrap();
@@ -733,7 +926,7 @@ GET https://api.example.com/load
 
         let index = discover_workspace("proj-1", root, None, TransportMode::Native).unwrap();
         assert_eq!(index.total_documents(), 1);
-        assert_eq!(index.total_requests(), 5);
+        assert_eq!(index.total_requests(), 6);
 
         let reqs = index.all_requests();
         assert_eq!(
@@ -748,13 +941,14 @@ GET https://api.example.com/load
         assert!(reqs[2].identity.duplicate_name);
         assert_ne!(reqs[1].identity.stable_id, reqs[2].identity.stable_id);
 
-        // # @assert is now supported in the standalone engine
+        // # @assert and # @load are now supported in the standalone engine
         assert_eq!(reqs[3].validation, RequestValidationState::Valid);
+        assert_eq!(reqs[4].validation, RequestValidationState::Valid);
 
-        // Load directive is flagged statically without executing anything
+        // Curl-only directive is flagged statically in native mode without executing anything
         assert!(matches!(
-            reqs[4].validation,
-            RequestValidationState::Unsupported { ref feature, .. } if feature == "# @load"
+            reqs[5].validation,
+            RequestValidationState::Unsupported { ref feature, .. } if feature == "# @curl-insecure"
         ));
     }
 

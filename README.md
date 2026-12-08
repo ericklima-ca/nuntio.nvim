@@ -654,7 +654,13 @@ Defaults match Vim-friendly and arrow-key navigation (customizable in `~/.config
 | `c` | Cancel active execution or SSE stream |
 | `A` | Open Active Requests / Streams drawer (`Enter` inspect, `c` cancel selected, `C` cancel all active) |
 | `e` | Open request source at exact line in external editor (`config.general.editor` → `$VISUAL` → `$EDITOR`) |
-| `Ctrl-e` | Edit temporary in-memory request body in external `$EDITOR` (never modifies `.http` source files) |
+| `Ctrl-e` | Open **in-TUI syntax-highlighted multi-line Body Editor** (`Ctrl-s` apply temp override, `Ctrl-f` format JSON, `Ctrl-o` pick file, `Ctrl-z`/`y` undo/redo, `F2`/`Alt-s` cycle syntax; never modifies `.http` files) |
+| `Ctrl-o` / `f` (Body tab) | Open **ergonomic File Upload & Include Picker** (folder browser + `Tab` workspace fuzzy search, file size & MIME auto-detection, relative path formatting; swaps/adds multipart fields or `<`/`<@` includes as temp overrides) |
+| `N` | New in-memory **`[Scratchpad]`** request (Quick Builder or `Ctrl-t` **Paste cURL** import; `d` in Workspace tree removes scratchpad item) |
+| `J` | Open **Cookie Jar Inspector** (`v` reveal/mask values, `/` filter, `d` delete, `D` clear jar, `r` reload) |
+| `L` | Launch **Load Test Benchmark** (`# @load` / `# @data` / `# @scenario` / `# @load-mix`) with confirmation modal & live latency/percentile/histogram metrics |
+| `O` | Open **OpenAPI / Swagger Explorer** (auto-discovers `openapi.yaml`/`.json` or `[openapi] spec` in `nuntio.toml`; `Enter` generates `[Scratchpad]` request with example JSON body, `Ctrl-y` copies `.http` snippet) |
+| `z` / `[` `]` / `{` `}` | Zoom/maximize focused panel (`z`/`Esc` restore) / resize sidebar width / adjust Request–Response split (mouse drag-resize, hover-scroll, and clickable tabs/rows also supported) |
 | `C` | Copy selected request as a POSIX-quoted `curl` command (secrets redacted by default unless `v` revealed) |
 | `E` | Open Environment Manager & variable provenance inspector (`v` temporary secret reveal, `a`/`d`/`X` session overrides; includes `# @env-json-key`/`# @env-header-key` exported vars) |
 | `p` | Open Project Selector (`a` register, `d` remove without deleting files, `.` open CWD; switches use cancellable async workspace indexing) |
@@ -667,7 +673,7 @@ Defaults match Vim-friendly and arrow-key navigation (customizable in `~/.config
 | `a` / `u` / `U` | Add temporary override / reset tab override / reset all temporary overrides |
 | `?` / `Esc` / `q` | Contextual help / close overlay or view / quit (prompts if requests are active) |
 
-Request Inspector tabs: `Params | Headers | Body | Variables | Preview | Source` (`Preview` renders non-mutating `<dynamic: $uuid>` / `<chain: ...>` placeholders and masked headers before hitting `r`).
+Request Inspector tabs: `Params | Headers | Body | Variables | Preview | Source` (`Body` provides structured multipart upload rows, file-include preview, and syntax-highlighted payloads; `Preview` renders non-mutating `<dynamic: $uuid>` / `<chain: ...>` placeholders and masked headers; `Source` renders syntax-highlighted `.http`/`.rest` source; external edits auto-reload automatically without sending requests).
 Response Inspector tabs: `Body | Headers | Stats | Tests | History | Events` (`Tests` displays `# @assert` pass/fail badges persisted in SQLite v2).
 
 ### Application Management Commands
@@ -694,6 +700,14 @@ nuntio history list [--project catalog] [--env dev] [--method GET] [--status 200
 nuntio history show <execution-id-or-prefix> [--json]
 nuntio history prune [--days 90] [--max-entries 10000] [--json]
 nuntio history clear [--project catalog] --yes
+
+# Load / benchmark testing (`# @load`, `# @data`, `# @scenario`, `# @load-mix`)
+nuntio load examples/demo.http 20 --requests 50 --concurrency 5 [--duration 10s] [--output text|json]
+nuntio load examples/demo.http shopper --output json
+
+# OpenAPI 3.x / Swagger 2.0 inspection and `.http` request scaffolding (zero HTTP traffic)
+nuntio openapi list [openapi.yaml] [--json]
+nuntio openapi generate [openapi.yaml] [--filter pets] [--base-var]
 ```
 
 ### Application Directories & Configuration
@@ -774,8 +788,10 @@ Unsupported directives remain discoverable and inspectable in the TUI with exact
 | Request chaining (`{{req.response...}}`, `{{req.request...}}`) & `# @env-json-key` / `# @env-header-key` | Yes | Yes | Yes (auto-ordered in CLI; explicit confirm in TUI) | Yes |
 | Body file includes (`<` / `<@`), response exports (`>>` / `>>!`), simplified `multipart/form-data`, `# @prompt` / `# @secret`, `# @jq` | Yes | Yes | Yes | Yes |
 | Live SSE streaming & cancellation | Yes | Yes | Yes (incl. structured SSE viewer) | Yes |
-| `# @curl-*`, `# @cookie-jar`, HTTP/3 | Yes | Rejected pre-send | Rejected pre-send | Yes (reserved output flags blocked) |
-| Load testing (`# @load`, `# @scenario`, `# @data`), OpenAPI LSP/browser | Yes | Yes (Lua-side) | Explicitly rejected pre-send | Explicitly rejected pre-send |
+| `# @cookie-jar` / `# @no-cookie-jar` persistent Netscape cookie jar | Yes | Yes | Yes (incl. TUI Cookie Inspector `J`) | Yes |
+| `# @curl-*`, HTTP/3 | Yes | Rejected pre-send | Rejected pre-send | Yes (reserved output flags blocked) |
+| Load testing (`# @load`, `# @data`, `# @scenario`, `# @steps`, `# @think`, `# @load-mix`) | Yes | Yes (Lua-side) | Yes (`nuntio load` & TUI `L` live metrics) | Yes |
+| OpenAPI 3.x / Swagger 2.0 browsing & `.http` generation | Yes (LSP + picker) | Yes (LSP + picker) | Yes (`nuntio openapi` & TUI `O` Explorer) | Yes |
 
 ### Architecture Decision Records
 

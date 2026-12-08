@@ -32,11 +32,17 @@ use crate::app::projects::{ProjectRegistry, ProjectStatus, unregistered_workspac
 use crate::app::sanitize::sanitize_terminal_inline;
 use crate::app::session::AppSession;
 use crate::app::workspace::{
-    WorkspaceDocument, WorkspaceIndex, WorkspaceRequest, discover_workspace,
+    WorkspaceDocument, WorkspaceIndex, WorkspaceRequest, compute_workspace_watch_fingerprint,
+    discover_workspace,
 };
 use crate::assertions::AssertionSummary;
 use crate::chain::{ChainStore, resolve_dependency_order};
+use crate::cookies::{CookieJar, default_cookie_jar_path};
 use crate::executor::CancelHandle;
+use crate::load::{
+    LoadOptionsOverride, LoadProgressUpdate, LoadReport, LoadRunState, PreparedLoadTest,
+    prepare_load_test,
+};
 use crate::redact::{redact_header_value, redact_url};
 use crate::resolver::{
     PromptSpec, ResolveContext, collect_prompt_specs, format_as_curl, merge_variables,
@@ -46,7 +52,13 @@ use crate::transport::TransportMode;
 use crate::tui::action::{
     Effect, InputPurpose, Overlay, OverrideEditTarget, Panel, RequestTab, ResponseTab, Screen,
 };
+use crate::tui::body_editor::{BodyEditorOutcome, BodyEditorState};
 use crate::tui::diff::{ResponseDiffSnapshot, compute_response_diff};
+use crate::tui::file_picker::{
+    FilePickerOutcome, FilePickerState, FilePickerTarget, MultipartFieldKind,
+    append_multipart_file_field, detect_standalone_body_include, format_editor_file_insertion,
+    is_simplified_multipart_block, parse_simplified_multipart_fields, replace_multipart_field_file,
+};
 use crate::tui::json_view::{JsonTableView, JsonTreeState};
 use crate::tui::keybindings::{BindableAction, KeyMap};
 use crate::tui::layout::{LayoutMode, WorkspaceLayout, compute_workspace_layout};
@@ -218,8 +230,48 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: BindableAction::CopyAsCurl,
     },
     PaletteCommand {
-        name: "Edit temp request body in $EDITOR",
+        name: "Edit temp request body (in-TUI editor)",
         shortcut: "Ctrl-E",
+        action: BindableAction::EditBody,
+    },
+    PaletteCommand {
+        name: "Attach / pick upload file",
+        shortcut: "Ctrl-O",
+        action: BindableAction::AttachUploadFile,
+    },
+    PaletteCommand {
+        name: "New scratchpad request / import cURL",
+        shortcut: "N",
+        action: BindableAction::NewScratchpadRequest,
+    },
+    PaletteCommand {
+        name: "Toggle panel zoom / maximize",
+        shortcut: "z",
+        action: BindableAction::ToggleZoomPanel,
+    },
+    PaletteCommand {
+        name: "Toggle auto-reload on external edits",
+        shortcut: "",
+        action: BindableAction::ToggleAutoReload,
+    },
+    PaletteCommand {
+        name: "Inspect / manage cookie jar",
+        shortcut: "J",
+        action: BindableAction::OpenCookieJar,
+    },
+    PaletteCommand {
+        name: "Run load test benchmark",
+        shortcut: "L",
+        action: BindableAction::RunLoadTest,
+    },
+    PaletteCommand {
+        name: "Browse OpenAPI / Swagger endpoints",
+        shortcut: "O",
+        action: BindableAction::OpenOpenApiExplorer,
+    },
+    PaletteCommand {
+        name: "Edit temp request body in external $EDITOR",
+        shortcut: "",
         action: BindableAction::EditBodyExternal,
     },
     PaletteCommand {
@@ -410,14 +462,33 @@ pub struct TuiApp {
     // Settings view scroll
     pub settings_scroll: usize,
 
-    // Layout state (cached for mouse hit-testing)
+    // In-memory scratchpad requests (never written to disk)
+    pub scratchpad_snippets: Vec<String>,
+
+    // External edit auto-reload tracking
+    pub auto_reload_enabled: bool,
+    pub last_workspace_fingerprint: Option<u64>,
+
+    // Layout state (cached for mouse hit-testing, panel zoom, and drag resize)
     pub sidebar_width: u16,
     pub request_ratio_percent: u16,
+    pub zoomed_panel: Option<Panel>,
+    pub active_drag: Option<MouseDragKind>,
     pub last_layout: Option<WorkspaceLayout>,
+
+    // Active load test tracking
+    pub load_run_id: u64,
+    pub active_load_cancel: Option<CancelHandle>,
 
     // Transient status notification
     pub status_message: Option<(String, bool)>,
     pub should_quit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseDragKind {
+    SidebarBorder,
+    RequestResponseSplit,
 }
 
 impl TuiApp {
@@ -556,9 +627,16 @@ impl TuiApp {
             global_history_page: 0,
             global_history_project_only: true,
             settings_scroll: 0,
+            scratchpad_snippets: Vec::new(),
+            auto_reload_enabled: true,
+            last_workspace_fingerprint: None,
             sidebar_width: 30,
             request_ratio_percent: 44,
+            zoomed_panel: None,
+            active_drag: None,
             last_layout: None,
+            load_run_id: 0,
+            active_load_cancel: None,
             status_message: None,
             should_quit: false,
         };
@@ -779,6 +857,16 @@ impl TuiApp {
         self.project_config = proj_cfg;
         self.active_env = env_name;
         self.active_project = Some(project.clone());
+        let mut workspace = workspace;
+        workspace.upsert_virtual_scratchpad(
+            &self.scratchpad_snippets,
+            self.effective_config.transport.value,
+        );
+        self.last_workspace_fingerprint = Some(compute_workspace_watch_fingerprint(
+            &project.root_path,
+            &project.target_path,
+            self.project_config.as_ref().map(|p| &p.workspace),
+        ));
         self.workspace = Some(workspace);
         self.screen = Screen::Workspace;
         self.focused_panel = Panel::Workspace;
@@ -994,8 +1082,19 @@ impl TuiApp {
         }
     }
 
-    fn apply_refreshed_workspace(&mut self, ws: WorkspaceIndex) {
+    fn apply_refreshed_workspace(&mut self, mut ws: WorkspaceIndex) {
         let prev_selected = self.selected_request_id.clone();
+        ws.upsert_virtual_scratchpad(
+            &self.scratchpad_snippets,
+            self.effective_config.transport.value,
+        );
+        if let Some(proj) = &self.active_project {
+            self.last_workspace_fingerprint = Some(compute_workspace_watch_fingerprint(
+                &proj.root_path,
+                &proj.target_path,
+                self.project_config.as_ref().map(|p| &p.workspace),
+            ));
+        }
         self.workspace = Some(ws);
         self.reload_favorites();
         self.rebuild_tree_rows();
@@ -2088,36 +2187,442 @@ impl TuiApp {
     }
 
     pub fn handle_mouse(&mut self, ev: MouseEvent) -> Vec<Effect> {
-        if !self.effective_config.mouse.value || self.overlay.is_some() {
+        if !self.effective_config.mouse.value {
             return Vec::new();
         }
+
+        // Overlay-specific mouse ergonomics (click-to-cursor in BodyEditor, click/scroll in FilePicker, scroll Help/Diff)
+        if self.overlay.is_some() {
+            return self.handle_overlay_mouse(ev);
+        }
+
+        let col = ev.column;
+        let row = ev.row;
+
+        // Active divider drag-to-resize
+        if let Some(drag) = self.active_drag {
+            match ev.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(layout) = self.last_layout {
+                        match drag {
+                            MouseDragKind::SidebarBorder => {
+                                let max_w = (layout.header.width / 2).max(20);
+                                self.sidebar_width = col.clamp(20, max_w);
+                            }
+                            MouseDragKind::RequestResponseSplit => {
+                                let body_top = layout.header.y + layout.header.height;
+                                let body_h = layout.status_bar.y.saturating_sub(body_top).max(1);
+                                let rel_y = row.saturating_sub(body_top);
+                                let pct = ((rel_y as u32 * 100) / body_h as u32) as u16;
+                                self.request_ratio_percent = pct.clamp(25, 70);
+                            }
+                        }
+                    }
+                    return Vec::new();
+                }
+                MouseEventKind::Up(_) => {
+                    self.active_drag = None;
+                    return vec![Effect::SaveSession];
+                }
+                _ => {}
+            }
+        }
+
         match ev.kind {
-            MouseEventKind::ScrollDown => self.dispatch_action(BindableAction::MoveDown),
-            MouseEventKind::ScrollUp => self.dispatch_action(BindableAction::MoveUp),
-            MouseEventKind::Down(MouseButton::Left) => {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let down = matches!(ev.kind, MouseEventKind::ScrollDown);
                 if self.screen == Screen::Workspace
+                    && self.zoomed_panel.is_none()
                     && let Some(layout) = self.last_layout
                     && layout.mode != LayoutMode::Narrow
                 {
-                    let col = ev.column;
-                    let row = ev.row;
+                    let prev_focus = self.focused_panel;
                     if let Some(r) = layout.sidebar
                         && point_in_rect(col, row, r)
                     {
                         self.focused_panel = Panel::Workspace;
+                        self.handle_move_vertical(down);
+                        self.focused_panel = prev_focus;
+                        return Vec::new();
                     } else if let Some(r) = layout.request
                         && point_in_rect(col, row, r)
                     {
                         self.focused_panel = Panel::Request;
+                        self.handle_move_vertical(down);
+                        self.focused_panel = prev_focus;
+                        return Vec::new();
                     } else if let Some(r) = layout.response
                         && point_in_rect(col, row, r)
                     {
                         self.focused_panel = Panel::Response;
+                        self.handle_move_vertical(down);
+                        self.focused_panel = prev_focus;
+                        return Vec::new();
+                    }
+                }
+                self.handle_move_vertical(down);
+                Vec::new()
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if self.screen == Screen::Workspace
+                    && let Some(layout) = self.last_layout
+                {
+                    // Narrow-mode panel tab bar clicks
+                    if layout.mode == LayoutMode::Narrow
+                        && self.zoomed_panel.is_none()
+                        && let Some(tabs_rect) = layout.narrow_tabs
+                        && point_in_rect(col, row, tabs_rect)
+                    {
+                        let third = (tabs_rect.width / 3).max(1);
+                        let rel_x = col.saturating_sub(tabs_rect.x);
+                        self.focused_panel = if rel_x < third {
+                            Panel::Workspace
+                        } else if rel_x < third * 2 {
+                            Panel::Request
+                        } else {
+                            Panel::Response
+                        };
+                        return Vec::new();
+                    }
+
+                    // Check divider borders first for drag-to-resize (Wide/Medium non-zoomed)
+                    if layout.mode != LayoutMode::Narrow && self.zoomed_panel.is_none() {
+                        if let Some(sb) = layout.sidebar
+                            && row >= sb.y
+                            && row < sb.y + sb.height
+                            && (col == sb.x + sb.width.saturating_sub(1) || col == sb.x + sb.width)
+                        {
+                            self.active_drag = Some(MouseDragKind::SidebarBorder);
+                            return Vec::new();
+                        }
+                        if let Some(req_r) = layout.request
+                            && col >= req_r.x
+                            && col < req_r.x + req_r.width
+                            && (row == req_r.y + req_r.height.saturating_sub(1)
+                                || row == req_r.y + req_r.height)
+                        {
+                            self.active_drag = Some(MouseDragKind::RequestResponseSplit);
+                            return Vec::new();
+                        }
+                    }
+
+                    // Resolve effective rects respecting zoom / narrow mode
+                    let body_rect = ratatui::layout::Rect::new(
+                        layout.header.x,
+                        layout.header.y + layout.header.height,
+                        layout.header.width,
+                        layout
+                            .status_bar
+                            .y
+                            .saturating_sub(layout.header.y + layout.header.height),
+                    );
+                    let sidebar_rect = match self.zoomed_panel {
+                        Some(Panel::Workspace) => Some(body_rect),
+                        Some(_) => None,
+                        None if layout.mode == LayoutMode::Narrow => {
+                            if self.focused_panel == Panel::Workspace {
+                                layout.sidebar
+                            } else {
+                                None
+                            }
+                        }
+                        None => layout.sidebar,
+                    };
+                    let request_rect = match self.zoomed_panel {
+                        Some(Panel::Request) => Some(body_rect),
+                        Some(_) => None,
+                        None if layout.mode == LayoutMode::Narrow => {
+                            if self.focused_panel == Panel::Request {
+                                layout.request
+                            } else {
+                                None
+                            }
+                        }
+                        None => layout.request,
+                    };
+                    let response_rect = match self.zoomed_panel {
+                        Some(Panel::Response) => Some(body_rect),
+                        Some(_) => None,
+                        None if layout.mode == LayoutMode::Narrow => {
+                            if self.focused_panel == Panel::Response {
+                                layout.response
+                            } else {
+                                None
+                            }
+                        }
+                        None => layout.response,
+                    };
+
+                    if let Some(r) = sidebar_rect
+                        && point_in_rect(col, row, r)
+                    {
+                        self.focused_panel = Panel::Workspace;
+                        self.handle_sidebar_mouse_click(r, row);
+                    } else if let Some(r) = request_rect
+                        && point_in_rect(col, row, r)
+                    {
+                        self.focused_panel = Panel::Request;
+                        self.handle_request_mouse_click(r, col, row);
+                    } else if let Some(r) = response_rect
+                        && point_in_rect(col, row, r)
+                    {
+                        self.focused_panel = Panel::Response;
+                        self.handle_response_mouse_click(r, col, row);
                     }
                 }
                 Vec::new()
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn handle_overlay_mouse(&mut self, ev: MouseEvent) -> Vec<Effect> {
+        let Some(mut overlay) = self.overlay.take() else {
+            return Vec::new();
+        };
+        let area = self.last_layout.map(|l| {
+            ratatui::layout::Rect::new(0, 0, l.header.width, l.status_bar.y + l.status_bar.height)
+        });
+
+        match (&mut overlay, ev.kind) {
+            (Overlay::BodyEditor(editor), MouseEventKind::ScrollDown) => {
+                editor.scroll_by(3);
+            }
+            (Overlay::BodyEditor(editor), MouseEventKind::ScrollUp) => {
+                editor.scroll_by(-3);
+            }
+            (Overlay::BodyEditor(editor), MouseEventKind::Down(MouseButton::Left)) => {
+                if let Some(full) = area {
+                    let modal = crate::tui::layout::centered_rect(88, 82, full);
+                    let inner_x = modal.x + 1;
+                    let inner_y = modal.y + 1;
+                    let gutter = editor.lines.len().max(1).to_string().len().max(3) + 3;
+                    if ev.row >= inner_y
+                        && ev.row < modal.y + modal.height.saturating_sub(3)
+                        && ev.column >= inner_x
+                    {
+                        let v_row = (ev.row - inner_y) as usize;
+                        let v_col = (ev.column - inner_x).saturating_sub(gutter as u16) as usize;
+                        editor.click_at(v_row, v_col);
+                    }
+                }
+            }
+            (Overlay::FilePicker(picker), MouseEventKind::ScrollDown) => {
+                picker.move_selection(1);
+            }
+            (Overlay::FilePicker(picker), MouseEventKind::ScrollUp) => {
+                picker.move_selection(-1);
+            }
+            (Overlay::FilePicker(picker), MouseEventKind::Down(MouseButton::Left)) => {
+                if let Some(full) = area {
+                    let modal = crate::tui::layout::centered_rect(82, 76, full);
+                    let list_top = modal.y + 3;
+                    let list_bottom = modal.y + modal.height.saturating_sub(3);
+                    if ev.row >= list_top && ev.row < list_bottom {
+                        let vh = (list_bottom - list_top) as usize;
+                        let indices = picker.filtered_indices();
+                        if !indices.is_empty() {
+                            let sel = picker.selected.min(indices.len() - 1);
+                            let scroll = if vh > 0 && sel >= vh { sel - vh + 1 } else { 0 };
+                            let clicked = scroll + (ev.row - list_top) as usize;
+                            if clicked < indices.len() {
+                                picker.selected = clicked;
+                            }
+                        }
+                    }
+                }
+            }
+            (Overlay::Help { scroll }, MouseEventKind::ScrollDown) => {
+                *scroll = scroll.saturating_add(2);
+            }
+            (Overlay::Help { scroll }, MouseEventKind::ScrollUp) => {
+                *scroll = scroll.saturating_sub(2);
+            }
+            (Overlay::DiffViewer { diff, scroll }, MouseEventKind::ScrollDown) => {
+                *scroll = (*scroll + 2).min(diff.lines.len().saturating_sub(1));
+            }
+            (Overlay::DiffViewer { scroll, .. }, MouseEventKind::ScrollUp) => {
+                *scroll = scroll.saturating_sub(2);
+            }
+            (Overlay::ActiveExecutions { selected }, MouseEventKind::ScrollDown) => {
+                let len = self.ordered_session_executions().len();
+                if len > 0 {
+                    *selected = (*selected + 1).min(len - 1);
+                }
+            }
+            (Overlay::ActiveExecutions { selected }, MouseEventKind::ScrollUp) => {
+                *selected = selected.saturating_sub(1);
+            }
+            _ => {}
+        }
+
+        self.overlay = Some(overlay);
+        Vec::new()
+    }
+
+    fn handle_sidebar_mouse_click(&mut self, rect: ratatui::layout::Rect, row: u16) {
+        if self.tree_rows.is_empty() {
+            return;
+        }
+        let searching = matches!(self.active_input, Some((InputPurpose::WorkspaceSearch, _)));
+        let list_top = rect.y + 1 + u16::from(searching);
+        let list_bottom = rect.y + rect.height.saturating_sub(1);
+        if row < list_top || row >= list_bottom {
+            return;
+        }
+        let visible_height = (list_bottom - list_top) as usize;
+        let scroll_offset = if visible_height > 0 && self.tree_selected >= visible_height {
+            self.tree_selected - visible_height + 1
+        } else {
+            0
+        };
+        let target_idx = scroll_offset + (row - list_top) as usize;
+        if target_idx >= self.tree_rows.len() {
+            return;
+        }
+        let was_selected = self.tree_selected == target_idx;
+        self.tree_selected = target_idx;
+        if let Some(tree_row) = self.tree_rows.get(target_idx).cloned() {
+            match tree_row {
+                TreeRow::Request { stable_id, .. } => {
+                    // Selecting a request NEVER sends an HTTP request
+                    self.select_request_by_id(&stable_id);
+                }
+                TreeRow::Directory { rel_path, .. } if was_selected => {
+                    let key = format!("dir:{rel_path}");
+                    if !self.collapsed_nodes.remove(&key) {
+                        self.collapsed_nodes.insert(key);
+                    }
+                    self.rebuild_tree_rows();
+                }
+                TreeRow::Document { rel_path, .. } if was_selected => {
+                    let key = format!("doc:{rel_path}");
+                    if !self.collapsed_nodes.remove(&key) {
+                        self.collapsed_nodes.insert(key);
+                    }
+                    self.rebuild_tree_rows();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_request_mouse_click(&mut self, rect: ratatui::layout::Rect, col: u16, row: u16) {
+        // Request inspector layout inside border:
+        // inner.y + 0: summary line
+        // inner.y + 1: Tabs row ("Params | Headers | Body | Variables | Preview | Source")
+        // inner.y + 2..: tab content
+        let tabs_y = rect.y + 2;
+        if row == tabs_y && col > rect.x && col < rect.x + rect.width.saturating_sub(1) {
+            let rel_x = (col - (rect.x + 1)) as usize;
+            let mut cursor = 0usize;
+            for tab in RequestTab::ALL {
+                let w = tab.title().len();
+                if rel_x >= cursor && rel_x < cursor + w + 2 {
+                    self.request_tab = tab;
+                    self.req_row_selected = 0;
+                    return;
+                }
+                cursor += w + 3; // " | " divider
+            }
+            return;
+        }
+
+        let content_top = rect.y + 3;
+        if row >= content_top && row < rect.y + rect.height.saturating_sub(1) {
+            let clicked_row = (row - content_top) as usize;
+            match self.request_tab {
+                RequestTab::Params => {
+                    let len = self.display_query_params().len();
+                    if clicked_row < len {
+                        self.req_row_selected = clicked_row;
+                    }
+                }
+                RequestTab::Headers => {
+                    let len = self.display_headers().len();
+                    if clicked_row < len {
+                        self.req_row_selected = clicked_row;
+                    }
+                }
+                RequestTab::Variables => {
+                    let len = self.inspected_env.non_os_variables().len();
+                    if clicked_row < len {
+                        self.req_row_selected = clicked_row;
+                    }
+                }
+                RequestTab::Body => {
+                    // Header bar occupies line 0 of multipart list
+                    if clicked_row >= 1
+                        && let Some(eff) = self.effective_selected_block()
+                        && is_simplified_multipart_block(&eff)
+                    {
+                        let len = parse_simplified_multipart_fields(&eff.body).len();
+                        let idx = clicked_row - 1;
+                        if idx < len {
+                            self.req_row_selected = idx;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_response_mouse_click(&mut self, rect: ratatui::layout::Rect, col: u16, row: u16) {
+        // Response inspector layout inside border:
+        // inner.y + 0: Tabs row
+        // inner.y + 1..: content
+        let tabs_y = rect.y + 1;
+        let has_events = self.current_inspected_live().is_some_and(|e| e.is_sse);
+        let tabs_slice: &[ResponseTab] = if has_events {
+            &ResponseTab::WITH_SSE
+        } else {
+            &ResponseTab::BASE
+        };
+        if row == tabs_y && col > rect.x && col < rect.x + rect.width.saturating_sub(1) {
+            let rel_x = (col - (rect.x + 1)) as usize;
+            let mut cursor = 0usize;
+            for &tab in tabs_slice {
+                let label_len = if tab == ResponseTab::Tests
+                    && let Some(a) = self.current_inspected_assertions()
+                {
+                    if a.all_passed() {
+                        format!("Tests ({}/{})", a.passed, a.total).len()
+                    } else {
+                        format!("Tests ({} FAIL)", a.failed).len()
+                    }
+                } else {
+                    tab.title().len()
+                };
+                if rel_x >= cursor && rel_x < cursor + label_len + 2 {
+                    self.response_tab = tab;
+                    return;
+                }
+                cursor += label_len + 3;
+            }
+            return;
+        }
+
+        let content_top = rect.y + 2;
+        if row >= content_top && row < rect.y + rect.height.saturating_sub(1) {
+            let clicked_row = (row - content_top) as usize;
+            match self.response_tab {
+                ResponseTab::Headers => {
+                    self.response_header_selected = clicked_row;
+                }
+                ResponseTab::Tests => {
+                    let len = self
+                        .current_inspected_assertions()
+                        .map_or(0, |a| a.results.len());
+                    if clicked_row >= 2 && clicked_row - 2 < len {
+                        self.response_tests_selected = clicked_row - 2;
+                    }
+                }
+                ResponseTab::History if clicked_row < self.request_history_rows.len() => {
+                    self.request_history_selected = clicked_row;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2260,6 +2765,22 @@ impl TuiApp {
                     self.sidebar_width = (self.sidebar_width + 2).min(56);
                     Some(vec![Effect::SaveSession])
                 }
+                KeyCode::Char('{') => {
+                    self.request_ratio_percent =
+                        self.request_ratio_percent.saturating_sub(4).max(25);
+                    Some(vec![Effect::SaveSession])
+                }
+                KeyCode::Char('}') => {
+                    self.request_ratio_percent = (self.request_ratio_percent + 4).min(70);
+                    Some(vec![Effect::SaveSession])
+                }
+                KeyCode::Char('d') if self.focused_panel == Panel::Workspace => {
+                    if self.delete_selected_scratchpad_request() {
+                        Some(Vec::new())
+                    } else {
+                        None
+                    }
+                }
                 KeyCode::Char('g') => {
                     if self.focused_panel == Panel::Response {
                         self.response_scroll = 0;
@@ -2300,7 +2821,32 @@ impl TuiApp {
                     Some(Vec::new())
                 }
                 KeyCode::Char('a') if self.focused_panel == Panel::Request => {
-                    self.open_add_override_modal();
+                    if self.request_tab == RequestTab::Body {
+                        if self
+                            .effective_selected_block()
+                            .is_some_and(|b| is_simplified_multipart_block(&b))
+                        {
+                            self.open_upload_file_picker_for_context(true);
+                        } else {
+                            self.open_in_tui_body_editor();
+                        }
+                    } else {
+                        self.open_add_override_modal();
+                    }
+                    Some(Vec::new())
+                }
+                KeyCode::Char('f')
+                    if self.focused_panel == Panel::Request
+                        && self.request_tab == RequestTab::Body =>
+                {
+                    self.open_upload_file_picker_for_context(false);
+                    Some(Vec::new())
+                }
+                KeyCode::Char('i')
+                    if self.focused_panel == Panel::Request
+                        && self.request_tab == RequestTab::Body =>
+                {
+                    self.open_in_tui_body_editor();
                     Some(Vec::new())
                 }
                 KeyCode::Char('Y')
@@ -2424,16 +2970,7 @@ impl TuiApp {
                 });
             }
             RequestTab::Body => {
-                let current_body = self
-                    .effective_selected_block()
-                    .map(|b| b.body)
-                    .unwrap_or_default();
-                self.overlay = Some(Overlay::OverrideEditor {
-                    target: OverrideEditTarget::Body,
-                    key: "body".to_string(),
-                    value: current_body,
-                    editing_value: true,
-                });
+                self.open_in_tui_body_editor();
             }
             RequestTab::Variables => {
                 self.overlay = Some(Overlay::OverrideEditor {
@@ -2508,6 +3045,10 @@ impl TuiApp {
                 Vec::new()
             }
             BindableAction::Back => {
+                if self.zoomed_panel.take().is_some() {
+                    self.set_status("Restored split layout", false);
+                    return Vec::new();
+                }
                 if self.screen != Screen::Workspace && self.active_project.is_some() {
                     self.env_reveal_secrets = false;
                     self.screen = Screen::Workspace;
@@ -2616,6 +3157,13 @@ impl TuiApp {
             }
             BindableAction::EditSource => {
                 if let Some((doc, req)) = self.selected_request() {
+                    if doc.rel_path == "[Scratchpad]" {
+                        self.set_status(
+                            "Scratchpad requests are in-memory only (press Ctrl-e for Body Editor)",
+                            false,
+                        );
+                        return Vec::new();
+                    }
                     return vec![Effect::OpenExternalEditor {
                         file: doc.abs_path.clone(),
                         line: Some(req.identity.source_line),
@@ -2779,6 +3327,84 @@ impl TuiApp {
             }
             BindableAction::CopyContextual => self.handle_contextual_copy(),
             BindableAction::CopyAsCurl => self.handle_copy_as_curl(),
+            BindableAction::EditBody => {
+                self.open_in_tui_body_editor();
+                Vec::new()
+            }
+            BindableAction::AttachUploadFile => {
+                self.open_upload_file_picker_for_context(false);
+                Vec::new()
+            }
+            BindableAction::NewScratchpadRequest => {
+                if self.workspace.is_none() {
+                    self.set_status(
+                        "Open a project or folder before creating a scratchpad request",
+                        true,
+                    );
+                    return Vec::new();
+                }
+                self.overlay = Some(Overlay::NewRequest {
+                    curl_mode: false,
+                    method_idx: 0,
+                    url: "https://".to_string(),
+                    name: String::new(),
+                    curl_input: String::new(),
+                    focused_field: 1,
+                    error: None,
+                });
+                Vec::new()
+            }
+            BindableAction::ToggleZoomPanel => {
+                if self.screen == Screen::Workspace {
+                    if self.zoomed_panel.is_some() {
+                        self.zoomed_panel = None;
+                        self.set_status("Restored split layout", false);
+                    } else {
+                        self.zoomed_panel = Some(self.focused_panel);
+                        self.set_status(
+                            format!(
+                                "Zoomed {:?} panel (press z or Esc to restore)",
+                                self.focused_panel
+                            ),
+                            false,
+                        );
+                    }
+                }
+                Vec::new()
+            }
+            BindableAction::ToggleAutoReload => {
+                self.auto_reload_enabled = !self.auto_reload_enabled;
+                self.set_status(
+                    if self.auto_reload_enabled {
+                        "Auto-reload on external edits enabled"
+                    } else {
+                        "Auto-reload on external edits paused"
+                    },
+                    false,
+                );
+                Vec::new()
+            }
+            BindableAction::OpenCookieJar => {
+                let jar_path = default_cookie_jar_path(&self.ctx.paths);
+                let jar = CookieJar::load(&jar_path).unwrap_or_default();
+                self.overlay = Some(Overlay::CookieJar {
+                    path: jar_path,
+                    jar,
+                    selected: 0,
+                    reveal_values: false,
+                    filter: String::new(),
+                    filtering: false,
+                });
+                Vec::new()
+            }
+            BindableAction::RunLoadTest => {
+                self.open_confirm_load_test();
+                Vec::new()
+            }
+            BindableAction::OpenOpenApiExplorer => {
+                self.open_openapi_explorer();
+                Vec::new()
+            }
             BindableAction::EditBodyExternal => {
                 if let Some(eff) = self.effective_selected_block() {
                     return vec![Effect::EditTempBodyInEditor {
@@ -2899,7 +3525,19 @@ impl TuiApp {
                         }
                     }
                     RequestTab::Body => {
-                        if down {
+                        let multipart_len = self
+                            .effective_selected_block()
+                            .filter(is_simplified_multipart_block)
+                            .map(|b| parse_simplified_multipart_fields(&b.body).len())
+                            .unwrap_or(0);
+                        if multipart_len > 0 {
+                            if down {
+                                self.req_row_selected =
+                                    (self.req_row_selected + 1).min(multipart_len - 1);
+                            } else {
+                                self.req_row_selected = self.req_row_selected.saturating_sub(1);
+                            }
+                        } else if down {
                             self.req_body_scroll = self.req_body_scroll.saturating_add(1);
                         } else {
                             self.req_body_scroll = self.req_body_scroll.saturating_sub(1);
@@ -3261,12 +3899,29 @@ impl TuiApp {
                 }
             }
             RequestTab::Body => {
-                self.overlay = Some(Overlay::OverrideEditor {
-                    target: OverrideEditTarget::Body,
-                    key: "body".to_string(),
-                    value: eff_block.body,
-                    editing_value: true,
-                });
+                if is_simplified_multipart_block(&eff_block) {
+                    let fields = parse_simplified_multipart_fields(&eff_block.body);
+                    let idx = self.req_row_selected.min(fields.len().saturating_sub(1));
+                    if let Some(row) = fields.get(idx) {
+                        match row.kind {
+                            MultipartFieldKind::File { .. } => {
+                                self.open_file_picker_with_target(
+                                    FilePickerTarget::ReplaceMultipartField { field_index: idx },
+                                );
+                                return;
+                            }
+                            MultipartFieldKind::Text { .. } => {
+                                self.open_in_tui_body_editor_at_line(row.line_index);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Some((raw, _)) = detect_standalone_body_include(&eff_block) {
+                    self.open_file_picker_with_target(FilePickerTarget::SetBodyInclude { raw });
+                    return;
+                }
+                self.open_in_tui_body_editor();
             }
             RequestTab::Variables => {
                 self.open_add_override_modal();
@@ -3501,6 +4156,10 @@ impl TuiApp {
             self.set_status("Select a request before executing", true);
             return Vec::new();
         };
+        if req.block.is_plan || req.block.metadata.contains_key("load") {
+            self.open_confirm_load_test();
+            return Vec::new();
+        }
 
         let doc = doc.clone();
         let req = req.clone();
@@ -3586,7 +4245,7 @@ impl TuiApp {
             .session_var_overrides
             .get_scope(&proj.id, &self.active_env);
 
-        let prepared = match prepare_execution_with_context(
+        let mut prepared = match prepare_execution_with_context(
             &proj.id,
             Some(proj.name.clone()),
             &doc,
@@ -3608,6 +4267,15 @@ impl TuiApp {
                 return Vec::new();
             }
         };
+
+        let no_cookie_jar = req.block.metadata.contains_key("no-cookie-jar")
+            || doc
+                .parsed
+                .shared_block()
+                .is_some_and(|s| s.metadata.contains_key("no-cookie-jar"));
+        if prepared.resolved.cookie_jar.is_none() && !no_cookie_jar {
+            prepared.resolved.cookie_jar = Some(default_cookie_jar_path(&self.ctx.paths));
+        }
 
         // Safety confirmation for protected environments or destructive methods (Section 30)
         if let Some(reason) = self
@@ -3682,7 +4350,7 @@ impl TuiApp {
         let session_vars = self
             .session_var_overrides
             .get_scope(&proj.id, &self.active_env);
-        let prepared = match prepare_execution_with_context(
+        let mut prepared = match prepare_execution_with_context(
             &proj.id,
             Some(proj.name.clone()),
             &doc,
@@ -3709,6 +4377,15 @@ impl TuiApp {
                 return Vec::new();
             }
         };
+
+        let no_cookie_jar = req.block.metadata.contains_key("no-cookie-jar")
+            || doc
+                .parsed
+                .shared_block()
+                .is_some_and(|s| s.metadata.contains_key("no-cookie-jar"));
+        if prepared.resolved.cookie_jar.is_none() && !no_cookie_jar {
+            prepared.resolved.cookie_jar = Some(default_cookie_jar_path(&self.ctx.paths));
+        }
 
         if let Some(q) = &mut self.active_chain_queue {
             q.in_flight_exec_id = None;
@@ -4420,6 +5097,470 @@ impl TuiApp {
                     }
                 }
             }
+            Overlay::CookieJar {
+                path,
+                mut jar,
+                mut selected,
+                mut reveal_values,
+                mut filter,
+                mut filtering,
+            } => {
+                if filtering {
+                    match ev.code {
+                        KeyCode::Esc => {
+                            filtering = false;
+                            filter.clear();
+                            selected = 0;
+                        }
+                        KeyCode::Enter => {
+                            filtering = false;
+                        }
+                        KeyCode::Backspace => {
+                            filter.pop();
+                            selected = 0;
+                        }
+                        KeyCode::Char(c) => {
+                            filter.push(c);
+                            selected = 0;
+                        }
+                        _ => {}
+                    }
+                    self.overlay = Some(Overlay::CookieJar {
+                        path,
+                        jar,
+                        selected,
+                        reveal_values,
+                        filter,
+                        filtering,
+                    });
+                    return Vec::new();
+                }
+
+                let q = filter.trim().to_ascii_lowercase();
+                let matching_indices: Vec<usize> = jar
+                    .cookies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| {
+                        q.is_empty()
+                            || c.domain.to_ascii_lowercase().contains(&q)
+                            || c.name.to_ascii_lowercase().contains(&q)
+                            || c.path.to_ascii_lowercase().contains(&q)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+
+                match ev.code {
+                    KeyCode::Esc | KeyCode::Char('q') => Vec::new(),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !matching_indices.is_empty() {
+                            selected = (selected + 1).min(matching_indices.len() - 1);
+                        }
+                        self.overlay = Some(Overlay::CookieJar {
+                            path,
+                            jar,
+                            selected,
+                            reveal_values,
+                            filter,
+                            filtering,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = Some(Overlay::CookieJar {
+                            path,
+                            jar,
+                            selected,
+                            reveal_values,
+                            filter,
+                            filtering,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Char('/') => {
+                        filtering = true;
+                        self.overlay = Some(Overlay::CookieJar {
+                            path,
+                            jar,
+                            selected,
+                            reveal_values,
+                            filter,
+                            filtering,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Char('v') => {
+                        reveal_values = !reveal_values;
+                        self.overlay = Some(Overlay::CookieJar {
+                            path,
+                            jar,
+                            selected,
+                            reveal_values,
+                            filter,
+                            filtering,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Char('r') => {
+                        jar = CookieJar::load(&path).unwrap_or_default();
+                        selected = 0;
+                        self.set_status("Reloaded cookie jar from disk", false);
+                        self.overlay = Some(Overlay::CookieJar {
+                            path,
+                            jar,
+                            selected,
+                            reveal_values,
+                            filter,
+                            filtering,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Char('d') => {
+                        if let Some(&actual_idx) = matching_indices.get(selected)
+                            && let Some(removed) = jar.remove_at(actual_idx)
+                        {
+                            let _ = jar.save(&path);
+                            selected = selected.min(matching_indices.len().saturating_sub(2));
+                            self.set_status(
+                                format!("Deleted cookie '{}' ({})", removed.name, removed.domain),
+                                false,
+                            );
+                        }
+                        self.overlay = Some(Overlay::CookieJar {
+                            path,
+                            jar,
+                            selected,
+                            reveal_values,
+                            filter,
+                            filtering,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Char('D') | KeyCode::Char('x') => {
+                        jar.clear();
+                        let _ = jar.save(&path);
+                        selected = 0;
+                        self.set_status("Cleared cookie jar", false);
+                        self.overlay = Some(Overlay::CookieJar {
+                            path,
+                            jar,
+                            selected,
+                            reveal_values,
+                            filter,
+                            filtering,
+                        });
+                        Vec::new()
+                    }
+                    _ => {
+                        self.overlay = Some(Overlay::CookieJar {
+                            path,
+                            jar,
+                            selected,
+                            reveal_values,
+                            filter,
+                            filtering,
+                        });
+                        Vec::new()
+                    }
+                }
+            }
+            Overlay::ConfirmLoadTest {
+                title,
+                plan_summary,
+                data_summary,
+                environment,
+                mut execute_focused,
+                prepared,
+            } => match ev.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.set_status("Load test cancelled before starting", false);
+                    Vec::new()
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    execute_focused = !execute_focused;
+                    self.overlay = Some(Overlay::ConfirmLoadTest {
+                        title,
+                        plan_summary,
+                        data_summary,
+                        environment,
+                        execute_focused,
+                        prepared,
+                    });
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    if execute_focused {
+                        self.start_load_test_run(*prepared)
+                    } else {
+                        self.set_status("Load test cancelled before starting", false);
+                        Vec::new()
+                    }
+                }
+                _ => {
+                    self.overlay = Some(Overlay::ConfirmLoadTest {
+                        title,
+                        plan_summary,
+                        data_summary,
+                        environment,
+                        execute_focused,
+                        prepared,
+                    });
+                    Vec::new()
+                }
+            },
+            Overlay::LoadRunner {
+                run_id,
+                latest,
+                mut scroll,
+                last_prepared,
+            } => match ev.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    if latest.state == LoadRunState::Running
+                        && let Some(cancel) = self.active_load_cancel.take()
+                    {
+                        cancel.cancel();
+                    }
+                    Vec::new()
+                }
+                KeyCode::Char('c') => {
+                    if let Some(cancel) = &self.active_load_cancel {
+                        cancel.cancel();
+                        self.set_status("Cancelling load test…", false);
+                    }
+                    self.overlay = Some(Overlay::LoadRunner {
+                        run_id,
+                        latest,
+                        scroll,
+                        last_prepared,
+                    });
+                    Vec::new()
+                }
+                KeyCode::Char('r') => {
+                    if latest.state == LoadRunState::Running {
+                        self.overlay = Some(Overlay::LoadRunner {
+                            run_id,
+                            latest,
+                            scroll,
+                            last_prepared,
+                        });
+                        Vec::new()
+                    } else {
+                        self.start_load_test_run(*last_prepared)
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.overlay = Some(Overlay::LoadRunner {
+                        run_id,
+                        latest,
+                        scroll,
+                        last_prepared,
+                    });
+                    Vec::new()
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.overlay = Some(Overlay::LoadRunner {
+                        run_id,
+                        latest,
+                        scroll,
+                        last_prepared,
+                    });
+                    Vec::new()
+                }
+                _ => {
+                    self.overlay = Some(Overlay::LoadRunner {
+                        run_id,
+                        latest,
+                        scroll,
+                        last_prepared,
+                    });
+                    Vec::new()
+                }
+            },
+            Overlay::OpenApiExplorer {
+                spec,
+                mut query,
+                mut selected,
+                mut detail_scroll,
+            } => {
+                let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+                let q_lower = query.trim().to_ascii_lowercase();
+                let matching_indices: Vec<usize> = spec
+                    .endpoints
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ep)| {
+                        q_lower.is_empty()
+                            || ep.method.to_ascii_lowercase().contains(&q_lower)
+                            || ep.path.to_ascii_lowercase().contains(&q_lower)
+                            || ep.summary.to_ascii_lowercase().contains(&q_lower)
+                            || ep
+                                .operation_id
+                                .as_deref()
+                                .is_some_and(|op| op.to_ascii_lowercase().contains(&q_lower))
+                            || ep
+                                .tags
+                                .iter()
+                                .any(|t| t.to_ascii_lowercase().contains(&q_lower))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if ctrl && matches!(ev.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    if let Some(&ep_idx) = matching_indices.get(selected)
+                        && let Some(ep) = spec.endpoints.get(ep_idx)
+                    {
+                        let snippet = ep.to_http_snippet(false);
+                        let label = format!("{} {} (.http)", ep.method, ep.path);
+                        self.overlay = Some(Overlay::OpenApiExplorer {
+                            spec,
+                            query,
+                            selected,
+                            detail_scroll,
+                        });
+                        return vec![Effect::CopyToClipboard {
+                            label,
+                            text: snippet,
+                        }];
+                    }
+                    self.overlay = Some(Overlay::OpenApiExplorer {
+                        spec,
+                        query,
+                        selected,
+                        detail_scroll,
+                    });
+                    return Vec::new();
+                }
+
+                if ctrl && matches!(ev.code, KeyCode::Char('n') | KeyCode::Char('N')) {
+                    if !matching_indices.is_empty() {
+                        selected = (selected + 1).min(matching_indices.len() - 1);
+                        detail_scroll = 0;
+                    }
+                    self.overlay = Some(Overlay::OpenApiExplorer {
+                        spec,
+                        query,
+                        selected,
+                        detail_scroll,
+                    });
+                    return Vec::new();
+                }
+                if ctrl && matches!(ev.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+                    selected = selected.saturating_sub(1);
+                    detail_scroll = 0;
+                    self.overlay = Some(Overlay::OpenApiExplorer {
+                        spec,
+                        query,
+                        selected,
+                        detail_scroll,
+                    });
+                    return Vec::new();
+                }
+
+                match ev.code {
+                    KeyCode::Esc => Vec::new(),
+                    KeyCode::Down => {
+                        if !matching_indices.is_empty() {
+                            selected = (selected + 1).min(matching_indices.len() - 1);
+                            detail_scroll = 0;
+                        }
+                        self.overlay = Some(Overlay::OpenApiExplorer {
+                            spec,
+                            query,
+                            selected,
+                            detail_scroll,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                        detail_scroll = 0;
+                        self.overlay = Some(Overlay::OpenApiExplorer {
+                            spec,
+                            query,
+                            selected,
+                            detail_scroll,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::PageDown => {
+                        detail_scroll = detail_scroll.saturating_add(5);
+                        self.overlay = Some(Overlay::OpenApiExplorer {
+                            spec,
+                            query,
+                            selected,
+                            detail_scroll,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::PageUp => {
+                        detail_scroll = detail_scroll.saturating_sub(5);
+                        self.overlay = Some(Overlay::OpenApiExplorer {
+                            spec,
+                            query,
+                            selected,
+                            detail_scroll,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Enter => {
+                        if let Some(&ep_idx) = matching_indices.get(selected)
+                            && let Some(ep) = spec.endpoints.get(ep_idx)
+                        {
+                            let snippet = ep.to_http_snippet(false);
+                            self.add_scratchpad_snippet(snippet);
+                            self.set_status(
+                                format!(
+                                    "Generated [Scratchpad] request for {} {} (press r to execute)",
+                                    ep.method, ep.path
+                                ),
+                                false,
+                            );
+                        }
+                        Vec::new()
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        selected = 0;
+                        detail_scroll = 0;
+                        self.overlay = Some(Overlay::OpenApiExplorer {
+                            spec,
+                            query,
+                            selected,
+                            detail_scroll,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        query.push(c);
+                        selected = 0;
+                        detail_scroll = 0;
+                        self.overlay = Some(Overlay::OpenApiExplorer {
+                            spec,
+                            query,
+                            selected,
+                            detail_scroll,
+                        });
+                        Vec::new()
+                    }
+                    _ => {
+                        self.overlay = Some(Overlay::OpenApiExplorer {
+                            spec,
+                            query,
+                            selected,
+                            detail_scroll,
+                        });
+                        Vec::new()
+                    }
+                }
+            }
             Overlay::AddProject {
                 mut alias,
                 mut path,
@@ -4862,6 +6003,264 @@ impl TuiApp {
                     Vec::new()
                 }
             },
+            Overlay::BodyEditor(mut editor) => {
+                let outcome = editor.handle_key(ev);
+                let (vh, vw) = self.body_editor_viewport_dims();
+                editor.ensure_cursor_visible(vh, vw);
+                match outcome {
+                    BodyEditorOutcome::Continue => {
+                        self.overlay = Some(Overlay::BodyEditor(editor));
+                        Vec::new()
+                    }
+                    BodyEditorOutcome::Apply(new_body) => {
+                        self.commit_override_edit(
+                            OverrideEditTarget::Body,
+                            "body".to_string(),
+                            new_body,
+                        );
+                        self.set_status("Applied temporary body override (in-memory only)", false);
+                        Vec::new()
+                    }
+                    BodyEditorOutcome::Cancel => {
+                        self.set_status("Body edit cancelled", false);
+                        Vec::new()
+                    }
+                    BodyEditorOutcome::OpenFilePicker => {
+                        self.open_file_picker_with_target(FilePickerTarget::InsertIntoBodyEditor {
+                            editor,
+                        });
+                        Vec::new()
+                    }
+                }
+            }
+            Overlay::FilePicker(mut picker) => match picker.handle_key(ev) {
+                FilePickerOutcome::Continue => {
+                    self.overlay = Some(Overlay::FilePicker(picker));
+                    Vec::new()
+                }
+                FilePickerOutcome::Cancelled => Vec::new(),
+                FilePickerOutcome::ReturnToEditor(editor) => {
+                    self.overlay = Some(Overlay::BodyEditor(editor));
+                    Vec::new()
+                }
+                FilePickerOutcome::Selected {
+                    relative_path,
+                    mime,
+                    target,
+                    ..
+                } => {
+                    self.apply_picked_file(relative_path, mime, target);
+                    Vec::new()
+                }
+            },
+            Overlay::NewRequest {
+                mut curl_mode,
+                mut method_idx,
+                mut url,
+                mut name,
+                mut curl_input,
+                mut focused_field,
+                mut error,
+            } => {
+                let methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+                let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl && matches!(ev.code, KeyCode::Char('t') | KeyCode::Char('T')) {
+                    curl_mode = !curl_mode;
+                    focused_field = if curl_mode { 0 } else { 1 };
+                    error = None;
+                    self.overlay = Some(Overlay::NewRequest {
+                        curl_mode,
+                        method_idx,
+                        url,
+                        name,
+                        curl_input,
+                        focused_field,
+                        error,
+                    });
+                    return Vec::new();
+                }
+                match ev.code {
+                    KeyCode::Esc => Vec::new(),
+                    KeyCode::Tab | KeyCode::Down => {
+                        let max_fields = if curl_mode { 2 } else { 3 };
+                        focused_field = (focused_field + 1) % max_fields;
+                        self.overlay = Some(Overlay::NewRequest {
+                            curl_mode,
+                            method_idx,
+                            url,
+                            name,
+                            curl_input,
+                            focused_field,
+                            error,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        let max_fields = if curl_mode { 2 } else { 3 };
+                        focused_field = (focused_field + max_fields - 1) % max_fields;
+                        self.overlay = Some(Overlay::NewRequest {
+                            curl_mode,
+                            method_idx,
+                            url,
+                            name,
+                            curl_input,
+                            focused_field,
+                            error,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Left if !curl_mode && focused_field == 0 => {
+                        method_idx = (method_idx + methods.len() - 1) % methods.len();
+                        self.overlay = Some(Overlay::NewRequest {
+                            curl_mode,
+                            method_idx,
+                            url,
+                            name,
+                            curl_input,
+                            focused_field,
+                            error,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Right if !curl_mode && focused_field == 0 => {
+                        method_idx = (method_idx + 1) % methods.len();
+                        self.overlay = Some(Overlay::NewRequest {
+                            curl_mode,
+                            method_idx,
+                            url,
+                            name,
+                            curl_input,
+                            focused_field,
+                            error,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Enter => {
+                        if curl_mode {
+                            match crate::curl_import::parse_curl_command(&curl_input) {
+                                Ok(parsed) => {
+                                    let title = if name.trim().is_empty() {
+                                        format!("Scratchpad {} {}", parsed.method, parsed.url)
+                                    } else {
+                                        name.trim().to_string()
+                                    };
+                                    let snippet = parsed.to_http_snippet(Some(&title));
+                                    self.add_scratchpad_snippet(snippet);
+                                    Vec::new()
+                                }
+                                Err(e) => {
+                                    error = Some(e);
+                                    self.overlay = Some(Overlay::NewRequest {
+                                        curl_mode,
+                                        method_idx,
+                                        url,
+                                        name,
+                                        curl_input,
+                                        focused_field,
+                                        error,
+                                    });
+                                    Vec::new()
+                                }
+                            }
+                        } else {
+                            let clean_url = url.trim();
+                            if clean_url.is_empty()
+                                || clean_url == "https://"
+                                || clean_url == "http://"
+                            {
+                                error = Some(
+                                    "Enter a request URL (e.g. https://api.example.com/items)"
+                                        .to_string(),
+                                );
+                                self.overlay = Some(Overlay::NewRequest {
+                                    curl_mode,
+                                    method_idx,
+                                    url,
+                                    name,
+                                    curl_input,
+                                    focused_field,
+                                    error,
+                                });
+                                return Vec::new();
+                            }
+                            let method = methods[method_idx % methods.len()];
+                            let title = if name.trim().is_empty() {
+                                format!("Scratchpad #{}", self.scratchpad_snippets.len() + 1)
+                            } else {
+                                name.trim().to_string()
+                            };
+                            let mut snippet = format!(
+                                "### {title}\n{method} {clean_url}\nAccept: application/json"
+                            );
+                            if matches!(method, "POST" | "PUT" | "PATCH") {
+                                snippet.push_str("\nContent-Type: application/json\n\n{\n  \n}");
+                            }
+                            self.add_scratchpad_snippet(snippet);
+                            Vec::new()
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if curl_mode {
+                            if focused_field == 0 {
+                                curl_input.pop();
+                            } else {
+                                name.pop();
+                            }
+                        } else if focused_field == 1 {
+                            url.pop();
+                        } else if focused_field == 2 {
+                            name.pop();
+                        }
+                        self.overlay = Some(Overlay::NewRequest {
+                            curl_mode,
+                            method_idx,
+                            url,
+                            name,
+                            curl_input,
+                            focused_field,
+                            error: None,
+                        });
+                        Vec::new()
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        if curl_mode {
+                            if focused_field == 0 {
+                                curl_input.push(c);
+                            } else {
+                                name.push(c);
+                            }
+                        } else if focused_field == 0 && c == ' ' {
+                            method_idx = (method_idx + 1) % methods.len();
+                        } else if focused_field == 1 {
+                            url.push(c);
+                        } else if focused_field == 2 {
+                            name.push(c);
+                        }
+                        self.overlay = Some(Overlay::NewRequest {
+                            curl_mode,
+                            method_idx,
+                            url,
+                            name,
+                            curl_input,
+                            focused_field,
+                            error: None,
+                        });
+                        Vec::new()
+                    }
+                    _ => {
+                        self.overlay = Some(Overlay::NewRequest {
+                            curl_mode,
+                            method_idx,
+                            url,
+                            name,
+                            curl_input,
+                            focused_field,
+                            error,
+                        });
+                        Vec::new()
+                    }
+                }
+            }
             Overlay::ExportResponse {
                 mut path,
                 mut error,
@@ -5025,6 +6424,468 @@ impl TuiApp {
                 self.set_status("Updated temporary body override", false);
             }
             OverrideEditTarget::SessionVar { .. } => {}
+        }
+    }
+
+    fn open_in_tui_body_editor(&mut self) {
+        self.open_in_tui_body_editor_at_line(0);
+    }
+
+    fn open_in_tui_body_editor_at_line(&mut self, line_index: usize) {
+        let Some(eff) = self.effective_selected_block() else {
+            self.set_status("Select a request before editing its temporary body", true);
+            return;
+        };
+        let initial = if eff.body.trim().is_empty()
+            && let Some(bf) = &eff.body_file
+        {
+            if bf.raw {
+                format!("<@ {}", bf.path)
+            } else {
+                format!("< {}", bf.path)
+            }
+        } else {
+            eff.body.clone()
+        };
+        let mut editor = BodyEditorState::new(&initial, eff.header("content-type"));
+        editor.cursor_row = line_index.min(editor.lines.len().saturating_sub(1));
+        editor.cursor_col = editor.line_char_len(editor.cursor_row);
+        let (vh, vw) = self.body_editor_viewport_dims();
+        editor.ensure_cursor_visible(vh, vw);
+        self.overlay = Some(Overlay::BodyEditor(Box::new(editor)));
+    }
+
+    fn body_editor_viewport_dims(&self) -> (usize, usize) {
+        if let Some(layout) = self.last_layout {
+            let total_w = layout.header.width as usize;
+            let total_h = (layout.status_bar.y + layout.status_bar.height) as usize;
+            let modal_w = (total_w * 88 / 100).saturating_sub(10).max(20);
+            let modal_h = (total_h * 82 / 100).saturating_sub(5).max(8);
+            (modal_h, modal_w)
+        } else {
+            (20, 72)
+        }
+    }
+
+    fn open_upload_file_picker_for_context(&mut self, force_add_multipart: bool) {
+        let Some(eff) = self.effective_selected_block() else {
+            self.set_status("Select a request before attaching a file", true);
+            return;
+        };
+        if is_simplified_multipart_block(&eff) {
+            let fields = parse_simplified_multipart_fields(&eff.body);
+            if !force_add_multipart {
+                let idx = self.req_row_selected.min(fields.len().saturating_sub(1));
+                if let Some(row) = fields.get(idx)
+                    && matches!(row.kind, MultipartFieldKind::File { .. })
+                {
+                    self.open_file_picker_with_target(FilePickerTarget::ReplaceMultipartField {
+                        field_index: idx,
+                    });
+                    return;
+                }
+            }
+            let next_num = fields
+                .iter()
+                .filter(|f| matches!(f.kind, MultipartFieldKind::File { .. }))
+                .count()
+                + 1;
+            let field_name = if next_num == 1 {
+                "file".to_string()
+            } else {
+                format!("file{next_num}")
+            };
+            self.open_file_picker_with_target(FilePickerTarget::AddMultipartFileField {
+                field_name,
+            });
+            return;
+        }
+
+        let raw = detect_standalone_body_include(&eff)
+            .map(|(r, _)| r)
+            .unwrap_or(false);
+        self.open_file_picker_with_target(FilePickerTarget::SetBodyInclude { raw });
+    }
+
+    fn open_file_picker_with_target(&mut self, target: FilePickerTarget) {
+        let base_dir = self
+            .selected_request()
+            .and_then(|(doc, _)| doc.abs_path.parent().map(Path::to_path_buf))
+            .or_else(|| self.active_project.as_ref().map(|p| p.root_path.clone()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let ws_root = self
+            .active_project
+            .as_ref()
+            .map(|p| p.root_path.clone())
+            .unwrap_or_else(|| base_dir.clone());
+        let picker = FilePickerState::new(base_dir, ws_root, target);
+        self.overlay = Some(Overlay::FilePicker(Box::new(picker)));
+    }
+
+    fn apply_picked_file(
+        &mut self,
+        relative_path: String,
+        mime: &'static str,
+        target: FilePickerTarget,
+    ) {
+        match target {
+            FilePickerTarget::InsertIntoBodyEditor { mut editor } => {
+                let snippet =
+                    format_editor_file_insertion(editor.syntax, &relative_path, mime, "file");
+                editor.insert_text(&snippet);
+                editor.status = Some((format!("Inserted {relative_path} ({mime})"), false));
+                let (vh, vw) = self.body_editor_viewport_dims();
+                editor.ensure_cursor_visible(vh, vw);
+                self.overlay = Some(Overlay::BodyEditor(editor));
+            }
+            FilePickerTarget::ReplaceMultipartField { field_index } => {
+                let Some(eff) = self.effective_selected_block() else {
+                    return;
+                };
+                let updated =
+                    replace_multipart_field_file(&eff.body, field_index, &relative_path, mime);
+                self.commit_override_edit(OverrideEditTarget::Body, "body".to_string(), updated);
+                self.set_status(
+                    format!("Attached upload file {relative_path} ({mime}) [temporary]"),
+                    false,
+                );
+            }
+            FilePickerTarget::AddMultipartFileField { field_name } => {
+                let Some(eff) = self.effective_selected_block() else {
+                    return;
+                };
+                let updated =
+                    append_multipart_file_field(&eff.body, &field_name, &relative_path, mime);
+                self.commit_override_edit(OverrideEditTarget::Body, "body".to_string(), updated);
+                // Ensure Content-Type: multipart/form-data temporary header override if missing
+                if !eff
+                    .header("content-type")
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"))
+                    && let (Some(proj), Some((_, req))) =
+                        (self.active_project.clone(), self.selected_request())
+                {
+                    let req_id = req.identity.stable_id.clone();
+                    let fp = req.identity.semantic_fingerprint.clone();
+                    let ov =
+                        self.overrides
+                            .get_or_create_mut(&proj.id, &self.active_env, &req_id, &fp);
+                    ov.header_overrides.insert(
+                        "content-type".to_string(),
+                        Some("multipart/form-data".to_string()),
+                    );
+                }
+                self.set_status(
+                    format!(
+                        "Added multipart file '{field_name}' -> {relative_path} ({mime}) [temporary]"
+                    ),
+                    false,
+                );
+            }
+            FilePickerTarget::SetBodyInclude { raw } => {
+                let use_raw = raw
+                    || mime.starts_with("image/")
+                    || mime.starts_with("audio/")
+                    || mime.starts_with("video/")
+                    || matches!(
+                        mime,
+                        "application/pdf"
+                            | "application/octet-stream"
+                            | "application/zip"
+                            | "application/gzip"
+                            | "application/x-tar"
+                            | "application/wasm"
+                    );
+                let body_str = if use_raw {
+                    format!("<@ {relative_path}")
+                } else {
+                    format!("< {relative_path}")
+                };
+                self.commit_override_edit(OverrideEditTarget::Body, "body".to_string(), body_str);
+                self.set_status(
+                    format!(
+                        "Attached body include {} {relative_path} ({mime}) [temporary]",
+                        if use_raw { "<@" } else { "<" }
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
+    pub fn add_scratchpad_snippet(&mut self, snippet: String) {
+        self.scratchpad_snippets.push(snippet);
+        let transport = self.effective_config.transport.value;
+        if let Some(ws) = &mut self.workspace {
+            ws.upsert_virtual_scratchpad(&self.scratchpad_snippets, transport);
+            let newest_id = ws
+                .directories
+                .iter()
+                .find(|d| d.rel_path == "[Scratchpad]")
+                .and_then(|d| d.documents.first())
+                .and_then(|doc| doc.requests.last())
+                .map(|r| r.identity.stable_id.clone());
+            self.collapsed_nodes.remove("dir:[Scratchpad]");
+            self.collapsed_nodes.remove("doc:[Scratchpad]");
+            self.rebuild_tree_rows();
+            if let Some(id) = newest_id {
+                self.select_request_by_id(&id);
+                if let Some(idx) = self.tree_rows.iter().position(
+                    |row| matches!(row, TreeRow::Request { stable_id, .. } if stable_id == &id),
+                ) {
+                    self.tree_selected = idx;
+                }
+            }
+            self.focused_panel = Panel::Request;
+            self.set_status(
+                "Created in-memory [Scratchpad] request (press r to execute, Ctrl-e for Body Editor)",
+                false,
+            );
+        }
+    }
+
+    fn delete_selected_scratchpad_request(&mut self) -> bool {
+        let Some(TreeRow::Request { stable_id, .. }) = self.tree_rows.get(self.tree_selected)
+        else {
+            return false;
+        };
+        let target_idx = self
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.directories.iter().find(|d| d.rel_path == "[Scratchpad]"))
+            .and_then(|d| d.documents.first())
+            .and_then(|doc| {
+                doc.requests
+                    .iter()
+                    .position(|r| r.identity.stable_id == *stable_id)
+            });
+        let Some(idx) = target_idx else {
+            return false;
+        };
+        if idx < self.scratchpad_snippets.len() {
+            self.scratchpad_snippets.remove(idx);
+            let transport = self.effective_config.transport.value;
+            if let Some(ws) = &mut self.workspace {
+                ws.upsert_virtual_scratchpad(&self.scratchpad_snippets, transport);
+            }
+            self.rebuild_tree_rows();
+            if self.tree_selected >= self.tree_rows.len() {
+                self.tree_selected = self.tree_rows.len().saturating_sub(1);
+            }
+            if let Some(first) = self.first_request_id() {
+                self.select_request_by_id(&first);
+            } else {
+                self.selected_request_id = None;
+            }
+            self.set_status("Removed in-memory scratchpad request", false);
+            return true;
+        }
+        false
+    }
+
+    /// Apply an externally detected filesystem change without ever sending HTTP requests.
+    pub fn apply_external_auto_reload(&mut self, new_fingerprint: u64) -> Vec<Effect> {
+        if self.last_workspace_fingerprint == Some(new_fingerprint) {
+            return Vec::new();
+        }
+        self.last_workspace_fingerprint = Some(new_fingerprint);
+        if self.async_workspace_indexing {
+            let effects = self.start_async_workspace_refresh();
+            self.set_status(
+                "Auto-reloading workspace (external change detected)…",
+                false,
+            );
+            effects
+        } else {
+            self.refresh_workspace_from_disk();
+            self.set_status("Workspace auto-reloaded (external change detected)", false);
+            Vec::new()
+        }
+    }
+
+    fn open_confirm_load_test(&mut self) {
+        let Some((doc, req)) = self.selected_request().map(|(d, r)| (d.clone(), r.clone())) else {
+            self.set_status(
+                "Select a request or load scenario before running a load test",
+                true,
+            );
+            return;
+        };
+        let request_dir = doc
+            .abs_path
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let session_vars = self.active_project.as_ref().and_then(|p| {
+            self.session_var_overrides
+                .get_scope(&p.id, &self.active_env)
+        });
+        let inspected = match resolve_env_with_provenance(
+            &request_dir,
+            &self.active_env,
+            self.project_config.as_ref(),
+            Some(&self.global_envs),
+            Some(&self.ctx.paths.environments_file()),
+            None,
+            session_vars,
+            None,
+        ) {
+            Ok(i) => i,
+            Err(e) => {
+                self.set_status(format!("Cannot load environment for load test: {e}"), true);
+                return;
+            }
+        };
+
+        let target_block = if req.block.is_plan {
+            req.block.clone()
+        } else {
+            apply_overrides_to_block(&req.block, self.selected_override())
+        };
+        let target_idx = if req.block.is_plan {
+            None
+        } else {
+            Some(req.block_index)
+        };
+        let mut parsed_doc = doc.parsed.clone();
+        if let Some(idx) = target_idx
+            && let Some(slot) = parsed_doc.blocks.get_mut(idx)
+        {
+            *slot = target_block.clone();
+        }
+
+        let prepared = match prepare_load_test(
+            &doc.abs_path,
+            parsed_doc,
+            inspected.to_core_env(),
+            &target_block,
+            target_idx,
+            &LoadOptionsOverride::default(),
+            self.effective_config.transport.value,
+            BTreeMap::new(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_status(format!("Cannot prepare load test: {e}"), true);
+                return;
+            }
+        };
+
+        self.overlay = Some(Overlay::ConfirmLoadTest {
+            title: prepared.target.title().to_string(),
+            plan_summary: prepared.options.plan_summary(),
+            data_summary: prepared.data_feeder.as_ref().map(|d| d.summary()),
+            environment: self.active_env.clone(),
+            execute_focused: false, // conservative default: Cancel!
+            prepared: Box::new(prepared),
+        });
+    }
+
+    fn start_load_test_run(&mut self, prepared: PreparedLoadTest) -> Vec<Effect> {
+        if let Some(prev) = self.active_load_cancel.take() {
+            prev.cancel();
+        }
+        self.load_run_id = self.load_run_id.wrapping_add(1);
+        let run_id = self.load_run_id;
+        let (cancel, _cancel_rx) = CancelHandle::new();
+        self.active_load_cancel = Some(cancel.clone());
+        let initial = LoadProgressUpdate {
+            state: LoadRunState::Running,
+            title: prepared.target.title().to_string(),
+            plan: prepared.options.plan_summary(),
+            data_summary: prepared.data_feeder.as_ref().map(|d| d.summary()),
+            completed_iterations: 0,
+            target_iterations: prepared.options.requests,
+            duration_ms: prepared.options.duration_ms,
+            report: LoadReport::default(),
+        };
+        self.overlay = Some(Overlay::LoadRunner {
+            run_id,
+            latest: Box::new(initial),
+            scroll: 0,
+            last_prepared: Box::new(prepared.clone()),
+        });
+        vec![Effect::StartLoadTest {
+            run_id,
+            prepared: Box::new(prepared),
+            cancel,
+        }]
+    }
+
+    pub fn apply_load_progress(&mut self, run_id: u64, update: LoadProgressUpdate) {
+        if run_id != self.load_run_id {
+            return;
+        }
+        if update.state != LoadRunState::Running {
+            self.active_load_cancel = None;
+        }
+        if let Some(Overlay::LoadRunner {
+            run_id: ov_id,
+            latest,
+            ..
+        }) = &mut self.overlay
+            && *ov_id == run_id
+        {
+            **latest = update;
+        }
+    }
+
+    fn open_openapi_explorer(&mut self) {
+        let Some(proj) = self.active_project.clone() else {
+            self.set_status(
+                "Open a project or folder before browsing OpenAPI specs",
+                true,
+            );
+            return;
+        };
+        let doc_directive = self.selected_request().and_then(|(doc, req)| {
+            req.block
+                .metadata
+                .get("openapi")
+                .or_else(|| {
+                    doc.parsed
+                        .shared_block()
+                        .and_then(|s| s.metadata.get("openapi"))
+                })
+                .and_then(|v| v.last())
+                .map(|e| {
+                    (
+                        e.value.clone(),
+                        doc.abs_path.parent().map(Path::to_path_buf),
+                    )
+                })
+        });
+        let (explicit_path, doc_dir) = match doc_directive {
+            Some((p, d)) => (Some(p), d),
+            None => (
+                self.project_config
+                    .as_ref()
+                    .and_then(|pc| pc.openapi.spec.clone()),
+                None,
+            ),
+        };
+        let Some(spec_path) = crate::openapi::discover_spec_path(
+            &proj.root_path,
+            explicit_path.as_deref(),
+            doc_dir.as_deref(),
+        ) else {
+            self.set_status(
+                "No OpenAPI/Swagger spec found (add openapi.yaml/json or [openapi] spec in nuntio.toml)",
+                true,
+            );
+            return;
+        };
+        match crate::openapi::load_spec_file(&spec_path) {
+            Ok(spec) => {
+                self.overlay = Some(Overlay::OpenApiExplorer {
+                    spec: Box::new(spec),
+                    query: String::new(),
+                    selected: 0,
+                    detail_scroll: 0,
+                });
+            }
+            Err(e) => {
+                self.set_status(format!("Failed to load OpenAPI spec: {e}"), true);
+            }
         }
     }
 

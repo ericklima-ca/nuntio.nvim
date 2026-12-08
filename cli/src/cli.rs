@@ -25,6 +25,8 @@ pub enum Command {
     List(ListArgs),
     /// Execute a request from an .http or .rest file
     Run(RunArgs),
+    /// Run a load / benchmark test from a `# @load`, `# @scenario`, or `# @load-mix` block
+    Load(LoadArgs),
     /// Machine transport entry point reading a resolved request and streaming JSONL
     Transport(TransportArgs),
     /// Manage registered HTTP projects
@@ -36,6 +38,9 @@ pub enum Command {
     /// Query and maintain persistent execution history
     #[command(subcommand)]
     History(HistoryCommand),
+    /// Browse endpoints or scaffold .http requests from an OpenAPI / Swagger spec
+    #[command(subcommand)]
+    Openapi(OpenApiCommand),
 }
 
 #[derive(Debug, Args)]
@@ -61,6 +66,76 @@ pub struct TuiArgs {
 pub struct ListArgs {
     /// Path to an .http or .rest request file
     pub file: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LoadOutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct LoadArgs {
+    /// Path to an .http or .rest file (optionally with `:line` suffix)
+    pub file: String,
+
+    /// Optional request/scenario selector (name, heading, 1-based index, or `:line`)
+    pub selector: Option<String>,
+
+    /// Environment name from `http-client.env.json`
+    #[arg(long)]
+    pub env: Option<String>,
+
+    /// Override total requests / iterations to send
+    #[arg(short = 'n', long = "requests")]
+    pub requests: Option<usize>,
+
+    /// Override concurrent virtual users
+    #[arg(short = 'c', long = "concurrency")]
+    pub concurrency: Option<usize>,
+
+    /// Override total test duration (e.g. `10s`, `1m`, `500ms`)
+    #[arg(short = 'd', long = "duration")]
+    pub duration: Option<String>,
+
+    /// Override per-request timeout (e.g. `5s`, `2000ms`)
+    #[arg(long)]
+    pub timeout: Option<String>,
+
+    /// HTTP transport backend (`native` or `curl`)
+    #[arg(long, value_enum)]
+    pub transport: Option<CliTransport>,
+
+    /// Output format (`text` or `json`)
+    #[arg(long, value_enum, default_value = "text")]
+    pub output: LoadOutputFormat,
+
+    /// Supply variable overrides (`KEY=VALUE`, repeatable)
+    #[arg(long = "var", value_name = "KEY=VALUE")]
+    pub vars: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OpenApiCommand {
+    /// List endpoints discovered in an OpenAPI 3.x or Swagger 2.0 spec
+    List {
+        /// Optional path to openapi.json / openapi.yaml (auto-discovers in CWD if omitted)
+        spec: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate .http request snippet(s) from matching OpenAPI endpoints
+    Generate {
+        /// Optional path to openapi.json / openapi.yaml (auto-discovers in CWD if omitted)
+        spec: Option<PathBuf>,
+        /// Optional substring filter on method, path, tag, or operationId
+        #[arg(long)]
+        filter: Option<String>,
+        /// Use `{{baseUrl}}` placeholder instead of the spec's server URL
+        #[arg(long)]
+        base_var: bool,
+    },
 }
 
 #[derive(Debug, Args)]

@@ -267,6 +267,18 @@ fn resolve_one(
 
     // 2. Dynamic variables ($...)
     if expr.starts_with('$') {
+        if expr == "$vu" || expr == "$iteration" {
+            if let Some(val) = in_file_vars.get(expr) {
+                return Ok(val.clone());
+            }
+            if let Some(val) = get_nested_env(env_vars, expr) {
+                return value_to_scalar(expr, val);
+            }
+            if preview_mode {
+                return Ok(format!("<dynamic: {expr}>"));
+            }
+            return Ok("1".to_string());
+        }
         return eval_dynamic(expr, preview_mode);
     }
 

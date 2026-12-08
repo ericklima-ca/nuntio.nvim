@@ -287,6 +287,40 @@ pub fn apply_overrides_to_block(
 
     if let Some(body) = &ov.body_override {
         effective.body = body.clone();
+        effective.body_lines = body
+            .lines()
+            .enumerate()
+            .map(|(i, l)| crate::document::BodyLine {
+                line: block.icon_line + i + 1,
+                text: l.to_string(),
+            })
+            .collect();
+        let trimmed = body.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\n') {
+            if let Some(rest) = trimmed.strip_prefix("<@")
+                && !rest.trim().is_empty()
+            {
+                effective.body_file = Some(crate::document::BodyFileSpec {
+                    raw: true,
+                    path: rest.trim().to_string(),
+                    line: block.icon_line,
+                });
+            } else if let Some(rest) = trimmed.strip_prefix('<')
+                && !rest.trim().is_empty()
+                && !rest.starts_with('<')
+                && !trimmed.ends_with('>')
+            {
+                effective.body_file = Some(crate::document::BodyFileSpec {
+                    raw: false,
+                    path: rest.trim().to_string(),
+                    line: block.icon_line,
+                });
+            } else {
+                effective.body_file = None;
+            }
+        } else {
+            effective.body_file = None;
+        }
     }
 
     for (k, v) in &ov.variable_overrides {

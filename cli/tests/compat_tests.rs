@@ -423,10 +423,6 @@ fn rejects_unsupported_features_and_unresolved_vars_without_leaking_secrets() {
             "# @secret",
         ),
         ("# @curl-insecure\nGET https://example.com/ok", "--insecure"),
-        (
-            "# @cookie-jar ./cookies.txt\nGET https://example.com/ok",
-            "# @cookie-jar",
-        ),
         ("# @load 10\nGET https://example.com/ok", "# @load"),
         (
             "# @future-unsupported 1\nGET https://example.com/ok",

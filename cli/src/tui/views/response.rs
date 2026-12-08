@@ -16,7 +16,7 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
     let theme = &app.theme;
     let focused = app.focused_panel == Panel::Response;
 
-    let (title, has_events) = match &app.inspected_response {
+    let (mut title, has_events) = match &app.inspected_response {
         Some(InspectedResponse::Live(id)) => {
             if let Some(exec) = app.executions.get(id) {
                 let status_part = match exec.status {
@@ -79,6 +79,9 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         None => ("RESPONSE".to_string(), false),
     };
 
+    if app.zoomed_panel == Some(Panel::Response) {
+        title.push_str(" [ZOOM · z restore]");
+    }
     let block = panel_block(title, focused, theme);
     let inner = block.inner(area);
     frame.render_widget(block, area);

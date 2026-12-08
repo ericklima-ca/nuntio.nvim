@@ -816,10 +816,16 @@ Authorization: Bearer {{{{api_key}}}}
         reqs_native[18].validation,
         nuntio::app::workspace::RequestValidationState::Unsupported { .. }
     ));
+    // #20 (`# @load` + `# @data`) and #23 (`# @scenario` plan) are now Valid in standalone mode!
     assert!(matches!(
         reqs_native[19].validation,
-        nuntio::app::workspace::RequestValidationState::Unsupported { .. }
+        nuntio::app::workspace::RequestValidationState::Valid
     ));
+    assert!(reqs_native.iter().any(|r| r.block.is_plan
+        && matches!(
+            r.validation,
+            nuntio::app::workspace::RequestValidationState::Valid
+        )));
 
     let ws_curl = nuntio::app::workspace::discover_workspace(
         "demo",
@@ -832,4 +838,170 @@ Authorization: Bearer {{{{api_key}}}}
         ws_curl.all_requests()[18].validation,
         nuntio::app::workspace::RequestValidationState::Valid
     ));
+}
+
+#[tokio::test]
+async fn cli_native_cookie_jar_load_scenarios_and_openapi_commands() {
+    let (addr, _hits) = spawn_server(|mut stream| async move {
+        let (head, _) = read_full_http_request(&mut stream).await;
+        let first = head.lines().next().unwrap_or("");
+        let lower = head.to_ascii_lowercase();
+        let resp = if first.starts_with("GET /login") {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: sess=tok_abc; Path=/\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"user\":\"u_42\",\"ok\":1}".to_string()
+        } else if first.starts_with("GET /profile") {
+            let ok = lower.contains("cookie: sess=tok_abc");
+            let body = format!("{{\"cookie_ok\":{ok},\"path\":\"{first}\"}}");
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            let body = format!("{{\"ok\":true,\"line\":\"{first}\"}}");
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let _ = stream.write_all(resp.as_bytes()).await;
+    })
+    .await;
+
+    let ws = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let http_path = ws.path().join("parity.http");
+    fs::write(ws.path().join("data.csv"), "sku\nSKU1\nSKU2\n").unwrap();
+    fs::write(
+        ws.path().join("openapi.yaml"),
+        format!(
+            "openapi: 3.0.3\ninfo:\n  title: Parity Spec\n  version: \"1.0\"\nservers:\n  - url: http://{addr}\npaths:\n  /health:\n    get:\n      summary: Health check\n      responses:\n        \"200\":\n          description: OK\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &http_path,
+        format!(
+            r#"### Login Cookie
+# @name login_step
+# @cookie-jar ./test.jar
+GET http://{addr}/login
+
+### Check Cookie
+# @name profile_step
+# @cookie-jar ./test.jar
+# @assert status == 200
+# @assert body $.cookie_ok == true
+GET http://{addr}/profile/{{{{login_step.response.body.$.user}}}}
+
+### No Cookie Jar
+# @name no_cookie
+# @no-cookie-jar
+# @assert body $.cookie_ok == false
+GET http://{addr}/profile/guest
+
+### Bench Item
+# @name bench_item
+# @load requests=6 concurrency=2
+# @data ./data.csv mode=circular
+# @assert status == 200
+GET http://{addr}/items/{{{{data.sku}}}}
+
+### Scenario Plan
+# @scenario auth_flow weight=1
+# @steps login_step -> profile_step
+# @load iterations=4 concurrency=2
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. Native `# @cookie-jar` persists cookie across two `nuntio run` invocations
+    let out1 = run_cli(&["run", http_path.to_str().unwrap(), "login_step"], &home).await;
+    assert!(
+        out1.status.success(),
+        "login failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(ws.path().join("test.jar").exists());
+
+    let out2 = run_cli(&["run", http_path.to_str().unwrap(), "no_cookie"], &home).await;
+    assert!(
+        out2.status.success(),
+        "no_cookie failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    // 2. `nuntio load` single request with `# @data` + `# @assert` + `--output json`
+    let load_out = run_cli(
+        &[
+            "load",
+            http_path.to_str().unwrap(),
+            "bench_item",
+            "--output",
+            "json",
+        ],
+        &home,
+    )
+    .await;
+    assert!(
+        load_out.status.success(),
+        "load failed: {}",
+        String::from_utf8_lossy(&load_out.stderr)
+    );
+    let load_json: Value = serde_json::from_slice(&load_out.stdout).unwrap();
+    assert_eq!(load_json["report"]["total"], 6);
+    assert_eq!(load_json["report"]["succeeded"], 6);
+
+    // 3. `nuntio load` scenario (`login_step -> profile_step`) with per-VU chaining & cookies
+    let scen_out = run_cli(
+        &[
+            "load",
+            http_path.to_str().unwrap(),
+            "auth_flow",
+            "--output",
+            "json",
+        ],
+        &home,
+    )
+    .await;
+    assert!(
+        scen_out.status.success(),
+        "scenario load failed: {}",
+        String::from_utf8_lossy(&scen_out.stderr)
+    );
+    let scen_json: Value = serde_json::from_slice(&scen_out.stdout).unwrap();
+    assert_eq!(scen_json["report"]["total"], 8); // 4 iterations * 2 steps
+    assert_eq!(scen_json["report"]["succeeded"], 8);
+    assert_eq!(
+        scen_json["report"]["breakdown"]["scenarios"][0]["name"],
+        "auth_flow"
+    );
+
+    // 4. `nuntio openapi list` and `nuntio openapi generate`
+    let oa_list = run_cli(
+        &[
+            "openapi",
+            "list",
+            ws.path().join("openapi.yaml").to_str().unwrap(),
+        ],
+        &home,
+    )
+    .await;
+    assert!(oa_list.status.success());
+    let oa_list_txt = String::from_utf8_lossy(&oa_list.stdout);
+    assert!(oa_list_txt.contains("Parity Spec"));
+    assert!(oa_list_txt.contains("/health"));
+
+    let oa_gen = run_cli(
+        &[
+            "openapi",
+            "generate",
+            ws.path().join("openapi.yaml").to_str().unwrap(),
+            "--base-var",
+        ],
+        &home,
+    )
+    .await;
+    assert!(oa_gen.status.success());
+    let oa_gen_txt = String::from_utf8_lossy(&oa_gen.stdout);
+    assert!(oa_gen_txt.contains("GET {{baseUrl}}/health"));
 }

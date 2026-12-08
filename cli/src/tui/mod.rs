@@ -1,10 +1,13 @@
 pub mod action;
 pub mod app;
+pub mod body_editor;
 pub mod diff;
+pub mod file_picker;
 pub mod json_view;
 pub mod keybindings;
 pub mod layout;
 pub mod render;
+pub mod syntax;
 pub mod terminal;
 pub mod theme;
 pub mod views;
@@ -22,9 +25,12 @@ use crate::app::editor::run_external_editor;
 use crate::app::execution::{ExecutionEvent, ExecutionService};
 use crate::app::filters::{JqFilterOptions, JqFilterOutput, copy_to_clipboard, run_jq_filter};
 use crate::app::history::HistoryStore;
-use crate::app::workspace::{WorkspaceIndex, discover_workspace_cancellable};
+use crate::app::workspace::{
+    WorkspaceIndex, compute_workspace_watch_fingerprint, discover_workspace_cancellable,
+};
 use crate::error::NuntioError;
-use crate::executor::CancelHandle;
+use crate::executor::{CancelHandle, Executor};
+use crate::load::{LoadProgressUpdate, run_load_test};
 use crate::tui::action::Effect;
 use crate::tui::app::{TuiApp, TuiLaunchOptions};
 use crate::tui::render::render_app;
@@ -71,10 +77,14 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
     let (exec_tx, mut exec_rx) = mpsc::channel::<ExecutionEvent>(256);
     let (jq_tx, mut jq_rx) = mpsc::channel::<JqTaskResult>(16);
     let (ws_tx, mut ws_rx) = mpsc::channel::<WorkspaceLoadResult>(8);
+    let (watch_tx, mut watch_rx) = mpsc::channel::<(String, u64)>(4);
+    let (load_tx, mut load_rx) = mpsc::channel::<(u64, LoadProgressUpdate)>(32);
 
     let mut reader = Some(EventReaderHandle::spawn(term_tx.clone()));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watch_tick_counter: u8 = 0;
+    let mut watch_in_flight = false;
 
     let mut dirty = true;
 
@@ -132,10 +142,45 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                 app.apply_jq_result(jq_res.execution_id, jq_res.expression, jq_res.result);
                 dirty = true;
             }
+            Some((proj_id, fp)) = watch_rx.recv() => {
+                watch_in_flight = false;
+                if app.auto_reload_enabled
+                    && !app.workspace_loading
+                    && app.active_project.as_ref().is_some_and(|p| p.id == proj_id)
+                    && app.last_workspace_fingerprint != Some(fp)
+                {
+                    effects.extend(app.apply_external_auto_reload(fp));
+                    dirty = true;
+                }
+            }
+            Some((run_id, load_upd)) = load_rx.recv() => {
+                app.apply_load_progress(run_id, load_upd);
+                dirty = true;
+            }
             _ = tick.tick() => {
                 // Only redraw on tick when active requests/streams or workspace indexing need live UI updates
                 if app.active_execution_count() > 0 || app.workspace_loading {
                     dirty = true;
+                }
+                watch_tick_counter = watch_tick_counter.wrapping_add(1);
+                if watch_tick_counter.is_multiple_of(4)
+                    && app.auto_reload_enabled
+                    && !app.workspace_loading
+                    && !watch_in_flight
+                    && app.overlay.is_none()
+                    && let Some(proj) = app.active_project.clone()
+                {
+                    watch_in_flight = true;
+                    let cfg = app.project_config.as_ref().map(|p| p.workspace.clone());
+                    let tx = watch_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let fp = compute_workspace_watch_fingerprint(
+                            &proj.root_path,
+                            &proj.target_path,
+                            cfg.as_ref(),
+                        );
+                        let _ = tx.blocking_send((proj.id, fp));
+                    });
                 }
             }
         }
@@ -146,6 +191,36 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                     let (live, cancel_handle) = execution_service.spawn(*prepared, exec_tx.clone());
                     app.register_started_execution(live, cancel_handle);
                     dirty = true;
+                }
+                Effect::StartLoadTest {
+                    run_id,
+                    prepared,
+                    cancel,
+                } => {
+                    let tx = load_tx.clone();
+                    tokio::spawn(async move {
+                        let exec = match prepared.transport_mode {
+                            crate::transport::TransportMode::Native => match Executor::new() {
+                                Ok(e) => e,
+                                Err(_) => return,
+                            },
+                            crate::transport::TransportMode::Curl => {
+                                Executor::with_curl(crate::curl::CurlTransport::default())
+                            }
+                        };
+                        let (inner_tx, mut inner_rx) = mpsc::channel::<LoadProgressUpdate>(16);
+                        let forward_tx = tx.clone();
+                        let fwd = tokio::spawn(async move {
+                            while let Some(u) = inner_rx.recv().await {
+                                if forward_tx.send((run_id, u)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        let _ =
+                            run_load_test(*prepared, Arc::new(exec), cancel, Some(inner_tx)).await;
+                        let _ = fwd.await;
+                    });
                 }
                 Effect::RunJqFilter {
                     execution_id,

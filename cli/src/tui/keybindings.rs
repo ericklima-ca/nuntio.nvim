@@ -182,7 +182,15 @@ pub enum BindableAction {
     RefreshWorkspace,
     CopyContextual,
     CopyAsCurl,
+    EditBody,
     EditBodyExternal,
+    AttachUploadFile,
+    NewScratchpadRequest,
+    ToggleZoomPanel,
+    ToggleAutoReload,
+    OpenCookieJar,
+    RunLoadTest,
+    OpenOpenApiExplorer,
     OpenActiveExecutions,
     ExportResponse,
     TogglePrettyRaw,
@@ -226,7 +234,15 @@ impl BindableAction {
             "refresh_workspace" | "refresh" => Some(Self::RefreshWorkspace),
             "copy" => Some(Self::CopyContextual),
             "copy_as_curl" | "curl" => Some(Self::CopyAsCurl),
+            "edit_body" | "edit_body_inline" => Some(Self::EditBody),
             "edit_body_external" => Some(Self::EditBodyExternal),
+            "attach_file" | "upload_file" | "file_picker" => Some(Self::AttachUploadFile),
+            "new_request" | "scratchpad" | "import_curl" => Some(Self::NewScratchpadRequest),
+            "zoom_panel" | "toggle_zoom" => Some(Self::ToggleZoomPanel),
+            "toggle_auto_reload" | "auto_reload" => Some(Self::ToggleAutoReload),
+            "cookie_jar" | "cookies" => Some(Self::OpenCookieJar),
+            "load_test" | "load" | "benchmark" => Some(Self::RunLoadTest),
+            "openapi" | "swagger" | "endpoints" => Some(Self::OpenOpenApiExplorer),
             "active_executions" | "active" => Some(Self::OpenActiveExecutions),
             "export" => Some(Self::ExportResponse),
             "toggle_pretty" => Some(Self::TogglePrettyRaw),
@@ -271,7 +287,15 @@ impl BindableAction {
             Self::RefreshWorkspace => "Refresh workspace files from disk",
             Self::CopyContextual => "Copy selected value / body / header",
             Self::CopyAsCurl => "Copy selected request as cURL command",
+            Self::EditBody => "Edit temporary request body in-TUI (syntax highlighted)",
             Self::EditBodyExternal => "Edit temporary request body in external $EDITOR",
+            Self::AttachUploadFile => "Pick/attach file upload or body include",
+            Self::NewScratchpadRequest => "New in-memory scratchpad request or import cURL",
+            Self::ToggleZoomPanel => "Toggle zoom / maximize focused panel",
+            Self::ToggleAutoReload => "Toggle automatic reload on external file edits",
+            Self::OpenCookieJar => "Inspect & manage persistent session cookie jar",
+            Self::RunLoadTest => "Run load test benchmark (# @load / # @scenario)",
+            Self::OpenOpenApiExplorer => "Browse OpenAPI / Swagger endpoints & generate requests",
             Self::OpenActiveExecutions => "Open Active Requests / Streams drawer",
             Self::ExportResponse => "Export raw response body to file",
             Self::TogglePrettyRaw => "Toggle pretty JSON / raw body",
@@ -336,7 +360,13 @@ impl KeyMap {
         bindings.insert(KeyChord::char('S'), BindableAction::OpenSettings);
         bindings.insert(KeyChord::char('y'), BindableAction::CopyContextual);
         bindings.insert(KeyChord::char('C'), BindableAction::CopyAsCurl);
-        bindings.insert(KeyChord::ctrl('e'), BindableAction::EditBodyExternal);
+        bindings.insert(KeyChord::ctrl('e'), BindableAction::EditBody);
+        bindings.insert(KeyChord::ctrl('o'), BindableAction::AttachUploadFile);
+        bindings.insert(KeyChord::char('N'), BindableAction::NewScratchpadRequest);
+        bindings.insert(KeyChord::char('z'), BindableAction::ToggleZoomPanel);
+        bindings.insert(KeyChord::char('J'), BindableAction::OpenCookieJar);
+        bindings.insert(KeyChord::char('L'), BindableAction::RunLoadTest);
+        bindings.insert(KeyChord::char('O'), BindableAction::OpenOpenApiExplorer);
         bindings.insert(KeyChord::char('A'), BindableAction::OpenActiveExecutions);
         bindings.insert(KeyChord::char('?'), BindableAction::Help);
         bindings.insert(KeyChord::char('q'), BindableAction::Quit);

@@ -4,10 +4,15 @@ use std::sync::atomic::AtomicBool;
 
 use crate::app::config::WorkspaceDiscoveryConfig;
 use crate::app::execution::PreparedExecution;
+use crate::cookies::CookieJar;
+use crate::load::{LoadProgressUpdate, PreparedLoadTest};
+use crate::openapi::OpenApiSpec;
 use crate::resolver::PromptSpec;
 use crate::transport::TransportMode;
 use crate::tui::app::ActiveProject;
+use crate::tui::body_editor::BodyEditorState;
 use crate::tui::diff::ResponseDiff;
+use crate::tui::file_picker::FilePickerState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -226,6 +231,35 @@ pub enum Overlay {
     ActiveExecutions {
         selected: usize,
     },
+    CookieJar {
+        path: PathBuf,
+        jar: CookieJar,
+        selected: usize,
+        reveal_values: bool,
+        filter: String,
+        filtering: bool,
+    },
+    ConfirmLoadTest {
+        title: String,
+        plan_summary: String,
+        data_summary: Option<String>,
+        environment: String,
+        /// Conservative default: `false` -> Cancel focused!
+        execute_focused: bool,
+        prepared: Box<PreparedLoadTest>,
+    },
+    LoadRunner {
+        run_id: u64,
+        latest: Box<LoadProgressUpdate>,
+        scroll: usize,
+        last_prepared: Box<PreparedLoadTest>,
+    },
+    OpenApiExplorer {
+        spec: Box<OpenApiSpec>,
+        query: String,
+        selected: usize,
+        detail_scroll: usize,
+    },
     AddProject {
         alias: String,
         path: String,
@@ -256,6 +290,18 @@ pub enum Overlay {
         value: String,
         editing_value: bool,
     },
+    BodyEditor(Box<BodyEditorState>),
+    FilePicker(Box<FilePickerState>),
+    NewRequest {
+        /// `false` = Quick Request (Method + URL + Name), `true` = Paste cURL command
+        curl_mode: bool,
+        method_idx: usize,
+        url: String,
+        name: String,
+        curl_input: String,
+        focused_field: usize,
+        error: Option<String>,
+    },
     ExportResponse {
         path: String,
         error: Option<String>,
@@ -273,6 +319,11 @@ pub enum Overlay {
 /// Keeps `TuiApp` pure, deterministic, and directly testable without real terminals or networks.
 pub enum Effect {
     StartExecution(Box<PreparedExecution>),
+    StartLoadTest {
+        run_id: u64,
+        prepared: Box<PreparedLoadTest>,
+        cancel: crate::executor::CancelHandle,
+    },
     RunJqFilter {
         execution_id: String,
         expression: String,

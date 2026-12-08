@@ -98,7 +98,7 @@ fn project_selector_empty_workspace_responsive_layouts_and_input_isolation() {
     let req_file = proj_dir.path().join("api.http");
     fs::write(
         &req_file,
-        "### Health\n# @name health\nGET https://example.com/health\n\n### Unsupported\n# @load 10\nGET https://example.com/check\n",
+        "### Health\n# @name health\nGET https://example.com/health\n\n### Unsupported\n# @curl-insecure\nGET https://example.com/check\n",
     )
     .unwrap();
 
@@ -178,7 +178,7 @@ fn project_selector_empty_workspace_responsive_layouts_and_input_isolation() {
     app.handle_key(key(KeyCode::Enter));
     let req_view = render_to_string(&app, 120, 34);
     assert!(req_view.contains("UNSUPPORTED"));
-    assert!(req_view.contains("# @load"));
+    assert!(req_view.contains("# @curl-insecure"));
     let run_effects = app.handle_key(key(KeyCode::Char('r')));
     assert!(run_effects.is_empty());
 
@@ -1330,17 +1330,23 @@ GET http://{addr}/slow
     assert!(!curl_text.contains("X-Extra"));
     assert!(!curl_text.contains("tok_secret_value_123"));
 
-    // 4. External temp body edit (`Ctrl-e`) emits EditTempBodyInEditor & stores override without modifying file
+    // 4. In-TUI syntax-highlighted Body Editor (`Ctrl-e`) edits & applies temp override without modifying file
     let edit_effects = app.handle_key(ctrl('e'));
+    assert!(edit_effects.is_empty());
+    assert!(matches!(app.overlay, Some(Overlay::BodyEditor(_))));
+    let editor_screen = render_to_string(&app, 120, 34);
+    assert!(editor_screen.contains("BODY EDITOR"));
+    for ch in "{\"temp\":true}".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(ctrl('f')); // Format JSON inside editor
+    app.handle_key(ctrl('s')); // Apply temporary override
+    assert!(app.overlay.is_none());
     assert!(
-        edit_effects
-            .iter()
-            .any(|e| matches!(e, Effect::EditTempBodyInEditor { .. }))
-    );
-    app.apply_temp_body_from_editor("{\"temp\":true}".into());
-    assert_eq!(
-        app.effective_selected_block().unwrap().body,
-        "{\"temp\":true}"
+        app.effective_selected_block()
+            .unwrap()
+            .body
+            .contains("\"temp\": true")
     );
     assert_eq!(fs::read_to_string(&http_a).unwrap(), source_a);
 
@@ -1452,4 +1458,282 @@ GET http://{addr}/slow
     app.apply_async_workspace_result(load_id_b, Ok(ws_b));
     assert!(!app.workspace_loading);
     assert_eq!(app.active_project.as_ref().unwrap().name, "Project B");
+}
+
+#[tokio::test]
+async fn tui_syntax_body_editor_file_picker_scratchpad_zoom_mouse_cookies_load_and_openapi() {
+    let (addr, _hits) = spawn_test_server(|mut stream| async move {
+        let raw = read_http_request(&mut stream).await;
+        let first_line = raw.lines().next().unwrap_or("");
+        let lower = raw.to_ascii_lowercase();
+        let resp = if first_line.starts_with("GET /set-cookie") {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: sid=cookie_secret_99; Path=/; HttpOnly\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string()
+        } else if first_line.starts_with("GET /check-cookie") {
+            let has_cookie = lower.contains("cookie: sid=cookie_secret_99");
+            let body = format!("{{\"has_cookie\":{has_cookie}}}");
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else if first_line.starts_with("GET /bench") {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string()
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"echo\":\"active\"}".to_string()
+        };
+        let _ = stream.write_all(resp.as_bytes()).await;
+    })
+    .await;
+
+    let app_home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::write(ws.path().join("payload.json"), "{\"hello\":\"world\"}").unwrap();
+    fs::write(ws.path().join("avatar.png"), b"\x89PNG\r\n\x1a\nFAKE").unwrap();
+    fs::write(ws.path().join("items.csv"), "sku\nA-1\nB-2\n").unwrap();
+    fs::write(
+        ws.path().join("openapi.yaml"),
+        format!(
+            r##"openapi: 3.0.3
+info:
+  title: Demo API
+  version: "2.0"
+servers:
+  - url: http://{addr}
+paths:
+  /pets:
+    post:
+      operationId: createPet
+      summary: Create pet
+      tags: [pets]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  example: "Buddy"
+      responses:
+        "201":
+          description: Created
+"##
+        ),
+    )
+    .unwrap();
+
+    let http_path = ws.path().join("suite.http");
+    let initial_source = format!(
+        r#"### 1. Upload Multipart
+POST http://{addr}/upload
+Content-Type: multipart/form-data
+
+title = Demo
+file = < ./payload.json; type=application/json
+
+### 2. Set Cookie
+GET http://{addr}/set-cookie
+
+### 3. Check Cookie
+GET http://{addr}/check-cookie
+
+### 4. Load Endpoint
+# @load requests=6 concurrency=2
+# @data ./items.csv mode=circular
+# @assert status == 200
+GET http://{addr}/bench?sku={{{{data.sku}}}}&vu={{{{$vu}}}}
+"#
+    );
+    fs::write(&http_path, &initial_source).unwrap();
+
+    let (mut app, history) = build_test_app(
+        &app_home,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    );
+    let service = ExecutionService::with_native_executor(
+        Executor::with_transport(NativeTransport::without_proxy().unwrap()),
+        Some(history),
+    );
+    let (exec_tx, mut exec_rx) = mpsc::channel(64);
+    app.last_layout = Some(app.compute_layout_for(ratatui::layout::Rect::new(0, 0, 120, 34)));
+
+    // 1. Source tab renders syntax-highlighted source cleanly
+    app.focused_panel = Panel::Request;
+    app.request_tab = RequestTab::Source;
+    let src_render = render_to_string(&app, 120, 34);
+    assert!(src_render.contains("POST http://"));
+    assert!(src_render.contains("multipart/form-data"));
+
+    // 2. Structured Multipart Body view + ergonomic File Picker (`f` swaps file & updates MIME as temp override)
+    app.request_tab = RequestTab::Body;
+    let mp_render = render_to_string(&app, 120, 34);
+    assert!(mp_render.contains("[Multipart"));
+    assert!(mp_render.contains("[FILE]"));
+    assert!(mp_render.contains("./payload.json"));
+
+    // Move to row 1 (`file`) and press `Enter` -> opens FilePicker
+    app.handle_key(key(KeyCode::Char('j')));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(app.overlay, Some(Overlay::FilePicker(_))));
+    let picker_render = render_to_string(&app, 120, 34);
+    assert!(picker_render.contains("Select Upload File"));
+    for ch in "avatar.png".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.overlay.is_none());
+    let eff_mp = app.effective_selected_block().unwrap();
+    assert!(
+        eff_mp
+            .body
+            .contains("file = < ./avatar.png; type=image/png")
+    );
+    // Source file on disk is NEVER modified
+    assert_eq!(fs::read_to_string(&http_path).unwrap(), initial_source);
+
+    // 3. In-TUI Body Editor (`i` from multipart view) -> Ctrl-o picks file into editor -> Esc returns to BodyEditor
+    app.handle_key(key(KeyCode::Char('i')));
+    assert!(matches!(app.overlay, Some(Overlay::BodyEditor(_))));
+    app.handle_key(ctrl('o'));
+    assert!(matches!(app.overlay, Some(Overlay::FilePicker(_))));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(matches!(app.overlay, Some(Overlay::BodyEditor(_))));
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.overlay.is_none());
+
+    // 4. Panel Zoom (`z`) & Mouse tab switching
+    app.focused_panel = Panel::Request;
+    app.handle_key(key(KeyCode::Char('z')));
+    assert_eq!(app.zoomed_panel, Some(Panel::Request));
+    assert!(render_to_string(&app, 120, 34).contains("[ZOOM"));
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.zoomed_panel, None);
+
+    let layout = app.compute_layout_for(ratatui::layout::Rect::new(0, 0, 120, 34));
+    app.last_layout = Some(layout);
+    let req_rect = layout.request.unwrap();
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: req_rect.x + 2,
+        row: req_rect.y + 2, // `Params` tab
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.request_tab, RequestTab::Params);
+
+    // 5. Native Cookie Jar persistence + Cookie Jar Inspector (`J`) with masked values by default
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(ctrl('p'));
+    for ch in "Set Cookie".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+
+    // Follow-up Check Cookie request receives the persisted cookie natively
+    app.handle_key(ctrl('p'));
+    for ch in "Check Cookie".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+    let body_bytes = app.current_inspected_bytes().unwrap();
+    assert_eq!(String::from_utf8_lossy(body_bytes), "{\"has_cookie\":true}");
+
+    // Open Cookie Jar Inspector (`J`) -> value masked until `v`, `d` deletes
+    app.handle_key(key(KeyCode::Char('J')));
+    assert!(matches!(app.overlay, Some(Overlay::CookieJar { .. })));
+    let jar_masked = render_to_string(&app, 120, 34);
+    assert!(jar_masked.contains("COOKIE JAR"));
+    assert!(jar_masked.contains("sid"));
+    assert!(!jar_masked.contains("cookie_secret_99"));
+    app.handle_key(key(KeyCode::Char('v')));
+    assert!(render_to_string(&app, 120, 34).contains("cookie_secret_99"));
+    app.handle_key(key(KeyCode::Char('d')));
+    app.handle_key(key(KeyCode::Esc));
+
+    // 6. TUI Load Runner (`L`) -> ConfirmLoadTest defaults to Cancel -> confirm -> executes live load benchmark!
+    app.handle_key(ctrl('p'));
+    for ch in "Load Endpoint".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    app.handle_key(key(KeyCode::Char('L')));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ConfirmLoadTest {
+            execute_focused: false,
+            ..
+        })
+    ));
+    app.handle_key(key(KeyCode::Right));
+    let load_effects = app.handle_key(key(KeyCode::Enter));
+    let (run_id, prep_load, load_cancel) = load_effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartLoadTest {
+                run_id,
+                prepared,
+                cancel,
+            } => Some((run_id, prepared, cancel)),
+            _ => None,
+        })
+        .expect("expected StartLoadTest effect");
+    let exec = std::sync::Arc::new(nuntio::executor::Executor::with_transport(
+        nuntio::native::NativeTransport::without_proxy().unwrap(),
+    ));
+    let final_load = nuntio::load::run_load_test(*prep_load, exec, load_cancel, None).await;
+    assert_eq!(final_load.report.total, 6);
+    assert_eq!(final_load.report.succeeded, 6);
+    app.apply_load_progress(run_id, final_load);
+    let load_screen = render_to_string(&app, 120, 34);
+    assert!(load_screen.contains("DONE · PASS"));
+    assert!(load_screen.contains("Throughput"));
+    app.handle_key(key(KeyCode::Esc));
+
+    // 7. OpenAPI Explorer (`O`) -> generates in-memory `[Scratchpad]` request without touching disk!
+    app.handle_key(key(KeyCode::Char('O')));
+    assert!(matches!(app.overlay, Some(Overlay::OpenApiExplorer { .. })));
+    let oa_screen = render_to_string(&app, 120, 34);
+    assert!(oa_screen.contains("Demo API"));
+    assert!(oa_screen.contains("/pets"));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.overlay.is_none());
+    assert_eq!(app.scratchpad_snippets.len(), 1);
+    assert!(
+        app.effective_selected_block()
+            .unwrap()
+            .body
+            .contains("\"name\": \"Buddy\"")
+    );
+
+    // 8. New Scratchpad Request (`N`) with Paste cURL (`Ctrl-t`) + External auto-reload preserves Scratchpad
+    app.handle_key(key(KeyCode::Char('N')));
+    assert!(matches!(app.overlay, Some(Overlay::NewRequest { .. })));
+    app.handle_key(ctrl('t'));
+    for ch in format!("curl -X GET http://{addr}/ping").chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.scratchpad_snippets.len(), 2);
+
+    // External file change triggers auto-reload while preserving in-memory scratchpad requests
+    fs::write(
+        &http_path,
+        format!("{initial_source}\n### 5. Added Externally\nGET http://{addr}/new\n"),
+    )
+    .unwrap();
+    app.apply_external_auto_reload(app.last_workspace_fingerprint.unwrap_or(0).wrapping_add(1));
+    assert_eq!(app.scratchpad_snippets.len(), 2);
+    assert!(
+        app.workspace
+            .as_ref()
+            .unwrap()
+            .all_requests()
+            .iter()
+            .any(|r| r.label.contains("Added Externally"))
+    );
 }

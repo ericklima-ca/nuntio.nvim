@@ -23,13 +23,20 @@ use nuntio::chain::{
     ChainRecord, ChainStore, SemanticRequestKey, extract_exported_variables,
     resolve_dependency_order,
 };
-use nuntio::cli::{Cli, Command, OutputFormat, RunArgs, parse_file_location};
+use nuntio::cli::{
+    Cli, Command, LoadArgs, LoadOutputFormat, OpenApiCommand, OutputFormat, RunArgs,
+    parse_file_location,
+};
 use nuntio::curl::CurlTransport;
 use nuntio::document::parse_document;
 use nuntio::env::resolve_env;
 use nuntio::error::{NuntioError, exit_code};
 use nuntio::executor::{CancelHandle, ExecuteOptions, Executor};
 use nuntio::index::{RequestSelector, select_request};
+use nuntio::load::{
+    LoadOptionsOverride, format_load_report, parse_load_duration_ms, prepare_load_test,
+    run_load_test,
+};
 use nuntio::output::{
     ResponseSummary, apply_redirect, write_body_response, write_json_from_buffered,
     write_jsonl_response_with_capture, write_jsonl_transport_pre_header_failure, write_list,
@@ -73,6 +80,7 @@ async fn main() -> ExitCode {
         }
         Command::List(args) => run_list(&args.file),
         Command::Run(args) => run_request(args).await,
+        Command::Load(args) => run_load_command(args).await,
         // Machine stdio transport boundary must NEVER initialize app services or write history.
         Command::Transport(_args) => run_transport_stdio().await,
         Command::Project(cmd) => {
@@ -87,6 +95,7 @@ async fn main() -> ExitCode {
             let mut stdout = io::stdout();
             AppContext::load_default().and_then(|ctx| run_history_command(&ctx, cmd, &mut stdout))
         }
+        Command::Openapi(cmd) => run_openapi_command(cmd),
     };
 
     match result {
@@ -793,5 +802,307 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         return Err(NuntioError::HttpStatus(summary.status));
     }
 
+    Ok(())
+}
+
+async fn run_load_command(args: LoadArgs) -> Result<(), NuntioError> {
+    let (file_path, file_line) =
+        parse_file_location(&args.file).map_err(NuntioError::InvalidArgument)?;
+    let content = fs::read_to_string(&file_path).map_err(|e| NuntioError::Io {
+        path: file_path.clone(),
+        message: format!("failed to read request file: {e}"),
+    })?;
+    let doc = parse_document(&content);
+
+    let find_block_idx = |target: &nuntio::document::RequestBlock| -> Option<usize> {
+        doc.blocks.iter().position(|b| std::ptr::eq(b, target))
+    };
+
+    let selector_opt = match (&args.selector, file_line) {
+        (Some(sel), _) => Some(sel.as_str()),
+        (None, Some(line)) => {
+            if let Some(plan) = doc
+                .plans
+                .iter()
+                .find(|p| line >= p.start_line && line <= p.end_line)
+                .cloned()
+            {
+                return execute_cli_load(args, file_path, doc, plan, None).await;
+            }
+            let sel = RequestSelector::Line(line);
+            let block_ref = select_request(&doc, &sel, &file_path)?;
+            let idx = find_block_idx(block_ref);
+            let block = block_ref.clone();
+            return execute_cli_load(args, file_path, doc, block, idx).await;
+        }
+        (None, None) => None,
+    };
+
+    if let Some(sel_str) = selector_opt {
+        if let Some(plan) = doc
+            .plans
+            .iter()
+            .find(|p| {
+                p.name.as_deref() == Some(sel_str)
+                    || p.explicit_name.as_deref() == Some(sel_str)
+                    || p.heading.as_deref() == Some(sel_str)
+                    || p.metadata
+                        .get("scenario")
+                        .and_then(|v| v.first())
+                        .and_then(|e| e.value.split_whitespace().next())
+                        == Some(sel_str)
+            })
+            .cloned()
+        {
+            return execute_cli_load(args, file_path, doc, plan, None).await;
+        }
+        let parsed_sel = if let Some(l) = sel_str.strip_prefix(':') {
+            let num: usize = l.parse().map_err(|_| {
+                NuntioError::InvalidArgument(format!("invalid line selector '{sel_str}'"))
+            })?;
+            RequestSelector::Line(num)
+        } else {
+            RequestSelector::Positional(sel_str.to_string())
+        };
+        if let RequestSelector::Line(l) = parsed_sel
+            && let Some(plan) = doc
+                .plans
+                .iter()
+                .find(|p| l >= p.start_line && l <= p.end_line)
+                .cloned()
+        {
+            return execute_cli_load(args, file_path, doc, plan, None).await;
+        }
+        let block_ref = select_request(&doc, &parsed_sel, &file_path)?;
+        let idx = find_block_idx(block_ref);
+        let block = block_ref.clone();
+        return execute_cli_load(args, file_path, doc, block, idx).await;
+    }
+
+    let load_reqs: Vec<(usize, &nuntio::document::RequestBlock)> = doc
+        .executable_blocks()
+        .into_iter()
+        .filter(|(_, b)| b.metadata.contains_key("load"))
+        .collect();
+    if load_reqs.len() == 1 && doc.plans.is_empty() {
+        let (idx, blk) = (load_reqs[0].0, load_reqs[0].1.clone());
+        return execute_cli_load(args, file_path, doc, blk, Some(idx)).await;
+    }
+    if doc.plans.len() == 1 && load_reqs.is_empty() {
+        let plan = doc.plans[0].clone();
+        return execute_cli_load(args, file_path, doc, plan, None).await;
+    }
+    let block_ref = select_request(&doc, &RequestSelector::Single, &file_path)?;
+    let idx = find_block_idx(block_ref);
+    let block = block_ref.clone();
+    execute_cli_load(args, file_path, doc, block, idx).await
+}
+
+fn run_openapi_command(cmd: OpenApiCommand) -> Result<(), NuntioError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    match cmd {
+        OpenApiCommand::List { spec, json } => {
+            let spec_path = match spec {
+                Some(p) => p,
+                None => nuntio::openapi::discover_spec_path(&cwd, None, None).ok_or_else(|| {
+                    NuntioError::InvalidArgument(
+                        "no OpenAPI/Swagger spec found in current directory (pass an explicit path)"
+                            .to_string(),
+                    )
+                })?,
+            };
+            let parsed = nuntio::openapi::load_spec_file(&spec_path)?;
+            if json {
+                let out = serde_json::to_string_pretty(&parsed).map_err(|e| {
+                    NuntioError::InvalidArgument(format!("failed serializing OpenAPI spec: {e}"))
+                })?;
+                println!("{out}");
+            } else {
+                println!(
+                    "{} {} ({}) — {} endpoint(s)",
+                    parsed.title,
+                    parsed.version,
+                    parsed.source_path.display(),
+                    parsed.endpoints.len()
+                );
+                for ep in &parsed.endpoints {
+                    let dep = if ep.deprecated { " [deprecated]" } else { "" };
+                    let sum = if ep.summary.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  — {}", ep.summary)
+                    };
+                    println!("  {:<7} {}{dep}{sum}", ep.method, ep.path);
+                }
+            }
+            Ok(())
+        }
+        OpenApiCommand::Generate {
+            spec,
+            filter,
+            base_var,
+        } => {
+            let spec_path = match spec {
+                Some(p) => p,
+                None => nuntio::openapi::discover_spec_path(&cwd, None, None).ok_or_else(|| {
+                    NuntioError::InvalidArgument(
+                        "no OpenAPI/Swagger spec found in current directory (pass an explicit path)"
+                            .to_string(),
+                    )
+                })?,
+            };
+            let parsed = nuntio::openapi::load_spec_file(&spec_path)?;
+            let q = filter.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            let snippets: Vec<String> = parsed
+                .endpoints
+                .iter()
+                .filter(|ep| {
+                    q.is_empty()
+                        || ep.method.to_ascii_lowercase().contains(&q)
+                        || ep.path.to_ascii_lowercase().contains(&q)
+                        || ep.summary.to_ascii_lowercase().contains(&q)
+                        || ep
+                            .operation_id
+                            .as_deref()
+                            .is_some_and(|op| op.to_ascii_lowercase().contains(&q))
+                        || ep.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                })
+                .map(|ep| ep.to_http_snippet(base_var))
+                .collect();
+            if snippets.is_empty() {
+                return Err(NuntioError::InvalidArgument(
+                    "no OpenAPI endpoints matched the given filter".to_string(),
+                ));
+            }
+            println!("{}", snippets.join("\n\n"));
+            Ok(())
+        }
+    }
+}
+
+async fn execute_cli_load(
+    args: LoadArgs,
+    file_path: PathBuf,
+    doc: nuntio::document::ParsedDocument,
+    target_block: nuntio::document::RequestBlock,
+    target_block_index: Option<usize>,
+) -> Result<(), NuntioError> {
+    let base_dir = file_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let env_name = args.env.as_deref().unwrap_or("dev");
+    let resolved_env = resolve_env(&base_dir, env_name, None)?;
+
+    let mut prompt_values = BTreeMap::new();
+    for raw_kv in &args.vars {
+        let Some((k, v)) = raw_kv.split_once('=') else {
+            return Err(NuntioError::InvalidArgument(format!(
+                "invalid --var '{raw_kv}'; expected KEY=VALUE"
+            )));
+        };
+        prompt_values.insert(k.trim().to_string(), v.to_string());
+    }
+
+    let duration_ms =
+        match &args.duration {
+            Some(raw) => Some(parse_load_duration_ms(raw, 1000.0).ok_or_else(|| {
+                NuntioError::InvalidArgument(format!("invalid --duration '{raw}'"))
+            })?),
+            None => None,
+        };
+    let timeout_ms =
+        match &args.timeout {
+            Some(raw) => Some(parse_load_duration_ms(raw, 1.0).ok_or_else(|| {
+                NuntioError::InvalidArgument(format!("invalid --timeout '{raw}'"))
+            })?),
+            None => None,
+        };
+    let overrides = LoadOptionsOverride {
+        requests: args.requests,
+        concurrency: args.concurrency,
+        duration_ms,
+        timeout_ms,
+    };
+
+    let transport_mode: TransportMode = args
+        .transport
+        .map(Into::into)
+        .unwrap_or(TransportMode::Native);
+
+    let prepared = prepare_load_test(
+        &file_path,
+        doc,
+        resolved_env,
+        &target_block,
+        target_block_index,
+        &overrides,
+        transport_mode,
+        prompt_values,
+    )?;
+
+    let executor = std::sync::Arc::new(match transport_mode {
+        TransportMode::Native => Executor::new()?,
+        TransportMode::Curl => Executor::with_curl(CurlTransport::default()),
+    });
+    let (cancel, _cancel_rx) = CancelHandle::new();
+    let cancel_for_signal = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancel_for_signal.cancel();
+        }
+    });
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<nuntio::load::LoadProgressUpdate>(16);
+    let show_stderr_progress = args.output == LoadOutputFormat::Text && io::stderr().is_terminal();
+    let progress_task = tokio::spawn(async move {
+        while let Some(upd) = rx.recv().await {
+            if show_stderr_progress && upd.state == nuntio::load::LoadRunState::Running {
+                let prog = match upd.target_iterations {
+                    Some(t) => format!("{}/{t}", upd.completed_iterations),
+                    None => format!("{} iters", upd.completed_iterations),
+                };
+                let _ = write!(
+                    io::stderr(),
+                    "\r  … running {prog} · {:.1} req/s · {:.1}% ok",
+                    upd.report.rps,
+                    upd.report.success_rate
+                );
+                let _ = io::stderr().flush();
+            }
+        }
+        if show_stderr_progress {
+            let _ = writeln!(io::stderr());
+        }
+    });
+
+    let final_update = run_load_test(prepared, executor, cancel, Some(tx)).await;
+    let _ = progress_task.await;
+
+    match args.output {
+        LoadOutputFormat::Json => {
+            let json = serde_json::to_string_pretty(&final_update).map_err(|e| {
+                NuntioError::InvalidArgument(format!("failed serializing load report: {e}"))
+            })?;
+            println!("{json}");
+        }
+        LoadOutputFormat::Text => {
+            println!("{}", format_load_report(&final_update));
+        }
+    }
+
+    if final_update.state == nuntio::load::LoadRunState::Cancelled {
+        return Err(NuntioError::Cancelled);
+    }
+    if final_update.report.assert_failed > 0 {
+        return Err(NuntioError::AssertionFailed {
+            passed: final_update.report.succeeded,
+            failed: final_update.report.assert_failed,
+            total: final_update.report.total,
+        });
+    }
+    if final_update.report.failed > 0 {
+        return Err(NuntioError::HttpStatus(500));
+    }
     Ok(())
 }

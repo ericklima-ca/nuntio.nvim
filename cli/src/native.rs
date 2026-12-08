@@ -7,6 +7,7 @@ use reqwest::{Client, redirect, retry};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::cookies::CookieJar;
 use crate::executor::ExecuteOptions;
 use crate::redact::redact_url;
 use crate::resolver::ResolvedRequest;
@@ -81,7 +82,14 @@ impl NativeTransport {
         })?;
 
         let mut header_map = HeaderMap::new();
+        let mut explicit_cookie_vals: Vec<String> = Vec::new();
         for h in &request.headers {
+            if h.name.eq_ignore_ascii_case("cookie") {
+                if !h.value.trim().is_empty() {
+                    explicit_cookie_vals.push(h.value.clone());
+                }
+                continue;
+            }
             let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|e| {
                 TransportError::new(
                     TransportErrorKind::Transport,
@@ -95,6 +103,26 @@ impl NativeTransport {
                 )
             })?;
             header_map.append(name, value);
+        }
+
+        // Inject matching cookies from persistent cookie jar if configured
+        let mut combined_cookies: Vec<String> = Vec::new();
+        if let Some(jar_path) = &request.cookie_jar
+            && let Ok(jar) = CookieJar::load(jar_path)
+            && let Some(jar_hdr) = jar.matching_cookie_header(&request.url)
+        {
+            combined_cookies.push(jar_hdr);
+        }
+        combined_cookies.extend(explicit_cookie_vals);
+        if !combined_cookies.is_empty() {
+            let merged = combined_cookies.join("; ");
+            let value = HeaderValue::from_bytes(merged.as_bytes()).map_err(|_| {
+                TransportError::new(
+                    TransportErrorKind::Transport,
+                    "invalid Cookie header value".to_string(),
+                )
+            })?;
+            header_map.insert(http::header::COOKIE, value);
         }
 
         let mut builder = self
@@ -149,6 +177,18 @@ impl NativeTransport {
                 value: value.as_bytes().to_vec(),
             })
             .collect();
+
+        // Persist any `Set-Cookie` headers into the configured cookie jar
+        if let Some(jar_path) = &request.cookie_jar
+            && headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+            && let Ok(mut jar) = CookieJar::load(jar_path)
+            && jar.apply_response_headers(&request.url, &headers) > 0
+        {
+            let _ = jar.save(jar_path);
+        }
+
         let is_sse = is_active_sse(&request.headers, status, &headers);
 
         // Default deadline applies through SSE stream establishment only; once SSE is

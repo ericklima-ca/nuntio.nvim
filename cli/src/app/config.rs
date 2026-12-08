@@ -472,11 +472,18 @@ pub struct ProjectEnvironmentConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ProjectOpenApiConfig {
+    pub spec: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectConfig {
     pub project: ProjectMetaConfig,
     pub workspace: WorkspaceDiscoveryConfig,
     pub http: ProjectHttpConfig,
     pub environments: BTreeMap<String, ProjectEnvironmentConfig>,
+    pub openapi: ProjectOpenApiConfig,
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
     #[serde(skip)]
@@ -546,16 +553,7 @@ impl ProjectConfig {
 
         for top_key in table.keys() {
             match top_key.as_str() {
-                "project" | "workspace" | "http" | "environments" => {}
-                "openapi" => {
-                    diagnostics.push(ConfigDiagnostic {
-                        level: ConfigDiagnosticLevel::Warning,
-                        field: "openapi".to_string(),
-                        message: "[openapi] integration is planned for a future milestone and has no effect yet"
-                            .to_string(),
-                        source_path: Some(path.to_path_buf()),
-                    });
-                }
+                "project" | "workspace" | "http" | "environments" | "openapi" => {}
                 other => {
                     diagnostics.push(ConfigDiagnostic {
                         level: ConfigDiagnosticLevel::Warning,
@@ -1195,7 +1193,8 @@ spec = "./docs/openapi.json"
             Path::new("nuntio.toml"),
         )
         .unwrap();
-        assert!(proj.diagnostics.iter().any(|d| d.field == "openapi"));
+        assert_eq!(proj.openapi.spec.as_deref(), Some("./docs/openapi.json"));
+        assert!(!proj.diagnostics.iter().any(|d| d.field == "openapi"));
 
         let global = GlobalConfig::default();
         let prefs = RegisteredProjectPrefs {

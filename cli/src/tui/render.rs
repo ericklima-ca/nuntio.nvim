@@ -44,7 +44,13 @@ pub fn render_app(frame: &mut Frame<'_>, app: &TuiApp) {
         Screen::History => render_history_screen(frame, main_body, app),
         Screen::Settings => render_settings_screen(frame, main_body, app),
         Screen::Workspace => {
-            if layout.mode == LayoutMode::Narrow {
+            if let Some(zoomed) = app.zoomed_panel {
+                match zoomed {
+                    Panel::Workspace => render_workspace_sidebar(frame, main_body, app),
+                    Panel::Request => render_request_inspector(frame, main_body, app),
+                    Panel::Response => render_response_inspector(frame, main_body, app),
+                }
+            } else if layout.mode == LayoutMode::Narrow {
                 if let Some(tab_rect) = layout.narrow_tabs {
                     render_narrow_panel_tabs(frame, tab_rect, app);
                 }

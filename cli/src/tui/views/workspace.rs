@@ -4,12 +4,17 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph, Tabs, Wrap};
 
-use crate::app::sanitize::{sanitize_terminal_inline, sanitize_terminal_text};
+use crate::app::sanitize::sanitize_terminal_inline;
 use crate::app::workspace::RequestValidationState;
 use crate::redact::{is_sensitive_name, redact_header_value};
 use crate::tui::action::{InputPurpose, Panel, RequestTab};
 use crate::tui::app::{TreeRow, TuiApp};
-use crate::tui::views::panel_block;
+use crate::tui::file_picker::{
+    MultipartFieldKind, detect_standalone_body_include, guess_mime_type,
+    is_simplified_multipart_block, parse_simplified_multipart_fields, resolve_upload_file_info,
+};
+use crate::tui::syntax::{detect_body_syntax, highlight_body_lines, highlight_http_source_lines};
+use crate::tui::views::{format_bytes, panel_block};
 
 pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
@@ -21,6 +26,9 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     }
     if app.favorites_only {
         title.push_str(" [FAVS]");
+    }
+    if app.zoomed_panel == Some(Panel::Workspace) {
+        title.push_str(" [ZOOM · z restore]");
     }
     if !app.workspace_search.is_empty() {
         title.push_str(&format!(
@@ -241,7 +249,7 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     let theme = &app.theme;
     let focused = app.focused_panel == Panel::Request;
 
-    let title = match app.selected_override() {
+    let mut title = match app.selected_override() {
         Some(ov) if !ov.is_empty() => {
             if app.selected_override_is_stale() {
                 format!("REQUEST [{} OVERRIDE(S) · STALE]", ov.override_count())
@@ -251,6 +259,9 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
         }
         _ => "REQUEST".to_string(),
     };
+    if app.zoomed_panel == Some(Panel::Request) {
+        title.push_str(" [ZOOM · z restore]");
+    }
 
     let block = panel_block(title, focused, theme);
     let inner = block.inner(area);
@@ -391,7 +402,7 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     match app.request_tab {
         RequestTab::Params => render_params_tab(frame, body_area, app),
         RequestTab::Headers => render_headers_tab(frame, body_area, app),
-        RequestTab::Body => render_body_tab(frame, body_area, app, &eff_block),
+        RequestTab::Body => render_body_tab(frame, body_area, app, doc, &eff_block),
         RequestTab::Variables => render_variables_tab(frame, body_area, app),
         RequestTab::Preview => render_preview_tab(frame, body_area, app),
         RequestTab::Source => render_source_tab(frame, body_area, app, doc, req),
@@ -717,11 +728,16 @@ fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             format!(" Body ({} bytes):", preview.body_bytes),
             Style::default().fg(theme.muted),
         )));
-        for line in sanitize_terminal_text(&preview.body_preview).lines() {
-            lines.push(Line::from(Span::styled(
-                format!(" {line}"),
-                Style::default().fg(theme.foreground),
-            )));
+        let ct = preview
+            .headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.as_str());
+        let syntax = detect_body_syntax(ct, &preview.body_preview);
+        for mut hl in highlight_body_lines(&preview.body_preview, syntax, theme) {
+            hl.spans.insert(0, Span::raw(" "));
+            lines.push(hl);
         }
     }
 
@@ -735,30 +751,255 @@ fn render_body_tab(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &TuiApp,
+    doc: &crate::app::workspace::WorkspaceDocument,
     eff_block: &crate::document::RequestBlock,
 ) {
     let theme = &app.theme;
+    let base_dir = doc
+        .abs_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+
+    // 1. Structured Multipart Form-Data view for ergonomic upload inspection & file picking
+    if is_simplified_multipart_block(eff_block) {
+        let fields = parse_simplified_multipart_fields(&eff_block.body);
+        if !fields.is_empty() {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(area);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!(" [Multipart · {} field(s)] ", fields.len()),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "Enter/f: pick upload file · a: add file · i/Ctrl-e: raw body editor",
+                        Style::default().fg(theme.muted),
+                    ),
+                ])),
+                split[0],
+            );
+
+            let focused = app.focused_panel == Panel::Request;
+            let selected = app.req_row_selected.min(fields.len().saturating_sub(1));
+            let items: Vec<ListItem<'_>> = fields
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let is_sel = focused && i == selected;
+                    let bg = if is_sel {
+                        theme.selection_background
+                    } else {
+                        theme.background
+                    };
+                    let marker = if is_sel { "> " } else { "  " };
+                    match &row.kind {
+                        MultipartFieldKind::Text { value } => ListItem::new(Line::from(vec![
+                            Span::styled(marker, Style::default().fg(theme.accent).bg(bg)),
+                            Span::styled("[TEXT] ", Style::default().fg(theme.muted).bg(bg)),
+                            Span::styled(
+                                format!("{:<16}", sanitize_terminal_inline(&row.name)),
+                                Style::default()
+                                    .fg(theme.syntax_key)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(" = ", Style::default().fg(theme.muted).bg(bg)),
+                            Span::styled(
+                                sanitize_terminal_inline(value),
+                                Style::default()
+                                    .fg(if is_sel {
+                                        theme.selection_foreground
+                                    } else {
+                                        theme.syntax_string
+                                    })
+                                    .bg(bg),
+                            ),
+                        ])),
+                        MultipartFieldKind::File { raw, path, mime } => {
+                            let (resolved, size_opt) = resolve_upload_file_info(&base_dir, path);
+                            let detected_mime = mime
+                                .as_deref()
+                                .unwrap_or_else(|| guess_mime_type(&resolved));
+                            let (status_badge, status_color) = match size_opt {
+                                Some(sz) => (format!("  ✓ {}", format_bytes(sz)), theme.success),
+                                None if path.contains("{{") => {
+                                    ("  [template]".to_string(), theme.accent)
+                                }
+                                None => ("  ✗ missing".to_string(), theme.error),
+                            };
+                            let kind_tag = if *raw { "[BIN ] " } else { "[FILE] " };
+                            ListItem::new(Line::from(vec![
+                                Span::styled(marker, Style::default().fg(theme.accent).bg(bg)),
+                                Span::styled(
+                                    kind_tag,
+                                    Style::default()
+                                        .fg(theme.warning)
+                                        .bg(bg)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    format!("{:<16}", sanitize_terminal_inline(&row.name)),
+                                    Style::default()
+                                        .fg(theme.syntax_key)
+                                        .bg(bg)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(" < ", Style::default().fg(theme.warning).bg(bg)),
+                                Span::styled(
+                                    sanitize_terminal_inline(path),
+                                    Style::default()
+                                        .fg(if is_sel {
+                                            theme.selection_foreground
+                                        } else {
+                                            theme.syntax_string
+                                        })
+                                        .bg(bg),
+                                ),
+                                Span::styled(
+                                    format!("  ({detected_mime})"),
+                                    Style::default().fg(theme.muted).bg(bg),
+                                ),
+                                Span::styled(
+                                    status_badge,
+                                    Style::default().fg(status_color).bg(bg),
+                                ),
+                            ]))
+                        }
+                    }
+                })
+                .collect();
+            frame.render_widget(List::new(items), split[1]);
+            return;
+        }
+    }
+
+    // 2. Standalone file include view (`< ./payload.json` or `<@ ./file.bin`)
+    if let Some((raw, path)) = detect_standalone_body_include(eff_block) {
+        let (resolved, size_opt) = resolve_upload_file_info(&base_dir, &path);
+        let mime = guess_mime_type(&resolved);
+        let mut lines: Vec<Line<'_>> = vec![
+            Line::from(vec![
+                Span::styled(
+                    if raw {
+                        " [RAW FILE INCLUDE <@] "
+                    } else {
+                        " [FILE INCLUDE <] "
+                    },
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Enter/f: pick another file · i/Ctrl-e: in-TUI editor · u: reset",
+                    Style::default().fg(theme.muted),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("  Path: ", Style::default().fg(theme.syntax_key)),
+                Span::styled(
+                    sanitize_terminal_inline(&path),
+                    Style::default()
+                        .fg(theme.syntax_string)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  ({mime})"), Style::default().fg(theme.muted)),
+                match size_opt {
+                    Some(sz) => Span::styled(
+                        format!("  ✓ {}", format_bytes(sz)),
+                        Style::default().fg(theme.success),
+                    ),
+                    None if path.contains("{{") => {
+                        Span::styled("  [template path]", Style::default().fg(theme.accent))
+                    }
+                    None => Span::styled("  ✗ file not found", Style::default().fg(theme.error)),
+                },
+            ]),
+        ];
+
+        // Preview small UTF-8 included files with syntax highlighting
+        if !raw
+            && size_opt.is_some_and(|sz| sz <= 64 * 1024)
+            && let Ok(contents) = std::fs::read_to_string(&resolved)
+        {
+            lines.push(Line::from(Span::styled(
+                "  ─── File Preview ───",
+                Style::default().fg(theme.muted),
+            )));
+            let syntax = detect_body_syntax(Some(mime), &contents);
+            for (idx, mut hl) in highlight_body_lines(&contents, syntax, theme)
+                .into_iter()
+                .enumerate()
+                .skip(app.req_body_scroll)
+                .take(40)
+            {
+                hl.spans.insert(
+                    0,
+                    Span::styled(
+                        format!("{:>4} | ", idx + 1),
+                        Style::default().fg(theme.muted),
+                    ),
+                );
+                lines.push(hl);
+            }
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+
+    // 3. Empty body prompt
     if eff_block.body.trim().is_empty() {
         frame.render_widget(
-            Paragraph::new(
-                "Empty request body. Press Enter or `a` to set a temporary body override.",
-            )
-            .style(Style::default().fg(theme.muted)),
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    "Empty request body.",
+                    Style::default().fg(theme.muted),
+                )),
+                Line::from(Span::styled(
+                    "Press Enter / Ctrl-e to open the in-TUI Body Editor, or `f` / Ctrl-o to attach a file.",
+                    Style::default().fg(theme.muted),
+                )),
+            ])
+            .wrap(Wrap { trim: false }),
             area,
         );
         return;
     }
-    let safe = sanitize_terminal_text(&eff_block.body);
-    let lines: Vec<Line<'_>> = safe
-        .lines()
+
+    // 4. Syntax-highlighted inline text body
+    let syntax = detect_body_syntax(eff_block.header("content-type"), &eff_block.body);
+    let mut lines: Vec<Line<'_>> = vec![Line::from(vec![
+        Span::styled(
+            format!(" [{}] ", syntax.label()),
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "Enter/Ctrl-e: in-TUI editor · f: attach file · u: reset override",
+            Style::default().fg(theme.muted),
+        ),
+    ])];
+    let highlighted = highlight_body_lines(&eff_block.body, syntax, theme);
+    for (idx, mut hl) in highlighted
+        .into_iter()
+        .enumerate()
         .skip(app.req_body_scroll)
-        .map(|l| {
-            Line::from(Span::styled(
-                l.to_string(),
-                Style::default().fg(theme.foreground),
-            ))
-        })
-        .collect();
+    {
+        hl.spans.insert(
+            0,
+            Span::styled(
+                format!("{:>4} | ", idx + 1),
+                Style::default().fg(theme.muted),
+            ),
+        );
+        lines.push(hl);
+    }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
 }
 
@@ -834,21 +1075,8 @@ fn render_source_tab(
         .get(start..end.min(raw_lines.len()))
         .unwrap_or(&[]);
 
-    let lines: Vec<Line<'_>> = snippet
-        .iter()
-        .enumerate()
-        .skip(app.req_source_scroll)
-        .map(|(offset, text)| {
-            let lnum = start + offset + 1;
-            Line::from(vec![
-                Span::styled(format!("{lnum:>4} | "), Style::default().fg(theme.muted)),
-                Span::styled(
-                    sanitize_terminal_inline(text),
-                    Style::default().fg(theme.foreground),
-                ),
-            ])
-        })
-        .collect();
+    let all_lines = highlight_http_source_lines(snippet, start + 1, theme);
+    let lines: Vec<Line<'_>> = all_lines.into_iter().skip(app.req_source_scroll).collect();
 
     frame.render_widget(Paragraph::new(lines), area);
 }

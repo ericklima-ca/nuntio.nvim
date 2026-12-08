@@ -205,12 +205,14 @@ fn check_unsupported_metadata(
         if matches!(
             key.as_str(),
             "no-cookie-jar"
+                | "cookie-jar"
                 | "assert"
                 | "prompt"
                 | "secret"
                 | "env-json-key"
                 | "env-header-key"
                 | "jq"
+                | "openapi"
         ) {
             // Validate non-empty arguments for directives requiring them
             for entry in entries {
@@ -1150,44 +1152,47 @@ pub fn resolve_request_plan(
         .map(|entry| entry.value.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // 9. Collect curl flags & cookie-jar when running with `--transport curl`
+    // 9. Collect cookie-jar (native & curl) and curl flags (`--transport curl`)
     let mut curl_flags = Vec::new();
     let mut cookie_jar = None;
-    if mode == TransportMode::Curl {
-        let disabled_cookie_jar = block.metadata.contains_key("no-cookie-jar");
+    let disabled_cookie_jar = block.metadata.contains_key("no-cookie-jar")
+        || doc
+            .shared_block()
+            .is_some_and(|s| s.metadata.contains_key("no-cookie-jar"));
 
-        for src in &assert_sources {
-            for (key, entries) in &src.metadata {
-                if let Some(raw_flag) = key.strip_prefix("curl-") {
-                    let cli_flag = format_curl_option_name(raw_flag);
-                    for entry in entries {
-                        let val = if entry.value.is_empty() {
-                            None
-                        } else {
-                            let interp_val = interp(&entry.value).map_err(|issue| {
-                                var_issue_to_error(
-                                    issue,
-                                    source_path,
-                                    Some(entry.line),
-                                    &format!("# @{key}"),
-                                )
-                            })?;
-                            Some(interp_val)
-                        };
-                        curl_flags.push(CurlFlag {
-                            flag: cli_flag.clone(),
-                            value: val,
-                        });
-                    }
-                } else if key == "cookie-jar"
-                    && !disabled_cookie_jar
-                    && let Some(entry) = entries.last()
-                    && !entry.value.is_empty()
-                {
-                    let interp_val = interp(&entry.value).map_err(|issue| {
-                        var_issue_to_error(issue, source_path, Some(entry.line), "# @cookie-jar")
-                    })?;
-                    cookie_jar = Some(resolve_rel_path(base_dir, &interp_val));
+    for src in &assert_sources {
+        for (key, entries) in &src.metadata {
+            if key == "cookie-jar"
+                && !disabled_cookie_jar
+                && let Some(entry) = entries.last()
+                && !entry.value.is_empty()
+            {
+                let interp_val = interp(&entry.value).map_err(|issue| {
+                    var_issue_to_error(issue, source_path, Some(entry.line), "# @cookie-jar")
+                })?;
+                cookie_jar = Some(resolve_rel_path(base_dir, &interp_val));
+            } else if mode == TransportMode::Curl
+                && let Some(raw_flag) = key.strip_prefix("curl-")
+            {
+                let cli_flag = format_curl_option_name(raw_flag);
+                for entry in entries {
+                    let val = if entry.value.is_empty() {
+                        None
+                    } else {
+                        let interp_val = interp(&entry.value).map_err(|issue| {
+                            var_issue_to_error(
+                                issue,
+                                source_path,
+                                Some(entry.line),
+                                &format!("# @{key}"),
+                            )
+                        })?;
+                        Some(interp_val)
+                    };
+                    curl_flags.push(CurlFlag {
+                        flag: cli_flag.clone(),
+                        value: val,
+                    });
                 }
             }
         }
