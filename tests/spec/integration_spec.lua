@@ -4,6 +4,8 @@ local Runner = require("nuntio.runner")
 local Curl = require("nuntio.transport.curl")
 local RequestId = require("nuntio.request_id")
 local RequestIndex = require("nuntio.parser.request_index")
+local RequestVars = require("nuntio.parser.request_vars")
+local Session = require("nuntio.ui.session")
 local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
 local View = require("nuntio.ui.view")
@@ -13,8 +15,38 @@ describe("End-to-End Integration with Local HTTP Server", function()
   local py_code = [[
 import http.server, socketserver, threading, time, json
 
+release_events = threading.Event()
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path in ("/events", "/events-quiet", "/events-dropped"):
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.path == "/events-quiet":
+                threading.Event().wait(5)
+                return
+            try:
+                for chunk in (b"event: update\r\ndata: fir", b"st\r\n\r\n"):
+                    self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
+                    self.wfile.flush()
+                if self.path == "/events-dropped":
+                    return  # Exit before the terminating HTTP chunk.
+                release_events.wait(5)
+                chunk = b"data: second\n\n"
+                self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n0\r\nX-Trailer: done\r\n\r\n")
+            except OSError:
+                pass
+            return
+        if self.path == "/release-events":
+            release_events.set()
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path == "/openapi.json":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -60,7 +92,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-class ReusableServer(socketserver.TCPServer):
+class ReusableServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
 server = ReusableServer(("127.0.0.1", 19877), Handler)
@@ -104,6 +136,167 @@ Accept: application/json
     assert_eq(result_resp.headers["x-server"], "nuntio-test-server")
     assert_true(result_resp.json ~= nil)
     assert_eq(result_resp.json.user_id, 99)
+  end)
+
+  local function run_event_stream(on_complete, path)
+    Session.set_active_view("body")
+    local bufnr = vim.api.nvim_get_current_buf()
+    local blocks, doc_vars = Document.parse_document({
+      "# @name event_feed",
+      "GET http://127.0.0.1:19877" .. (path or "/events"),
+      "accept: application/json, Text/Event-Stream",
+      "",
+      "### Process events",
+      "POST http://127.0.0.1:19877/session",
+      "Content-Type: text/plain",
+      "",
+      "{{event_feed.response.body.*}}",
+    })
+    Runner.run_block(blocks[1], doc_vars, bufnr, vim.uv.cwd(), nil, on_complete, blocks)
+    return { bufnr = bufnr, all_blocks = blocks, index = RequestIndex.build(blocks) }
+  end
+
+  local function assert_stream_cannot_satisfy_dependency(context)
+    local blocks = context.all_blocks
+    assert_nil(RequestVars.resolve("event_feed.response.body.*", nil, context), "partial body is unavailable")
+    local order, err = RequestVars.resolve_dependency_order(blocks[2], blocks, vim.uv.cwd(), context)
+    assert_nil(err)
+    assert_eq(#order, 1, "a fresh execution is required")
+    assert_eq(order[1], blocks[1])
+  end
+
+  local function wait_for_live_event()
+    return vim.wait(2500, function()
+      local selected = Session.get_selected()
+      if not (selected and selected.stream and selected.stream.state == "open" and Session.is_showing_response()) then
+        return false
+      end
+      local rendered = vim.api.nvim_buf_get_lines(Session.state.bufnr, 0, -1, false)
+      return vim.tbl_contains(rendered, "data: first")
+    end, 10)
+  end
+
+  it("renders SSE before curl exits and retains received events on cancellation", function()
+    local cfg = require("nuntio.config").get()
+    local previous_timeout = cfg.timeout
+    cfg.timeout = 500
+    local done, successful, response
+    local context = run_event_stream(function(ok, resp)
+      done, successful, response = true, ok, resp
+    end)
+    local saw_event = wait_for_live_event()
+    local live = Session.get_selected()
+    local still_open = not vim.wait(600, function() return done end, 10)
+    require("nuntio").cancel()
+    local cancelled = vim.wait(2500, function() return done end, 10)
+    cfg.timeout = previous_timeout
+
+    assert_true(saw_event, "first event rendered while curl was running")
+    assert_true(still_open, "stream stayed open past the normal request timeout")
+    assert_true(cancelled, "cancelling completed the request")
+    assert_eq(successful, false)
+    assert_eq(response.id, live.id)
+    assert_eq(response.stream.state, "cancelled")
+    assert_eq(response.raw_body, "event: update\r\ndata: first\r\n\r\n")
+    assert_eq(Store.get_by_id(live.id), response)
+    assert_stream_cannot_satisfy_dependency(context)
+  end)
+
+  it("shows a quiet SSE response as open before receiving any events", function()
+    local done, response
+    run_event_stream(function(_, resp)
+      done, response = true, resp
+    end, "/events-quiet")
+
+    local open = vim.wait(2500, function()
+      local selected = Session.get_selected()
+      return selected and selected.stream and selected.stream.state == "open" and Session.is_showing_response()
+    end, 10)
+    local live = Session.get_selected()
+    local visible = open and vim.api.nvim_buf_get_lines(Session.state.bufnr, 0, 1, false)[1]
+    local ended_early = done
+    require("nuntio").cancel()
+    local cancelled = vim.wait(2500, function() return done end, 10)
+
+    assert_true(open, "response panel opened without a body chunk")
+    assert_nil(ended_early, "request was still running")
+    assert_eq(live.status, 200)
+    assert_eq(live.body, "")
+    assert_eq(visible, "Waiting for events…")
+    assert_true(cancelled)
+    assert_eq(response.id, live.id)
+    assert_eq(response.stream.state, "cancelled")
+  end)
+
+  it("keeps disconnected streams in history without satisfying dependencies", function()
+    local done, successful, response
+    local context = run_event_stream(function(ok, resp)
+      done, successful, response = true, ok, resp
+    end, "/events-dropped")
+
+    assert_true(vim.wait(2500, function() return done end, 10))
+    assert_eq(successful, false)
+    assert_eq(response.stream.state, "error")
+    assert_eq(response.raw_body, "event: update\r\ndata: first\r\n\r\n")
+    assert_eq(Store.get_by_id(response.id), response)
+    assert_stream_cannot_satisfy_dependency(context)
+  end)
+
+  it("keeps one response with the full SSE body and curl stats after the stream ends", function()
+    local done, response
+    local context = run_event_stream(function(ok, resp)
+      if ok then response = resp end
+      done = true
+    end)
+    local saw_event = wait_for_live_event()
+    local live = Session.get_selected()
+    local stored_early = live and Store.get_by_id(live.id)
+    vim.system({ "curl", "-sS", "http://127.0.0.1:19877/release-events" }):wait(2500)
+
+    assert_true(saw_event, "first event rendered before releasing the second event")
+    assert_nil(stored_early, "live updates do not create history entries")
+    assert_true(vim.wait(2500, function() return done end, 10))
+    assert_eq(response.id, live.id)
+    assert_eq(response.status, 200, "trailers do not replace the response head")
+    assert_eq(response.stream.state, "closed")
+    assert_eq(response.raw_body, "event: update\r\ndata: first\r\n\r\ndata: second\n\n")
+    assert_eq(response.stats.http_code, 200)
+    assert_eq(response.stats.size_download, #response.raw_body)
+    assert_true(not response.verbose:find("NUNTIO_CURL_STATS", 1, true))
+    assert_eq(RequestVars.resolve("event_feed.response.body.*", nil, context), response.raw_body)
+  end)
+
+  it("retains the latest SSE bytes when the capture limit is reached", function()
+    local response_cfg = require("nuntio.config").get().ui.response
+    local previous_max_size = response_cfg.max_size
+    local last_event = "data: second\n\n"
+    response_cfg.max_size = #last_event
+    local done, response
+    run_event_stream(function(_, resp)
+      done, response = true, resp
+    end)
+    local completed = vim.wait(2500, function() return done end, 10)
+    response_cfg.max_size = previous_max_size
+
+    assert_true(completed)
+    assert_eq(response.raw_body, last_event)
+    assert_eq(response.stream.bytes, #"event: update\r\ndata: first\r\n\r\n" + #last_event)
+  end)
+
+  it("handles ordinary JSON replies to an SSE request as complete responses", function()
+    local blocks, doc_vars = Document.parse_document({
+      "GET http://127.0.0.1:19877/user",
+      "Accept: text/event-stream",
+    })
+    local done, response
+    Runner.run_block(blocks[1], doc_vars, 0, vim.uv.cwd(), nil, function(_, resp)
+      done, response = true, resp
+    end)
+
+    assert_true(vim.wait(2500, function() return done end, 10))
+    assert_nil(response.stream)
+    assert_eq(response.json.user_id, 99)
+    assert_eq(response.stats.http_code, 200)
   end)
 
   it("does not resolve named responses from another document", function()

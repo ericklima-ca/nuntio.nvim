@@ -219,6 +219,20 @@ end
 ---@return NuntioPreparedBody
 local function prepare_body(resp, active_filter, max_size)
   local raw_body = resp.body or ""
+  if resp.stream and active_filter == "" then
+    local lines = Utils.split_lines(raw_body)
+    if raw_body == "" then
+      lines = { resp.stream.state == "open" and "Waiting for events…" or "No events received." }
+    end
+    return {
+      lines = lines,
+      filetype = "text",
+      is_binary = false,
+      is_empty = raw_body == "",
+      is_filtered = false,
+      label = "EVENT STREAM",
+    }
+  end
   local is_bin, bin_ct = Format.is_binary(raw_body, resp.headers)
 
   if is_bin then
@@ -1342,6 +1356,19 @@ function M.refresh_chrome(notice)
   local resp = Session.get_selected()
   if not resp then return end
 
+  if resp.stream then
+    local stream_status = ({
+      open = "Streaming events",
+      closed = "Event stream ended",
+      cancelled = "Event stream cancelled",
+      error = "Event stream interrupted",
+    })[resp.stream.state]
+    if resp.stream.bytes > #(resp.raw_body or "") then
+      stream_status = stream_status .. " · showing latest " .. Format.format_bytes(#(resp.raw_body or ""))
+    end
+    notice = notice and (stream_status .. " · " .. notice) or stream_status
+  end
+
   local win = Session.state.winid
   local buf = Session.state.bufnr
   local cfg = Config.get()
@@ -1404,7 +1431,8 @@ local function render_view(resp, force)
 
   local view_id = resolve_effective_view(resp, Session.get_active_view())
   local active_filter = Session.get_filter(resp) or ""
-  local render_sig = string.format("%s|%s|%s|%d", tostring(resp.id), view_id, active_filter, #(resp.body or ""))
+  local stream_sig = resp.stream and (resp.stream.state .. "|" .. resp.stream.bytes) or ""
+  local render_sig = string.format("%s|%s|%s|%d|%s", tostring(resp.id), view_id, active_filter, #(resp.body or ""), stream_sig)
 
   if not force and Session.state.last_render_sig == render_sig and Session.state.displayed_id == resp.id then
     M.refresh_chrome()
@@ -1679,6 +1707,30 @@ function M.on_response_received(response)
     else
       notify_document_markers()
     end
+  end
+end
+
+--- Refresh a live response only while it remains selected and visible.
+---@param response NuntioStoredResponse
+function M.on_stream_updated(response)
+  if Session.state.selected_id ~= response.id then return end
+  Session.select(response)
+  if not Session.is_showing_response() then return end
+
+  local win = Session.state.winid
+  local view = resolve_effective_view(response, Session.get_active_view())
+  local previous
+  if view == "body" or view == "headers_body" then
+    previous = vim.api.nvim_win_call(win, function()
+      return { scroll = vim.fn.winsaveview(), at_end = vim.fn.line("w$") >= vim.fn.line("$") }
+    end)
+  end
+
+  render_view(response, true)
+  if previous and previous.at_end then
+    vim.api.nvim_win_set_cursor(win, { vim.api.nvim_buf_line_count(Session.state.bufnr), 0 })
+  elseif previous then
+    vim.api.nvim_win_call(win, function() vim.fn.winrestview(previous.scroll) end)
   end
 end
 

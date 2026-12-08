@@ -1,4 +1,5 @@
 local Config = require("nuntio.config")
+local EventStream = require("nuntio.transport.event_stream")
 local Utils = require("nuntio.utils")
 
 local M = {}
@@ -7,6 +8,13 @@ local M = {}
 ---@type table<integer, vim.SystemObj>
 M.active_jobs = {}
 local job_counter = 0
+local cancelled_jobs = {}
+local STREAM_STATS_PREFIX = "NUNTIO_CURL_STATS "
+local STREAM_UPDATE_INTERVAL = 40
+
+---@class NuntioEventStream
+---@field state "open"|"closed"|"cancelled"|"error"
+---@field bytes integer Total response body bytes received
 
 ---@class NuntioRawResponse
 ---@field status number
@@ -20,6 +28,7 @@ local job_counter = 0
 ---@field verbose string
 ---@field duration_ms number
 ---@field temp_files string[]
+---@field stream? NuntioEventStream
 
 --- Get path for cookie jar
 ---@param custom_path? string
@@ -77,8 +86,7 @@ local function parse_raw_headers(raw_headers)
     return status, status_text, headers, http_version
   end
 
-  -- In redirect chains, curl appends multiple HTTP response header blocks separated by empty lines
-  -- We take the last non-empty block
+  -- A header dump can contain interim responses, redirects, and trailers.
   local blocks = {}
   local current_block = {}
 
@@ -98,6 +106,12 @@ local function parse_raw_headers(raw_headers)
   end
 
   local last_block = blocks[#blocks] or {}
+  for i = #blocks, 1, -1 do
+    if blocks[i][1]:match("^HTTP/") then
+      last_block = blocks[i]
+      break
+    end
+  end
 
   for i, line in ipairs(last_block) do
     if i == 1 and line:match("^HTTP/") then
@@ -125,8 +139,9 @@ M.parse_raw_headers = parse_raw_headers
 ---@param headers_file string
 ---@param body_file? string
 ---@param resp_body_file? string
+---@param stream_output? boolean Send the unbuffered body to stdout and stats to stderr
 ---@return string[] argv
-function M.build_args(request, headers_file, body_file, resp_body_file)
+function M.build_args(request, headers_file, body_file, resp_body_file, stream_output)
   local cfg = Config.get()
   local args = { cfg.curl_path or "curl", "-s", "-S" }
 
@@ -138,11 +153,15 @@ function M.build_args(request, headers_file, body_file, resp_body_file)
   if resp_body_file then
     table.insert(args, "-o")
     table.insert(args, resp_body_file)
+  elseif stream_output then
+    table.insert(args, "--no-buffer")
+    table.insert(args, "-o")
+    table.insert(args, "-")
   end
 
   -- 3. Stats output in JSON format
   table.insert(args, "-w")
-  table.insert(args, "%{json}")
+  table.insert(args, stream_output and ("%{stderr}\\n" .. STREAM_STATS_PREFIX .. "%{json}") or "%{json}")
 
   -- 4. Verbose trace to stderr
   table.insert(args, "-v")
@@ -282,14 +301,17 @@ end
 --- Execute a resolved request asynchronously
 ---@param request NuntioResolvedRequest
 ---@param on_complete fun(res: NuntioRawResponse|nil, err: string|nil)
+---@param on_stream? fun(res: NuntioRawResponse) Receives updates for an SSE response
 ---@return integer job_id
-function M.execute(request, on_complete)
+function M.execute(request, on_complete, on_stream)
   local cfg = Config.get()
+  local stream_output = on_stream ~= nil and EventStream.requested(request.headers)
+  local timeout = request.timeout or cfg.timeout or 60000
   local temp_dir = vim.fn.tempname()
   vim.fn.mkdir(temp_dir, "p")
 
   local headers_file = vim.fs.joinpath(temp_dir, "headers.txt")
-  local resp_body_file = vim.fs.joinpath(temp_dir, "response.bin")
+  local resp_body_file = not stream_output and vim.fs.joinpath(temp_dir, "response.bin") or nil
   local body_file = nil
   local temp_files = { headers_file, resp_body_file }
 
@@ -310,42 +332,131 @@ function M.execute(request, on_complete)
     table.insert(temp_files, body_file)
   end
 
-  local args = M.build_args(request, headers_file, body_file, resp_body_file)
+  local args = M.build_args(request, headers_file, body_file, resp_body_file, stream_output)
 
   local start_time = vim.uv.hrtime()
   job_counter = job_counter + 1
   local current_id = job_counter
 
-  local job = vim.system(args, {
-    text = false, -- Capture binary safely
-    timeout = request.timeout or cfg.timeout or 60000,
-  }, function(completed)
+  local function read_head()
+    local raw_headers = Utils.read_file(headers_file) or ""
+    local status, status_text, headers, http_version = parse_raw_headers(raw_headers)
+    return {
+      status = status,
+      status_text = status_text,
+      headers = headers,
+      http_version = http_version,
+      raw_headers = raw_headers,
+    }
+  end
+
+  local function stream_established(head)
+    return head.raw_headers:match("\r?\n\r?\n$") ~= nil and EventStream.is_response(head.status, head.headers)
+  end
+
+  local system_opts = { text = false, timeout = timeout }
+  local capture, update_stream, update_timer, deadline_timer
+  local finished, timed_out = false, false
+
+  if stream_output then
+    local response_cfg = (cfg.ui and cfg.ui.response) or {}
+    capture = EventStream.new(math.max(1, response_cfg.max_size or 1048576))
+    system_opts.timeout = nil
+    local response_head
+    local received_body = false
+
+    update_stream = function()
+      update_timer = nil
+      if finished or cancelled_jobs[current_id] then return end
+      if not response_head then
+        local head = read_head()
+        if not stream_established(head) then
+          -- Redirect or proxy headers may arrive before the final response head.
+          if not received_body or head.status < 200 then
+            update_timer = vim.defer_fn(update_stream, STREAM_UPDATE_INTERVAL)
+          end
+          return
+        end
+        response_head = head
+      end
+
+      local body, bytes = capture.read(true)
+      on_stream(vim.tbl_extend("force", response_head, {
+        body = body,
+        cookies = {},
+        stream = { state = "open", bytes = bytes },
+        stats = { size_download = bytes },
+        verbose = "",
+        duration_ms = (vim.uv.hrtime() - start_time) / 1e6,
+        temp_files = temp_files,
+      }))
+    end
+
+    system_opts.stdout = function(_, chunk)
+      if not chunk then return end
+      received_body = true
+      capture.push(chunk)
+      if response_head and not update_timer then
+        -- Batch redraws when multiple chunks arrive close together.
+        update_timer = vim.defer_fn(update_stream, STREAM_UPDATE_INTERVAL)
+      end
+    end
+  end
+
+  local job = vim.system(args, system_opts, function(completed)
+    finished = true
+    if update_timer then update_timer:close() end
+    if deadline_timer then deadline_timer:close() end
+    local cancelled = cancelled_jobs[current_id]
+    cancelled_jobs[current_id] = nil
     M.active_jobs[current_id] = nil
     local duration_ms = (vim.uv.hrtime() - start_time) / 1e6
 
     vim.schedule(function()
-      local raw_headers = Utils.read_file(headers_file) or ""
-      local status, status_text, headers, http_version = parse_raw_headers(raw_headers)
-      local cookies = parse_cookie_file(get_cookie_jar_path())
-
-      local body = Utils.read_file(resp_body_file) or ""
+      local res = read_head()
       local raw_stdout = completed.stdout or ""
       local raw_stderr = completed.stderr or ""
-      local verbose = raw_stderr
 
-      local stats = {}
+      res.cookies = parse_cookie_file(get_cookie_jar_path())
+      res.duration_ms = duration_ms
+      res.temp_files = temp_files
+      if stream_output then
+        local trace, stats_json = raw_stderr:match("^(.*)\n" .. STREAM_STATS_PREFIX .. "([^\n]*)$")
+        if trace then raw_stderr, raw_stdout = trace, stats_json end
+      end
+      res.verbose = raw_stderr
+
+      res.stats = {}
       if raw_stdout ~= "" then
         local ok, parsed = pcall(vim.json.decode, raw_stdout)
         if ok and type(parsed) == "table" then
-          stats = parsed
-          if status == 0 and parsed.http_code then
-            status = tonumber(parsed.http_code) or 0
+          res.stats = parsed
+          if res.status == 0 and parsed.http_code then
+            res.status = tonumber(parsed.http_code) or 0
           end
-          if not http_version and parsed.http_version and parsed.http_version ~= "" and tostring(parsed.http_version) ~= "0" then
+          if not res.http_version and parsed.http_version and parsed.http_version ~= "" and tostring(parsed.http_version) ~= "0" then
             local hv = tostring(parsed.http_version)
-            http_version = hv:match("^HTTP/") and hv or ("HTTP/" .. hv)
+            res.http_version = hv:match("^HTTP/") and hv or ("HTTP/" .. hv)
           end
         end
+      end
+
+      if capture then
+        local is_event_stream = EventStream.is_response(res.status, res.headers)
+        local body, bytes = capture.read(is_event_stream)
+        res.body = body
+        if is_event_stream then
+          local state = "closed"
+          if cancelled then
+            state = "cancelled"
+          elseif completed.code ~= 0 or (completed.signal or 0) ~= 0 then
+            state = "error"
+          end
+          res.stream = { state = state, bytes = bytes }
+          res.stats.size_download = res.stats.size_download or bytes
+        end
+      else
+        res.body = Utils.read_file(resp_body_file) or ""
       end
 
       -- Clean up temp files
@@ -354,36 +465,36 @@ function M.execute(request, on_complete)
       end
       pcall(vim.fn.delete, temp_dir, "rf")
 
-      if completed.code ~= 0 and status == 0 then
-        local err_msg = completed.stderr or string.format("curl exited with code %d", completed.code)
+      if completed.code ~= 0 and res.status == 0 then
+        local err_msg = raw_stderr ~= "" and raw_stderr or string.format("curl exited with code %d", completed.code)
         -- vim.system signals its own timeout with exit code 124
-        if completed.code == 124 then
-          err_msg = string.format("request timed out after %dms", request.timeout or cfg.timeout or 60000)
+        if completed.code == 124 or timed_out then
+          err_msg = string.format("request timed out after %dms", timeout)
         end
         on_complete(nil, err_msg)
         return
       end
-
-      ---@type NuntioRawResponse
-      local res = {
-        status = status,
-        status_text = status_text,
-        http_version = http_version,
-        raw_headers = raw_headers,
-        headers = headers,
-        cookies = cookies,
-        body = body,
-        stats = stats,
-        verbose = verbose,
-        duration_ms = duration_ms,
-        temp_files = temp_files,
-      }
 
       on_complete(res, nil)
     end)
   end)
 
   M.active_jobs[current_id] = job
+  if update_stream then
+    -- Open quiet streams as soon as curl writes their headers, before any body arrives.
+    update_timer = vim.defer_fn(update_stream, STREAM_UPDATE_INTERVAL)
+  end
+  if stream_output and timeout > 0 then
+    deadline_timer = vim.defer_fn(function()
+      deadline_timer = nil
+      if not M.active_jobs[current_id] then return end
+      local head = read_head()
+      -- The default deadline still covers failures to establish an SSE response.
+      if not request.timeout and stream_established(head) then return end
+      timed_out = true
+      pcall(function() job:kill("sigterm") end)
+    end, timeout)
+  end
   return current_id
 end
 
@@ -392,6 +503,7 @@ end
 function M.cancel(id)
   local job = M.active_jobs[id]
   if job then
+    cancelled_jobs[id] = true
     pcall(function() job:kill("sigterm") end)
     M.active_jobs[id] = nil
   end
@@ -399,9 +511,8 @@ end
 
 --- Cancel all active jobs
 function M.cancel_all()
-  for id, job in pairs(M.active_jobs) do
-    pcall(function() job:kill("sigterm") end)
-    M.active_jobs[id] = nil
+  for id in pairs(M.active_jobs) do
+    M.cancel(id)
   end
 end
 

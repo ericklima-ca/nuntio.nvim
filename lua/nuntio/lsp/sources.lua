@@ -201,6 +201,7 @@ M.mime_types = {
   { name = "multipart/form-data", doc = "Multipart binary/text file upload with boundaries" },
   { name = "application/xml", doc = "Extensible Markup Language (*RFC 7303*)" },
   { name = "text/plain", doc = "Raw plain text without formatting" },
+  { name = "text/event-stream", doc = "Server-Sent Events (SSE)" },
   { name = "text/html", doc = "HyperText Markup Language" },
   { name = "application/octet-stream", doc = "Arbitrary binary data (*RFC 2046*)" },
   { name = "application/graphql-response+json", doc = "GraphQL specification compliant JSON response" },

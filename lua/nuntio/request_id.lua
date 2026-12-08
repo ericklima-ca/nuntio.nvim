@@ -231,8 +231,8 @@ function M.same_semantic_identity(target, previous)
     and ((target.explicit_name or "") ~= "" or (target.heading or "") == (previous.heading or ""))
 end
 
---- Resolve only executions of the exact current declaration. Repeated executions
---- share this identity and intentionally return the newest response.
+--- Resolve the newest eligible execution of the exact current declaration.
+--- Interrupted streams remain in history but cannot supply request dependencies.
 ---@param target NuntioRequestRef
 ---@param history NuntioStoredResponse[]
 ---@return NuntioStoredResponse|nil resp
@@ -241,7 +241,9 @@ function M.match_semantic_history(target, history)
   local matches = {}
   for i = #(history or {}), 1, -1 do
     local response = history[i]
-    if response.request_ref and M.same_semantic_identity(target, response.request_ref) then
+    if (not response.stream or response.stream.state == "closed")
+      and response.request_ref and M.same_semantic_identity(target, response.request_ref)
+    then
       table.insert(matches, response)
     end
   end

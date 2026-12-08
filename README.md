@@ -36,6 +36,7 @@ Powered by native `curl`, `tree-sitter-http`, and Neovim's async system API.
   - Real-time diagnostics (duplicate request names, undefined or ambiguous request references, repeated singleton headers, JSON bodies without `Content-Type`, missing body files, undefined variables, empty URLs, malformed assertions, and load directives), with quick fixes to add `Content-Type: application/json` or remove a duplicate header.
   - Document symbols, request-name definitions/rename actions, and LSP document formatting (`gq` / `:Nuntio format`).
 - **Response Assertions (`# @assert`)**: Declarative API checks on status, headers, JSONPath body fields, and latency. HTTP status classes and assertion outcomes are visually distinct.
+- **Server-Sent Events (SSE)**: Watch `text/event-stream` responses arrive in the response pane and keep the captured events when you cancel.
 - **Load Testing (`:Nuntio load`)**: Concurrent request execution, CSV/JSON data feeders (`# @data`), per-iteration variables (`{{$iteration}}`, `{{$vu}}`), and multi-step virtual-user scenarios (`# @scenario`, `# @load-mix`).
 - **Live Response Filter (`gF` / `:Nuntio filter`)**: Filter JSON responses interactively with JQ or JSONPath, with response-aware path completion and value previews. Filters are scoped per response and never leak across history entries.
 - **Multi-Scope Fuzzy Request Picker (`:Nuntio find`)**: Search requests across the current buffer or workspace (`**/*.http`) via Telescope, Snacks.picker, FZF-Lua, `vim.ui.select`, or the built-in dual-pane floating picker.
@@ -559,6 +560,18 @@ Operators: `==`, `!=`, `>`, `<`, `>=`, `<=`, `contains`, `!contains`, `matches` 
 - Assertions run on the original response before `# @jq` transforms it.
 
 ---
+
+## Server-Sent Events
+
+Run the request as usual with `Accept: text/event-stream`.
+For a ready-to-run request against Wikimedia's public stream, open [examples/sse.http](examples/sse.http).
+
+```http
+GET {{baseUrl}}/events
+Accept: text/event-stream
+```
+
+The response pane shows the SSE fields as they arrive. Once the server responds with `Content-Type: text/event-stream`, the stream stays open until the server closes it or you run `:Nuntio cancel`. The captured body is saved in response history. Long streams retain the latest `ui.response.max_size` bytes.
 
 ## Load Testing
 
