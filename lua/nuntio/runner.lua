@@ -252,6 +252,39 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
   -- Mark execution started (clears prior dismissal only when user starts a new run)
   Session.on_request_started()
 
+  local live_response
+  local request_snapshot = {
+    method = resolved.method,
+    url = resolved.url,
+    headers = vim.deepcopy(resolved.headers or {}),
+    body = resolved.body or "",
+  }
+
+  local function build_response(raw_res)
+    return {
+      id = live_response and live_response.id or Store.next_id(),
+      name = resolved.name,
+      method = resolved.method,
+      url = resolved.url,
+      status = raw_res.status,
+      status_text = raw_res.status_text,
+      http_version = raw_res.http_version,
+      headers = raw_res.headers,
+      raw_headers = raw_res.raw_headers,
+      cookies = raw_res.cookies or {},
+      body = raw_res.body,
+      raw_body = raw_res.body,
+      time = raw_res.duration_ms,
+      stats = raw_res.stats,
+      verbose = raw_res.verbose,
+      stream = raw_res.stream,
+      timestamp = os.time(),
+      env = Env.get_current_env(bufnr),
+      request_ref = request_ref,
+      request_snapshot = request_snapshot,
+    }
+  end
+
   Curl.execute(resolved, function(raw_res, err)
     Session.on_request_finished()
 
@@ -271,36 +304,9 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       end
     end
 
-    local request_snapshot = {
-      method = resolved.method,
-      url = resolved.url,
-      headers = vim.deepcopy(resolved.headers or {}),
-      body = resolved.body or "",
-    }
-
     ---@type NuntioStoredResponse
-    local stored = {
-      id = Store.next_id(),
-      name = resolved.name,
-      method = resolved.method,
-      url = resolved.url,
-      status = raw_res.status,
-      status_text = raw_res.status_text,
-      http_version = raw_res.http_version,
-      headers = raw_res.headers,
-      raw_headers = raw_res.raw_headers,
-      cookies = raw_res.cookies,
-      body = raw_res.body,
-      raw_body = raw_res.body,
-      json = decoded_json,
-      time = raw_res.duration_ms,
-      stats = raw_res.stats,
-      verbose = raw_res.verbose,
-      timestamp = os.time(),
-      env = Env.get_current_env(bufnr),
-      request_ref = request_ref,
-      request_snapshot = request_snapshot,
-    }
+    local stored = build_response(raw_res)
+    stored.json = decoded_json
 
     -- Record chain metadata if this execution was part of an auto-run chain
     if chain_ctx then
@@ -411,22 +417,37 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       end
     end
 
-    -- Run metadata post-processors (@assert, @jq, @env-json-key, redirect >>)
-    Processors.process(resolved, stored)
-
-    -- Update inlay with status, duration & assertion summary
-    Inlay.set_done(bufnr, status_line, raw_res.status, raw_res.duration_ms, stored.assertions)
+    local interrupted = stored.stream and stored.stream.state ~= "closed"
+    if interrupted then
+      local message = stored.stream.state == "cancelled" and "Event stream cancelled" or "Event stream interrupted"
+      Inlay.set_error(bufnr, status_line, message)
+    else
+      Processors.process(resolved, stored)
+      Inlay.set_done(bufnr, status_line, raw_res.status, raw_res.duration_ms, stored.assertions)
+    end
 
     -- Save in store
     Store.add_response(stored, request_snapshot)
     Session.prune_filters()
 
     -- Hand off response to UI controller (respects auto_open, focus_on_run, and dismissal)
-    View.on_response_received(stored)
+    if live_response then
+      View.on_stream_updated(stored)
+    else
+      View.on_response_received(stored)
+    end
 
     if on_complete then
-      on_complete(true, stored)
+      on_complete(not interrupted, stored)
     end
+  end, function(raw_res)
+    local response = build_response(raw_res)
+    if live_response then
+      View.on_stream_updated(response)
+    else
+      View.on_response_received(response)
+    end
+    live_response = response
   end)
 end
 

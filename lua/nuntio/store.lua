@@ -20,6 +20,7 @@ local M = {}
 ---@field time number Total time in ms
 ---@field stats? table Timing statistics
 ---@field verbose? string Curl verbose output
+---@field stream? NuntioEventStream Status and received byte count for an SSE response
 ---@field timestamp number Unix timestamp
 ---@field env? string Active environment at execution time
 ---@field assertions? NuntioAssertionSummary Results of `# @assert` checks
