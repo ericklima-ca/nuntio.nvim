@@ -1,0 +1,14 @@
+README.md
+  h_e33e178e7fff6d 653,655,657-660,664-666,670-672,724,726,734-737,751,756,759-760,764,773-775,778
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "6017110c01cefdf6331233bacbaa8a087b14d179",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
