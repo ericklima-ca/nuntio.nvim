@@ -35,3 +35,46 @@ jobs:
 
       - name: Run Test Suite
         run: nvim --clean -u NONE -l tests/run_tests.lua
+
+  cli:
+    name: Rust CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest, windows-latest ]
+
+    env:
+      CARGO_TERM_COLOR: always
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Run Rust Tests
+        run: cargo test --manifest-path cli/Cargo.toml --locked
+
+      - name: Build Release Binary
+        run: cargo build --manifest-path cli/Cargo.toml --release --locked
+
+      - name: Setup Neovim for Native Backend Integration (Linux)
+        if: runner.os == 'Linux'
+        uses: rhysd/action-setup-vim@v1
+        with:
+          neovim: true
+          version: stable
+
+      - name: Run Neovim Test Suite with Native Binary (Linux)
+        if: runner.os == 'Linux'
+        env:
+          NUNTIO_NATIVE_BIN: ${{ github.workspace }}/cli/target/release/nuntio
+        run: nvim --clean -u NONE -l tests/run_tests.lua

@@ -42,6 +42,7 @@ Powered by native `curl`, `tree-sitter-http`, and Neovim's async system API.
 - **Multi-Scope Fuzzy Request Picker (`:Nuntio find`)**: Search requests across the current buffer or workspace (`**/*.http`) via Telescope, Snacks.picker, FZF-Lua, `vim.ui.select`, or the built-in dual-pane floating picker.
 - **Request Chaining & Multi-Tier Environments**: Automatic prerequisite resolution (`{{auth.response.body.$.token}}`, `# @env-json-key`) and directory-hierarchy merging of `http-client.env.json`, `http-client.private.env.json`, `.env*`, and OS variables.
 - **cURL Interoperability**: Bidirectional `:Nuntio curl` and `:Nuntio from_curl`.
+- **Optional Standalone CLI & Native Transport (`cli/`)**: Run `.http` / `.rest` files directly from your shell or CI with `nuntio list` / `nuntio run` (native Reqwest/Tokio client, JSON and live SSE JSONL output, `--transport curl` compatibility), and optionally use it as Neovim's HTTP transport via `transport = "native"`.
 
 ---
 
@@ -111,6 +112,8 @@ require("nuntio").setup({
   -- Execution & environments
   default_env = "dev",
   environment_scope = "b",        -- "b" (per-buffer) or "g" (global)
+  transport = "curl",             -- "curl" (default) or "native" (standalone `nuntio` binary)
+  native_path = "nuntio",         -- Path to standalone `nuntio` binary when transport = "native"
   curl_path = "curl",
   timeout = 60000,                -- Request timeout in milliseconds
   additional_curl_args = {},
@@ -594,12 +597,88 @@ GET {{baseUrl}}/products/{{data.sku}}?store={{data.store}}&i={{$iteration}}
 
 ---
 
-## Testing
+## Standalone CLI (`nuntio`) & Native Transport
 
-Run the automated test suite locally:
+The repository includes an optional standalone Rust CLI under [cli/](cli/) that executes the same `.http` and `.rest` files and environment hierarchy from your terminal or CI, and can also power Neovim's `transport = "native"` backend.
+
+### Build / Install
 
 ```bash
-nvim --clean -u NONE -l tests/run_tests.lua
+# Install `nuntio` to ~/.cargo/bin
+cargo install --path cli
+
+# Or build a release binary at cli/target/release/nuntio
+cargo build --manifest-path cli/Cargo.toml --release --locked
+```
+
+### Usage
+
+```bash
+# List runnable requests with 1-based index, line number, method, and name/heading
+nuntio list examples/demo.http
+
+# Run a single-request file directly
+nuntio run requests.http
+
+# Select by positional name/heading, 1-based index, `#N`, or `<file>:<line>`
+nuntio run examples/demo.http create_session
+nuntio run examples/demo.http 4
+nuntio run examples/demo.http '#4'
+nuntio run examples/demo.http:64
+
+# Explicit selector flags for scripts/CI (--name, --index, --line are mutually exclusive)
+nuntio run examples/demo.http --name create_session --env dev \
+  --output json --timeout 10s --fail-on-http-error
+
+# Stream live SSE responses as JSON Lines (`headers`, base64 `chunk`, `end`)
+nuntio run examples/sse.http --output jsonl
+
+# Use `--transport curl` when a request needs `# @curl-*` directives
+nuntio run examples/demo.http 19 --transport curl --output json
+```
+
+| Flag (`nuntio run`) | Default | Description |
+| --- | --- | --- |
+| `<file> [target]` | — | `.http`/`.rest` file (or `<file>:<line>`) and optional positional name, heading, `N`, or `#N`. |
+| `--name <name>` | — | Exact, case-sensitive `# @name` or unique `### Heading` alias. |
+| `--index <N>` | — | 1-based runnable request index (as shown by `nuntio list`). |
+| `--line <N>` | — | 1-based line number inside the request block (equivalent to `<file>:<line>`). |
+| `--env <profile>` | `dev` | Environment profile discovered starting from the request file's directory. |
+| `--output body\|json\|jsonl` | `body` | Raw response bytes (no trailing newline), version 1 JSON object, or version 1 JSON Lines stream. |
+| `--transport native\|curl` | `native` | Native Reqwest client (`native`) or external `curl` compatibility mode (`curl`). |
+| `--timeout <duration>` | `60s` | Total request deadline (`500ms`, `10s`, `2m`, `1h`). Default deadline covers SSE establishment only; explicit `--timeout` bounds the full stream. |
+| `--fail-on-http-error` | off | Exit `4` on HTTP 4xx/5xx after writing the response to stdout. |
+
+**Exit codes**: `0` completed (including 4xx/5xx unless `--fail-on-http-error`), `2` invalid arguments / unreadable inputs / selection error / unresolved variable / unsupported feature (zero outbound requests), `3` transport/TLS/timeout/incomplete transfer, `4` HTTP 4xx/5xx with `--fail-on-http-error`, `5` output write error, `130` cancelled (`Ctrl-C` / `SIGTERM`).
+
+### Choosing `curl` vs `native` in Neovim
+
+- **`curl` (default in Neovim)**: Zero extra installation; supports `# @curl-*`, persistent cookie jars, simplified multipart, HTTP/3, and `:Nuntio load`.
+- **`native` (opt-in in Neovim)**: Uses `nuntio transport --stdio` for the exact same Reqwest HTTP/TLS/SSE engine as `nuntio run` and CI while preserving Neovim's unsaved buffers, variable resolution, assertions, chaining, and response UI.
+
+```lua
+require("nuntio").setup({
+  transport = "native",     -- "curl" (default) or "native"
+  native_path = "nuntio",   -- executable name on $PATH or explicit binary path
+})
+```
+
+Run `:checkhealth nuntio` to inspect the active transport and available binaries. Incompatible `# @curl-*` directives fail before sending under `native` and identify the curl option — Nuntio never silently falls back between transports.
+
+---
+
+## Testing
+
+Run the automated test suites locally:
+
+```bash
+# Rust CLI lints, unit/integration tests, and release build
+cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --manifest-path cli/Cargo.toml --locked
+cargo build --manifest-path cli/Cargo.toml --release --locked
+
+# Neovim test suite (pass NUNTIO_NATIVE_BIN to also run live native backend integration tests)
+NUNTIO_NATIVE_BIN="$PWD/cli/target/release/nuntio" nvim --clean -u NONE -l tests/run_tests.lua
 ```
 
 ---

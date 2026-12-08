@@ -333,7 +333,7 @@ function M.cancel()
   if require("nuntio.load").cancel() then
     return
   end
-  require("nuntio.transport.curl").cancel_all()
+  require("nuntio.transport").cancel_all()
   vim.notify("Nuntio: cancelled in-flight requests.", vim.log.levels.INFO)
 end
 

@@ -22,6 +22,7 @@ CONTENTS                                                     *nuntio-contents*
   17. OpenAPI Integration ................................... |nuntio-openapi|
   18. Interactive JSON Explorer ............................. |nuntio-json-explorer|
   19. Automatic Assertion Generation ........................ |nuntio-generate-tests|
+  20. Standalone CLI & Native Transport ..................... |nuntio-native|
 
 ==============================================================================
 1. OVERVIEW                                                  *nuntio-overview*
@@ -40,6 +41,8 @@ the `"minimal"` preset. Explicit user options always override preset defaults.
       default_env = "dev",
       environment_scope = "b",        -- "b" (per-buffer) or "g" (global)
       auto_run_dependencies = true,
+      transport = "curl",             -- "curl" (default) or "native"
+      native_path = "nuntio",         -- Path to standalone nuntio binary
       curl_path = "curl",
       timeout = 60000,
       ui = {
@@ -534,7 +537,8 @@ to execute directly.
 ==============================================================================
 14. HEALTH CHECK                                              *nuntio-health*
 
-Run `:checkhealth nuntio` to verify Neovim version, curl, jq, Tree-sitter
+Run `:checkhealth nuntio` to verify Neovim version, configured HTTP transport
+(`curl` or `native`), `curl` and `nuntio` executables, `jq`, Tree-sitter
 `http` grammar, load backend tools, and the in-process LSP server.
 
 ==============================================================================
@@ -697,5 +701,35 @@ response into `# @assert` directives:
   and editable (`e`) before inserting.
 - Press `<Space>` to toggle items, `<CR>` to insert deduplicated directives
   directly above the originating request, or `y` to copy to clipboard.
+
+==============================================================================
+20. STANDALONE CLI & NATIVE TRANSPORT                         *nuntio-native*
+
+An optional standalone Rust CLI lives under `cli/` and runs the same `.http`
+and `.rest` files from your shell or CI:
+>sh
+    cargo install --path cli
+    nuntio list requests.http
+    nuntio run requests.http create_session --env dev --output json
+    nuntio run requests.http 4
+    nuntio run requests.http:64
+    nuntio run sse.http --output jsonl
+    nuntio run requests.http 19 --transport curl
+<
+NEOVIM NATIVE BACKEND:
+By default, Neovim uses `transport = "curl"` (zero extra binaries required).
+To execute requests through the standalone `nuntio` binary via
+`nuntio transport --stdio` (preserving Neovim's unsaved buffers, variable
+resolution, assertions, chaining, SSE view, and history):
+>lua
+    require("nuntio").setup({
+      transport = "native",     -- "curl" (default) or "native"
+      native_path = "nuntio",   -- binary on $PATH or absolute path
+    })
+<
+- Run `:checkhealth nuntio` to verify the active transport and binary path.
+- Requests with `# @curl-*`, `# @cookie-jar`, `HTTP/3`, or simplified
+  multipart fail before sending in `native` mode and identify the incompatible
+  option; Nuntio never silently falls back between backends.
 
 vim:tw=78:ts=8:ft=help:norl:

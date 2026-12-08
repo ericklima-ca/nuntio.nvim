@@ -115,6 +115,8 @@ local M = {}
 ---@class NuntioConfig
 ---@field default_env? string
 ---@field environment_scope? "b"|"g"
+---@field transport? "curl"|"native"
+---@field native_path? string
 ---@field curl_path? string
 ---@field timeout? number Request timeout in milliseconds
 ---@field additional_curl_args? string[]
@@ -147,6 +149,7 @@ local VALID_PICKERS = { auto = true, telescope = true, snacks = true, fzf_lua = 
 local VALID_SCOPES = { buffer = true, workspace = true }
 local VALID_RUN_HINTS = { none = true, active = true, all = true }
 local VALID_ICON_MODES = { minimal = true, emoji = true, nerd = true }
+local VALID_TRANSPORTS = { curl = true, native = true }
 
 --- Appearance presets affect presentation only, never HTTP execution semantics.
 M.presets = {
@@ -238,6 +241,8 @@ M.defaults = {
   default_env = "dev",
   environment_scope = "b",
   auto_run_dependencies = true,
+  transport = "curl",
+  native_path = "nuntio",
   curl_path = "curl",
   timeout = 60000,
   additional_curl_args = {},
@@ -465,6 +470,15 @@ local function validate_and_sync(cfg)
   local ui = cfg.ui
   local resp = ui.response
   local doc = ui.document
+
+  if not VALID_TRANSPORTS[cfg.transport] then
+    vim.notify(string.format("Nuntio: invalid transport '%s'; falling back to 'curl'", tostring(cfg.transport)), vim.log.levels.WARN)
+    cfg.transport = "curl"
+  end
+
+  if cfg.native_path == nil or cfg.native_path == "" then
+    cfg.native_path = "nuntio"
+  end
 
   if not VALID_LAYOUTS[resp.layout] then
     vim.notify(string.format("Nuntio: invalid ui.response.layout '%s'; falling back to 'split'", tostring(resp.layout)), vim.log.levels.WARN)
