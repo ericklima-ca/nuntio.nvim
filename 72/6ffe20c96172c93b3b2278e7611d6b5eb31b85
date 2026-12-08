@@ -1,0 +1,27 @@
+lua/nuntio/ui/view.lua
+  s_9c220d09008784::t_c41c58cb38e5f1 222-226,228,231
+lua/nuntio/request_id.lua
+  s_9c220d09008784::t_c41c58cb38e5f1 234-235,244-246
+lua/nuntio/transport/curl.lua
+  s_9c220d09008784::t_3dd198cd543f70 353-356,370,373,493
+  s_9c220d09008784::t_c41c58cb38e5f1 13,358,366-369,371-372,374-393,397,399-402,483-486
+tests/spec/integration_spec.lua
+  s_9c220d09008784::t_c9b32594696dcc 7,22,30-32,37-38,141,143,145-146,148-153,155-165,184,202-242
+  s_9c220d09008784::t_3dd198cd543f70 247,266
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "726ffe20c96172c93b3b2278e7611d6b5eb31b85",
+  "prompts": {},
+  "sessions": {
+    "s_9c220d09008784": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2533c-f193-7622-9681-a8916f35d057",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
