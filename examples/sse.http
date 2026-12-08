@@ -1,0 +1,7 @@
+### Wikimedia recent changes
+# @name wikimedia_recent_changes
+# @no-cookie-jar
+# Run :Nuntio cancel to stop the stream and keep the events received so far.
+GET https://stream.wikimedia.org/v2/stream/recentchange
+Accept: text/event-stream
+User-Agent: Nuntio-SSE-Example/1.0 (https://github.com/ericklima-ca/nuntio.nvim)

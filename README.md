@@ -564,6 +564,7 @@ Operators: `==`, `!=`, `>`, `<`, `>=`, `<=`, `contains`, `!contains`, `matches` 
 ## Server-Sent Events
 
 Run the request as usual with `Accept: text/event-stream`.
+For a ready-to-run request against Wikimedia's public stream, open [examples/sse.http](examples/sse.http).
 
 ```http
 GET {{baseUrl}}/events
