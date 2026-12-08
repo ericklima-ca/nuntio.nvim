@@ -1,0 +1,21 @@
+examples/sse.http
+  s_9c220d09008784::t_8cb3f3406b61cf 1-7
+README.md
+  s_9c220d09008784::t_8cb3f3406b61cf 567
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3c206e7c9376eb25ddf0046158818b286e1bfeb1",
+  "prompts": {},
+  "sessions": {
+    "s_9c220d09008784": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2533c-f193-7622-9681-a8916f35d057",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
