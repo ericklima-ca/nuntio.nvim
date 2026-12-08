@@ -235,11 +235,13 @@ pub fn select_request<'a>(
                 && !digits.is_empty()
                 && digits.bytes().all(|b| b.is_ascii_digit())
             {
-                let parsed = digits.parse::<usize>().map_err(|_| NuntioError::Selection {
-                    path: source_path.to_path_buf(),
-                    line: None,
-                    message: format!("invalid request index '{raw}'"),
-                })?;
+                let parsed = digits
+                    .parse::<usize>()
+                    .map_err(|_| NuntioError::Selection {
+                        path: source_path.to_path_buf(),
+                        line: None,
+                        message: format!("invalid request index '{raw}'"),
+                    })?;
                 return select_by_index(&executable, parsed, source_path);
             }
 

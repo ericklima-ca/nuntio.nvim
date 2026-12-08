@@ -25,6 +25,15 @@ pub enum Command {
     Run(RunArgs),
     /// Machine transport entry point reading a resolved request and streaming JSONL
     Transport(TransportArgs),
+    /// Manage registered HTTP projects
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Inspect, validate, or edit Nuntio configuration
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Query and maintain persistent execution history
+    #[command(subcommand)]
+    History(HistoryCommand),
 }
 
 #[derive(Debug, Args)]
@@ -38,6 +47,158 @@ pub struct TransportArgs {
     /// Read one resolved JSON request from stdin and emit JSONL on stdout
     #[arg(long, required = true)]
     pub stdio: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    /// List all registered projects
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register a project directory or .http/.rest file
+    Add(ProjectAddArgs),
+    /// Show details of a registered project
+    Show {
+        /// Registered project alias
+        alias: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a project's alias or display name while preserving its stable ID
+    Rename(ProjectRenameArgs),
+    /// Update a registered project's path while preserving its stable ID
+    SetPath {
+        /// Registered project alias
+        alias: String,
+        /// New directory or .http/.rest file path
+        path: PathBuf,
+    },
+    /// Remove a project registration (never deletes source files on disk)
+    Remove {
+        /// Registered project alias
+        alias: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectAddArgs {
+    /// Short project alias (e.g. `catalog`)
+    pub alias: String,
+    /// Directory or .http/.rest file path
+    pub path: PathBuf,
+    /// Optional human-readable display name
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Optional default environment profile for this project
+    #[arg(long)]
+    pub env: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectRenameArgs {
+    /// Existing project alias
+    pub alias: String,
+    /// New project alias
+    #[arg(long)]
+    pub to: Option<String>,
+    /// New display name
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Show effective configuration values with provenance
+    Show {
+        /// Optional registered project alias or path to include `nuntio.toml`
+        #[arg(long)]
+        project: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print resolved platform configuration, data, state, and cache paths
+    Path,
+    /// Open global config.toml in the configured external editor
+    Edit,
+    /// Validate global configuration, project registry, and optional project config
+    Check {
+        /// Optional registered project alias or path to validate `nuntio.toml`
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HistoryCommand {
+    /// List recorded executions with optional filters
+    List(HistoryListArgs),
+    /// Show detailed metadata and sanitized headers for an execution ID or unique prefix
+    Show {
+        /// Execution ID or unique prefix
+        id: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply retention limits and clean up orphaned managed payload files
+    Prune(HistoryPruneArgs),
+    /// Clear recorded execution history (requires --yes)
+    Clear {
+        /// Optional registered project alias or project ID to clear only one project
+        #[arg(long)]
+        project: Option<String>,
+        /// Confirm destructive history removal
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct HistoryListArgs {
+    /// Filter by registered project alias or project ID
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Filter by environment profile
+    #[arg(long)]
+    pub env: Option<String>,
+    /// Filter by HTTP method (e.g. GET, POST)
+    #[arg(long)]
+    pub method: Option<String>,
+    /// Filter by exact HTTP status code
+    #[arg(long)]
+    pub status: Option<u16>,
+    /// Filter by completion state (`closed`, `cancelled`, `error`, `interrupted`)
+    #[arg(long)]
+    pub state: Option<String>,
+    /// Search sanitized URL, request name, source path, method, or environment
+    #[arg(long)]
+    pub search: Option<String>,
+    /// Maximum number of rows to return
+    #[arg(long, default_value_t = 50)]
+    pub limit: usize,
+    /// Pagination offset
+    #[arg(long, default_value_t = 0)]
+    pub offset: usize,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct HistoryPruneArgs {
+    /// Override retention age in days
+    #[arg(long)]
+    pub days: Option<u32>,
+    /// Override maximum retained execution count
+    #[arg(long)]
+    pub max_entries: Option<u64>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -133,17 +294,17 @@ pub struct RunArgs {
     #[arg(long, conflicts_with_all = ["target", "name", "index"], value_parser = parse_line_number)]
     pub line: Option<usize>,
 
-    /// Environment profile to load
-    #[arg(long, default_value = "dev")]
-    pub env: String,
+    /// Environment profile to load (default: from config or `dev`)
+    #[arg(long)]
+    pub env: Option<String>,
 
     /// Output format written to stdout
     #[arg(long, value_enum, default_value_t = OutputFormat::Body)]
     pub output: OutputFormat,
 
-    /// HTTP transport backend
-    #[arg(long, value_enum, default_value_t = CliTransport::Native)]
-    pub transport: CliTransport,
+    /// HTTP transport backend (default: from config or `native`)
+    #[arg(long, value_enum)]
+    pub transport: Option<CliTransport>,
 
     /// Total request deadline (default: 60s; e.g. 500ms, 10s, 2m)
     #[arg(long, value_parser = parse_duration)]
@@ -152,6 +313,10 @@ pub struct RunArgs {
     /// Exit with status 4 on HTTP 4xx or 5xx responses after writing output
     #[arg(long)]
     pub fail_on_http_error: bool,
+
+    /// Do not record this execution in persistent history
+    #[arg(long)]
+    pub no_history: bool,
 }
 
 #[cfg(test)]

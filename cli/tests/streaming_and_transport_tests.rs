@@ -119,8 +119,13 @@ async fn run_cli(args: &[&str], stdin_bytes: Option<&[u8]>) -> std::process::Out
     let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let stdin_data = stdin_bytes.map(|b| b.to_vec());
     tokio::task::spawn_blocking(move || {
+        let app_tmp = TempDir::new().expect("create isolated app dir");
         let mut cmd = Command::new(nuntio_bin());
         cmd.args(&args)
+            .env("NUNTIO_CONFIG_DIR", app_tmp.path().join("config"))
+            .env("NUNTIO_DATA_DIR", app_tmp.path().join("data"))
+            .env("NUNTIO_STATE_DIR", app_tmp.path().join("state"))
+            .env("NUNTIO_CACHE_DIR", app_tmp.path().join("cache"))
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
@@ -204,6 +209,10 @@ async fn sse_jsonl_reports_quiet_headers_first_preserves_split_utf8_and_closes_c
 
     let mut child = Command::new(nuntio_bin())
         .args(["run", sse_file.to_str().unwrap(), "--output", "jsonl"])
+        .env("NUNTIO_CONFIG_DIR", tmp.path().join("_app_cfg"))
+        .env("NUNTIO_DATA_DIR", tmp.path().join("_app_data"))
+        .env("NUNTIO_STATE_DIR", tmp.path().join("_app_state"))
+        .env("NUNTIO_CACHE_DIR", tmp.path().join("_app_cache"))
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")
@@ -274,7 +283,10 @@ async fn sse_jsonl_reports_quiet_headers_first_preserves_split_utf8_and_closes_c
     let end = saw_end.expect("missing end record");
     assert_eq!(end["state"], "closed");
     assert_eq!(end["body_bytes"], expected_wire.len() as u64);
-    assert!(end["timing"]["headers_ms"].as_u64().unwrap() <= end["timing"]["total_ms"].as_u64().unwrap());
+    assert!(
+        end["timing"]["headers_ms"].as_u64().unwrap()
+            <= end["timing"]["total_ms"].as_u64().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -485,7 +497,11 @@ async fn jsonl_interruption_pre_header_error_and_cancellation() {
         format!("GET http://{addr}/drop\nAccept: text/event-stream\n"),
     )
     .unwrap();
-    let drop_out = run_cli(&["run", drop_file.to_str().unwrap(), "--output", "jsonl"], None).await;
+    let drop_out = run_cli(
+        &["run", drop_file.to_str().unwrap(), "--output", "jsonl"],
+        None,
+    )
+    .await;
     assert_eq!(
         drop_out.status.code(),
         Some(exit_code::TRANSPORT_FAILURE as i32)
@@ -515,7 +531,11 @@ async fn jsonl_interruption_pre_header_error_and_cancellation() {
     drop(closed_listener);
     let dead_file = tmp.path().join("dead.http");
     fs::write(&dead_file, format!("GET http://{dead_addr}/nope\n")).unwrap();
-    let dead_out = run_cli(&["run", dead_file.to_str().unwrap(), "--output", "jsonl"], None).await;
+    let dead_out = run_cli(
+        &["run", dead_file.to_str().unwrap(), "--output", "jsonl"],
+        None,
+    )
+    .await;
     assert_eq!(
         dead_out.status.code(),
         Some(exit_code::TRANSPORT_FAILURE as i32)
@@ -525,7 +545,11 @@ async fn jsonl_interruption_pre_header_error_and_cancellation() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(dead_lines.len(), 1, "only end record expected: {dead_lines:?}");
+    assert_eq!(
+        dead_lines.len(),
+        1,
+        "only end record expected: {dead_lines:?}"
+    );
     assert_eq!(dead_lines[0]["type"], "end");
     assert_eq!(dead_lines[0]["state"], "error");
     assert_eq!(dead_lines[0]["code"], "connection_failed");
@@ -542,6 +566,10 @@ async fn jsonl_interruption_pre_header_error_and_cancellation() {
         .unwrap();
         let mut child = Command::new(nuntio_bin())
             .args(["run", live_file.to_str().unwrap(), "--output", "jsonl"])
+            .env("NUNTIO_CONFIG_DIR", tmp.path().join("_app_cfg"))
+            .env("NUNTIO_DATA_DIR", tmp.path().join("_app_data"))
+            .env("NUNTIO_STATE_DIR", tmp.path().join("_app_state"))
+            .env("NUNTIO_CACHE_DIR", tmp.path().join("_app_cache"))
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
@@ -787,7 +815,12 @@ async fn curl_transport_compatibility_reserved_flags_and_missing_executable() {
     )
     .unwrap();
     let reserved_err = run_cli(
-        &["run", reserved_file.to_str().unwrap(), "--transport", "curl"],
+        &[
+            "run",
+            reserved_file.to_str().unwrap(),
+            "--transport",
+            "curl",
+        ],
         None,
     )
     .await;
@@ -890,7 +923,8 @@ async fn tls_verifies_certificates_and_negotiates_http2_over_alpn() {
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let cert_der = certified.cert.der().clone();
     let cert_pem = certified.cert.pem();
-    let key_der = rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
+    let key_der =
+        rustls_pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
 
     let mut server_cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()

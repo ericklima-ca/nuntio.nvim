@@ -407,8 +407,9 @@ pub fn resolve_request_with_mode(
 
     // 3. Interpolate and validate URL
     let mut resolved_url =
-        interpolate_strict(&block.url, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH)
-            .map_err(|issue| var_issue_to_error(issue, source_path, Some(block.icon_line), "url"))?;
+        interpolate_strict(&block.url, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH).map_err(
+            |issue| var_issue_to_error(issue, source_path, Some(block.icon_line), "url"),
+        )?;
     resolved_url = resolved_url.replace(' ', "%20");
 
     let parsed_url = Url::parse(&resolved_url).map_err(|e| {
@@ -490,9 +491,7 @@ pub fn resolve_request_with_mode(
     let mut resolved_headers: Vec<SourcedHeader> = Vec::new();
     for h in raw_headers {
         let interp_name = interpolate_strict(&h.name, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH)
-            .map_err(|issue| {
-                var_issue_to_error(issue, &h.source_path, h.line, "header name")
-            })?;
+            .map_err(|issue| var_issue_to_error(issue, &h.source_path, h.line, "header name"))?;
         let header_field = safe_header_label(&interp_name);
         let interp_value =
             interpolate_strict(&h.value, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH).map_err(
@@ -557,8 +556,9 @@ pub fn resolve_request_with_mode(
                 path: source_path.to_path_buf(),
                 line,
                 feature: "multipart/form-data".to_string(),
-                detail: "simplified multipart form-data syntax is not yet supported in this release"
-                    .to_string(),
+                detail:
+                    "simplified multipart form-data syntax is not yet supported in this release"
+                        .to_string(),
             });
         }
     }
@@ -568,8 +568,8 @@ pub fn resolve_request_with_mode(
         interpolate_strict(&block.body, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH).map_err(
             |issue| {
                 let expr = issue_expr(&issue);
-                let line = locate_placeholder_line(&block.body_lines, expr)
-                    .or(Some(block.icon_line));
+                let line =
+                    locate_placeholder_line(&block.body_lines, expr).or(Some(block.icon_line));
                 var_issue_to_error(issue, source_path, line, "body")
             },
         )?;
@@ -644,7 +644,8 @@ pub fn resolve_request_with_mode(
                             value: val,
                         });
                     }
-                } else if key == "cookie-jar" && !disabled_cookie_jar
+                } else if key == "cookie-jar"
+                    && !disabled_cookie_jar
                     && let Some(entry) = entries.last()
                     && !entry.value.is_empty()
                 {
@@ -655,12 +656,7 @@ pub fn resolve_request_with_mode(
                         DEFAULT_MAX_DEPTH,
                     )
                     .map_err(|issue| {
-                        var_issue_to_error(
-                            issue,
-                            source_path,
-                            Some(entry.line),
-                            "# @cookie-jar",
-                        )
+                        var_issue_to_error(issue, source_path, Some(entry.line), "# @cookie-jar")
                     })?;
                     let jar_path = PathBuf::from(&interp);
                     cookie_jar = Some(if jar_path.is_absolute() {

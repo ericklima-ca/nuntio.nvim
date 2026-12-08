@@ -92,13 +92,12 @@ fn eval_dynamic(expr: &str) -> Result<String, VarIssue> {
             if args.is_empty() {
                 return Ok(now.to_string());
             }
-            let offset_secs = parse_timestamp_offset(args).ok_or_else(|| {
-                VarIssue::UnsupportedDynamic {
+            let offset_secs =
+                parse_timestamp_offset(args).ok_or_else(|| VarIssue::UnsupportedDynamic {
                     expression: trimmed.to_string(),
                     reason: "invalid $timestamp offset (expected e.g. '+10m', '-1d', or '30s')"
                         .to_string(),
-                }
-            })?;
+                })?;
             Ok(now.saturating_add(offset_secs).to_string())
         }
         "$randomInt" => {
@@ -118,7 +117,8 @@ fn eval_dynamic(expr: &str) -> Result<String, VarIssue> {
             let (Ok(min_n), Ok(max_n)) = (min_s.parse::<u64>(), max_s.parse::<u64>()) else {
                 return Err(VarIssue::UnsupportedDynamic {
                     expression: trimmed.to_string(),
-                    reason: "invalid $randomInt bounds (expected non-negative integers)".to_string(),
+                    reason: "invalid $randomInt bounds (expected non-negative integers)"
+                        .to_string(),
                 });
             };
             if min_n > max_n {

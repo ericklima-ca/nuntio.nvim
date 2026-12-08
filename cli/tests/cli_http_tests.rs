@@ -118,8 +118,13 @@ async fn run_cli_cmd(args: &[&str], cwd: Option<&std::path::Path>) -> std::proce
     let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     let cwd = cwd.map(|p| p.to_path_buf());
     tokio::task::spawn_blocking(move || {
+        let app_tmp = TempDir::new().expect("create isolated app dir");
         let mut cmd = Command::new(nuntio_bin());
         cmd.args(&args)
+            .env("NUNTIO_CONFIG_DIR", app_tmp.path().join("config"))
+            .env("NUNTIO_DATA_DIR", app_tmp.path().join("data"))
+            .env("NUNTIO_STATE_DIR", app_tmp.path().join("state"))
+            .env("NUNTIO_CACHE_DIR", app_tmp.path().join("cache"))
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
             .env_remove("ALL_PROXY")
@@ -173,7 +178,11 @@ DELETE http://{addr}/unnamed
 
     // 1. `nuntio list` lists 1-based index, line, method, and label in order, excluding Shared.
     let list_out = run_cli_cmd(&["list", http_path.to_str().unwrap()], None).await;
-    assert!(list_out.status.success(), "stderr: {}", String::from_utf8_lossy(&list_out.stderr));
+    assert!(
+        list_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
     let list_stdout = String::from_utf8(list_out.stdout).unwrap();
     let list_lines: Vec<&str> = list_stdout.lines().collect();
     assert_eq!(list_lines.len(), 4, "list output:\n{list_stdout}");
@@ -276,11 +285,7 @@ DELETE http://{addr}/unnamed
     assert_eq!(by_pos_name.status.code(), Some(exit_code::OK as i32));
     assert_eq!(by_pos_name.stdout, b"ok");
 
-    let unnamed = run_cli_cmd(
-        &["run", http_path.to_str().unwrap(), "--line", "15"],
-        None,
-    )
-    .await;
+    let unnamed = run_cli_cmd(&["run", http_path.to_str().unwrap(), "--line", "15"], None).await;
     assert_eq!(unnamed.status.code(), Some(exit_code::OK as i32));
     assert_eq!(unnamed.stdout, b"ok");
     assert_eq!(hits.load(Ordering::SeqCst), 6);
@@ -374,7 +379,11 @@ X-Override: block
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(out.stderr.is_empty(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Verify server received exact method, path, merged headers, inferred Content-Type, and body.
     let req = captured.lock().await.clone().unwrap();
@@ -385,8 +394,14 @@ X-Override: block
         .iter()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect();
-    assert_eq!(hdr_map.get("x-env-header").map(String::as_str), Some("from-env"));
-    assert_eq!(hdr_map.get("x-shared-header").map(String::as_str), Some("from-shared"));
+    assert_eq!(
+        hdr_map.get("x-env-header").map(String::as_str),
+        Some("from-env")
+    );
+    assert_eq!(
+        hdr_map.get("x-shared-header").map(String::as_str),
+        Some("from-shared")
+    );
     assert_eq!(hdr_map.get("x-override").map(String::as_str), Some("block"));
     assert_eq!(
         hdr_map.get("content-type").map(String::as_str),
@@ -404,7 +419,10 @@ X-Override: block
     assert_eq!(json["response"]["body"]["encoding"], "utf8");
     assert_eq!(json["response"]["body"]["data"], r#"{"ok":true}"#);
     assert_eq!(json["response"]["body_bytes"], 11);
-    assert!(json["timing"]["headers_ms"].as_u64().unwrap() <= json["timing"]["total_ms"].as_u64().unwrap());
+    assert!(
+        json["timing"]["headers_ms"].as_u64().unwrap()
+            <= json["timing"]["total_ms"].as_u64().unwrap()
+    );
 
     let headers = json["response"]["headers"].as_array().unwrap();
     let set_cookies: Vec<&str> = headers
@@ -511,7 +529,11 @@ async fn disables_automatic_redirects_and_applies_http_error_gate() {
     )
     .await;
     assert_eq!(redir_out.status.code(), Some(exit_code::OK as i32));
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "redirect must not be followed");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "redirect must not be followed"
+    );
     let redir_json: serde_json::Value = serde_json::from_slice(&redir_out.stdout).unwrap();
     assert_eq!(redir_json["response"]["status"], 302);
     assert!(
@@ -583,19 +605,33 @@ async fn timeout_and_interrupted_transfer_and_no_retries() {
         slow_out.status.code(),
         Some(exit_code::TRANSPORT_FAILURE as i32)
     );
-    assert!(slow_out.stdout.is_empty(), "JSON stdout must be empty on timeout");
+    assert!(
+        slow_out.stdout.is_empty(),
+        "JSON stdout must be empty on timeout"
+    );
     let stderr = String::from_utf8_lossy(&slow_out.stderr);
     assert!(stderr.contains("timed out"), "stderr: {stderr}");
-    assert!(!stderr.contains("topsecret"), "leaked password in stderr: {stderr}");
-    assert!(!stderr.contains("my_secret_key"), "leaked api_key in stderr: {stderr}");
-    assert!(stderr.contains("<redacted>"), "expected redacted URL in stderr: {stderr}");
+    assert!(
+        !stderr.contains("topsecret"),
+        "leaked password in stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("my_secret_key"),
+        "leaked api_key in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("<redacted>"),
+        "expected redacted URL in stderr: {stderr}"
+    );
     assert_eq!(slow_hits.load(Ordering::SeqCst), 1, "must not retry");
 
     // 2. Interrupted transfer (Content-Length: 1000, sends only 7 bytes, then drops socket)
     let (trunc_addr, trunc_hits) = spawn_raw_server(|mut stream| async move {
         let _ = read_http_request(&mut stream).await;
         let _ = stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npartial")
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npartial",
+            )
             .await;
         let _ = stream.shutdown().await;
     })
@@ -629,7 +665,11 @@ async fn timeout_and_interrupted_transfer_and_no_retries() {
         String::from_utf8_lossy(&trunc_json.stdout)
     );
     assert!(!trunc_json.stderr.is_empty());
-    assert_eq!(trunc_hits.load(Ordering::SeqCst), 2, "one hit per invocation, zero retries");
+    assert_eq!(
+        trunc_hits.load(Ordering::SeqCst),
+        2,
+        "one hit per invocation, zero retries"
+    );
 }
 
 #[tokio::test]
@@ -853,6 +893,10 @@ async fn sigint_cancels_cli_with_exit_code_130() {
 
     let child = Command::new(nuntio_bin())
         .args(["run", req_file.to_str().unwrap(), "--output", "json"])
+        .env("NUNTIO_CONFIG_DIR", tmp.path().join("_app_cfg"))
+        .env("NUNTIO_DATA_DIR", tmp.path().join("_app_data"))
+        .env("NUNTIO_STATE_DIR", tmp.path().join("_app_state"))
+        .env("NUNTIO_CACHE_DIR", tmp.path().join("_app_cache"))
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")
@@ -912,16 +956,20 @@ async fn tls_handshake_failure_returns_transport_exit_code_and_redacts_url() {
         None,
     )
     .await;
-    assert_eq!(
-        out.status.code(),
-        Some(exit_code::TRANSPORT_FAILURE as i32)
-    );
+    assert_eq!(out.status.code(), Some(exit_code::TRANSPORT_FAILURE as i32));
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("secretpw"), "leaked password: {stderr}");
     assert!(!stderr.contains("tok_secret"), "leaked token: {stderr}");
-    assert!(stderr.contains("<redacted>"), "expected redaction: {stderr}");
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "must not retry TLS failures");
+    assert!(
+        stderr.contains("<redacted>"),
+        "expected redaction: {stderr}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "must not retry TLS failures"
+    );
 }
 
 #[tokio::test]
@@ -1029,9 +1077,30 @@ GET {{BASE}}/redir
 
     // Invalid CLI flags (--timeout, --line 0, out-of-range --line, preamble --line, Shared --line, wrong case --name) -> exit 2, 0 hits
     for bad_args in [
-        vec!["run", req_file.to_str().unwrap(), "--name", "empty_reply", "--timeout", "0s"],
-        vec!["run", req_file.to_str().unwrap(), "--name", "empty_reply", "--timeout", "10"],
-        vec!["run", req_file.to_str().unwrap(), "--name", "empty_reply", "--timeout", "bogus"],
+        vec![
+            "run",
+            req_file.to_str().unwrap(),
+            "--name",
+            "empty_reply",
+            "--timeout",
+            "0s",
+        ],
+        vec![
+            "run",
+            req_file.to_str().unwrap(),
+            "--name",
+            "empty_reply",
+            "--timeout",
+            "10",
+        ],
+        vec![
+            "run",
+            req_file.to_str().unwrap(),
+            "--name",
+            "empty_reply",
+            "--timeout",
+            "bogus",
+        ],
         vec!["run", req_file.to_str().unwrap(), "--line", "0"],
         vec!["run", req_file.to_str().unwrap(), "--line", "999"],
         vec!["run", req_file.to_str().unwrap(), "--line", "1"],
@@ -1051,7 +1120,12 @@ GET {{BASE}}/redir
 
     // Unique heading alias works & uses default `--env dev`
     let heading_out = run_cli_cmd(
-        &["run", req_file.to_str().unwrap(), "--name", "Unique Heading"],
+        &[
+            "run",
+            req_file.to_str().unwrap(),
+            "--name",
+            "Unique Heading",
+        ],
         None,
     )
     .await;
@@ -1201,6 +1275,10 @@ async fn body_output_streams_incrementally_before_transfer_completes() {
 
     let mut child = Command::new(nuntio_bin())
         .args(["run", req_file.to_str().unwrap()])
+        .env("NUNTIO_CONFIG_DIR", tmp.path().join("_app_cfg"))
+        .env("NUNTIO_DATA_DIR", tmp.path().join("_app_data"))
+        .env("NUNTIO_STATE_DIR", tmp.path().join("_app_state"))
+        .env("NUNTIO_CACHE_DIR", tmp.path().join("_app_cache"))
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")
@@ -1265,6 +1343,10 @@ async fn broken_stdout_pipe_returns_exit_code_5() {
 
     let mut child = Command::new(nuntio_bin())
         .args(["run", req_file.to_str().unwrap()])
+        .env("NUNTIO_CONFIG_DIR", tmp.path().join("_app_cfg"))
+        .env("NUNTIO_DATA_DIR", tmp.path().join("_app_data"))
+        .env("NUNTIO_STATE_DIR", tmp.path().join("_app_state"))
+        .env("NUNTIO_CACHE_DIR", tmp.path().join("_app_cache"))
         .env_remove("HTTP_PROXY")
         .env_remove("HTTPS_PROXY")
         .env_remove("ALL_PROXY")

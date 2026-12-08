@@ -68,7 +68,9 @@ pub fn parse_duration(input: &str) -> Result<Duration, String> {
                 format!("invalid timeout '{input}': could not parse number '{num_str}'")
             })?;
             if !val.is_finite() || val < 0.0 {
-                return Err(format!("invalid timeout '{input}': duration must be finite"));
+                return Err(format!(
+                    "invalid timeout '{input}': duration must be finite"
+                ));
             }
             let nanos = val * (unit_nanos as f64);
             if !nanos.is_finite() || nanos > (u64::MAX as f64) * 1_000_000_000.0 {

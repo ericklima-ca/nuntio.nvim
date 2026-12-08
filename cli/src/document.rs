@@ -162,9 +162,7 @@ pub fn split_lines(input: &str) -> Vec<String> {
 }
 
 fn is_http_method(word: &str) -> bool {
-    HTTP_METHODS
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(word))
+    HTTP_METHODS.iter().any(|m| m.eq_ignore_ascii_case(word))
 }
 
 fn is_ident_char(b: u8) -> bool {
@@ -376,8 +374,7 @@ pub fn parse_document(content: &str) -> ParsedDocument {
             block.end_line = end_line;
             block.body = block.body.trim().to_string();
             blocks.push(block);
-        } else if block.metadata.contains_key("scenario")
-            || block.metadata.contains_key("load-mix")
+        } else if block.metadata.contains_key("scenario") || block.metadata.contains_key("load-mix")
         {
             block.end_line = end_line;
             block.is_plan = true;

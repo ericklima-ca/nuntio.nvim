@@ -82,8 +82,9 @@ pub fn parse_stdio_request(
 ) -> Result<(ResolvedRequest, ExecuteOptions), StdioParseError> {
     // Check protocol version first so an unsupported version always reports
     // `unsupported_protocol_version` even if newer versions add new fields.
-    let raw_value: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|e| StdioParseError::new("invalid_request", format!("invalid JSON on stdin: {e}")))?;
+    let raw_value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+        StdioParseError::new("invalid_request", format!("invalid JSON on stdin: {e}"))
+    })?;
 
     let version_val = raw_value.get("version").ok_or_else(|| {
         StdioParseError::new(

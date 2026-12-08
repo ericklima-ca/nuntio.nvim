@@ -15,6 +15,12 @@ pub mod exit_code {
 #[derive(Debug)]
 pub enum NuntioError {
     InvalidArgument(String),
+    Config {
+        path: Option<PathBuf>,
+        message: String,
+    },
+    Persistence(String),
+    Tui(String),
     Io {
         path: PathBuf,
         message: String,
@@ -51,6 +57,9 @@ impl NuntioError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::InvalidArgument(_)
+            | Self::Config { .. }
+            | Self::Persistence(_)
+            | Self::Tui(_)
             | Self::Io { .. }
             | Self::EnvParse { .. }
             | Self::Selection { .. }
@@ -72,6 +81,12 @@ impl fmt::Display for NuntioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidArgument(msg) => write!(f, "{msg}"),
+            Self::Config { path, message } => match path {
+                Some(p) => write!(f, "{}: {message}", p.display()),
+                None => write!(f, "configuration error: {message}"),
+            },
+            Self::Persistence(msg) => write!(f, "persistence error: {msg}"),
+            Self::Tui(msg) => write!(f, "{msg}"),
             Self::Io { path, message } => write!(f, "{}: {message}", path.display()),
             Self::EnvParse {
                 path,

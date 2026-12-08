@@ -173,8 +173,7 @@ pub async fn write_json_response<W: Write>(
         timing,
     };
 
-    let serialized =
-        serde_json::to_string(&doc).map_err(|e| NuntioError::Output(e.to_string()))?;
+    let serialized = serde_json::to_string(&doc).map_err(|e| NuntioError::Output(e.to_string()))?;
     writeln!(out, "{serialized}").map_err(|e| NuntioError::Output(e.to_string()))?;
     out.flush()
         .map_err(|e| NuntioError::Output(e.to_string()))?;
