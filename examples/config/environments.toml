@@ -1,0 +1,12 @@
+# Example reusable non-secret global environment groups
+# Place at: ~/.config/nuntio/environments.toml
+# Groups are NEVER auto-injected; import explicitly per profile in a project's `nuntio.toml`:
+#   [environments.dev]
+#   global_groups = ["shared_defaults"]
+
+[groups.shared_defaults]
+description = "Reusable non-secret headers and regional endpoints"
+
+[groups.shared_defaults.variables]
+DEFAULT_REGION = "us-east-1"
+CLIENT_NAME = "nuntio-standalone"

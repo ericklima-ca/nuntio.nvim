@@ -1,0 +1,16 @@
+# Example custom Nuntio TUI theme
+# Place at: ~/.config/nuntio/themes/custom.toml and set `theme = "custom"` in config.toml
+
+base = "default"
+
+[colors]
+background = "terminal"
+foreground = "#CDD6F4"
+accent = "#89B4FA"
+success = "#A6E3A1"
+warning = "#F9E2AF"
+error = "#F38BA8"
+streaming = "#94E2D5"
+muted = "#9399B2"
+border = "#454B58"
+focused_border = "#89B4FA"
