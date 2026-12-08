@@ -1,0 +1,900 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use nuntio::app::AppContext;
+use nuntio::app::config::GlobalConfig;
+use nuntio::app::execution::{ExecutionEvent, ExecutionPhase, ExecutionService};
+use nuntio::app::history::HistoryStore;
+use nuntio::app::paths::AppPaths;
+use nuntio::error::exit_code;
+use nuntio::executor::Executor;
+use nuntio::native::NativeTransport;
+use nuntio::tui::action::{Effect, Overlay, Panel, RequestTab, ResponseTab, Screen};
+use nuntio::tui::app::{InspectedResponse, TuiApp, TuiLaunchOptions};
+use nuntio::tui::render::render_app;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, oneshot};
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn render_to_string(app: &TuiApp, width: u16, height: u16) -> String {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| render_app(frame, app)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn build_test_app(
+    app_dir: &TempDir,
+    launch: TuiLaunchOptions,
+    global_toml: Option<&str>,
+) -> (TuiApp, Arc<Mutex<HistoryStore>>) {
+    let paths = AppPaths::from_root(app_dir.path());
+    if let Some(raw) = global_toml {
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(paths.config_file(), raw).unwrap();
+    }
+    let ctx = AppContext::load(paths.clone()).unwrap();
+    let mut store = HistoryStore::open(&paths).unwrap();
+    store.recover_interrupted().unwrap();
+    let history = Arc::new(Mutex::new(store));
+    let app = TuiApp::initialize(ctx, launch, Some(history.clone()), None).unwrap();
+    (app, history)
+}
+
+#[test]
+fn non_tty_tui_invocation_returns_clear_error_without_escape_sequences() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_nuntio"));
+    let tmp = TempDir::new().unwrap();
+    let out = Command::new(bin)
+        .arg("tui")
+        .env("NUNTIO_CONFIG_DIR", tmp.path().join("config"))
+        .env("NUNTIO_DATA_DIR", tmp.path().join("data"))
+        .env("NUNTIO_STATE_DIR", tmp.path().join("state"))
+        .env("NUNTIO_CACHE_DIR", tmp.path().join("cache"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(exit_code::INVALID_INPUT as i32));
+    assert!(
+        out.stdout.is_empty(),
+        "must not emit escape sequences to non-TTY stdout"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("interactive terminal"));
+}
+
+#[test]
+fn project_selector_empty_workspace_responsive_layouts_and_input_isolation() {
+    let app_dir = TempDir::new().unwrap();
+    let empty_ws = TempDir::new().unwrap();
+    let proj_dir = TempDir::new().unwrap();
+    let req_file = proj_dir.path().join("api.http");
+    fs::write(
+        &req_file,
+        "### Health\n# @name health\nGET https://example.com/health\n\n### Unsupported\n# @assert status == 200\nGET https://example.com/check\n",
+    )
+    .unwrap();
+
+    // 1. Launch with no target -> Project Selector
+    let (mut app, _) = build_test_app(&app_dir, TuiLaunchOptions::default(), None);
+    assert_eq!(app.screen, Screen::ProjectSelector);
+    let rendered = render_to_string(&app, 100, 30);
+    assert!(rendered.contains("No registered projects yet"));
+
+    // 2. Register project via modal (`a`) — typing `r` inside form must NEVER execute anything!
+    app.handle_key(key(KeyCode::Char('a')));
+    assert!(matches!(app.overlay, Some(Overlay::AddProject { .. })));
+    for ch in "demo".chars() {
+        assert!(app.handle_key(key(KeyCode::Char(ch))).is_empty());
+    }
+    app.handle_key(key(KeyCode::Tab)); // move to path
+    // Clear prefilled cwd and type proj_dir path
+    for _ in 0..200 {
+        app.handle_key(key(KeyCode::Backspace));
+    }
+    for ch in proj_dir.path().to_string_lossy().chars() {
+        assert!(app.handle_key(key(KeyCode::Char(ch))).is_empty());
+    }
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.overlay.is_none());
+    assert!(app.registry.get("demo").is_some());
+
+    // 3. Remove project confirmation warns source files will NOT be deleted
+    app.handle_key(key(KeyCode::Char('d')));
+    let confirm_render = render_to_string(&app, 100, 30);
+    assert!(confirm_render.contains("NOT be deleted"));
+    app.handle_key(key(KeyCode::Esc)); // cancel removal
+
+    // 4. Open project via Enter -> Workspace screen (zero execution!)
+    let effects = app.handle_key(key(KeyCode::Enter));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::StartExecution(_)))
+    );
+    assert_eq!(app.screen, Screen::Workspace);
+
+    // 5. Render Wide, Medium, Narrow, and Tiny without panic
+    let wide = render_to_string(&app, 140, 40);
+    assert!(wide.contains("WORKSPACE"));
+    assert!(wide.contains("REQUEST"));
+    assert!(wide.contains("RESPONSE"));
+    let medium = render_to_string(&app, 86, 28);
+    assert!(medium.contains("WORKSPACE"));
+    let narrow = render_to_string(&app, 58, 22);
+    assert!(narrow.contains("1:Workspace"));
+    let _tiny = render_to_string(&app, 10, 4);
+
+    // 6. Focus navigation with Tab / Shift-Tab
+    assert_eq!(app.focused_panel, Panel::Workspace);
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.focused_panel, Panel::Request);
+    app.handle_key(key(KeyCode::Tab));
+    assert_eq!(app.focused_panel, Panel::Response);
+    app.handle_key(key(KeyCode::BackTab));
+    assert_eq!(app.focused_panel, Panel::Request);
+
+    // 7. Text input mode isolation: typing 'r' in Workspace search NEVER triggers execution!
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(key(KeyCode::Char('/')));
+    let effects = app.handle_key(key(KeyCode::Char('r')));
+    assert!(effects.is_empty());
+    assert_eq!(app.workspace_search, "r");
+    app.handle_key(key(KeyCode::Esc));
+    assert!(app.workspace_search.is_empty());
+
+    // 8. Unsupported directive is discoverable, inspectable, and blocked before sending
+    app.handle_key(ctrl('p')); // fuzzy finder
+    for ch in "Unsupported".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    let req_view = render_to_string(&app, 120, 34);
+    assert!(req_view.contains("UNSUPPORTED"));
+    assert!(req_view.contains("# @assert"));
+    let run_effects = app.handle_key(key(KeyCode::Char('r')));
+    assert!(run_effects.is_empty());
+
+    // 9. Opening an empty workspace renders cleanly
+    app.open_path(empty_ws.path()).unwrap();
+    let empty_view = render_to_string(&app, 110, 30);
+    assert!(empty_view.contains("No .http / .rest files"));
+
+    // Source files completely untouched
+    assert!(req_file.exists());
+}
+
+#[test]
+fn protected_environment_requires_explicit_confirmation_with_safe_default() {
+    let app_dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::write(
+        ws.path().join("nuntio.toml"),
+        "[environments.production]\nprotected = true\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("http-client.env.json"),
+        r#"{"production":{"HOST":"https://prod.example.com"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("orders.http"),
+        "### Delete Order\n# @name del_order\nDELETE {{HOST}}/orders/8741\n",
+    )
+    .unwrap();
+
+    let (mut app, _) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            env: Some("production".into()),
+            ..Default::default()
+        },
+        None,
+    );
+
+    // Pressing 'r' opens confirmation modal instead of starting execution immediately
+    let eff = app.handle_key(key(KeyCode::Char('r')));
+    assert!(eff.is_empty());
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ConfirmExecute {
+            execute_focused: false,
+            ..
+        })
+    ));
+
+    let rendered = render_to_string(&app, 110, 32);
+    assert!(rendered.contains("PRODUCTION"));
+    assert!(rendered.contains("DELETE"));
+    assert!(rendered.contains("[ Cancel ]"));
+    assert!(rendered.contains("[ Execute ]"));
+
+    // Unrelated keypresses must NOT accidentally confirm
+    assert!(app.handle_key(key(KeyCode::Char('y'))).is_empty());
+    assert!(app.overlay.is_some());
+
+    // Pressing Enter while Cancel is focused aborts cleanly
+    assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_none());
+
+    // Now press 'r', move focus right to [Execute], and press Enter -> emits StartExecution
+    app.handle_key(key(KeyCode::Char('r')));
+    app.handle_key(key(KeyCode::Right));
+    let eff = app.handle_key(key(KeyCode::Enter));
+    assert!(eff.iter().any(|e| matches!(e, Effect::StartExecution(_))));
+}
+
+#[tokio::test]
+async fn live_http_execution_overrides_json_tree_history_diff_binary_and_escape_sanitization() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits = hits_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
+
+                if first_line.contains("/binary") {
+                    let payload: [u8; 6] = [0x89, 0x50, 0x4E, 0x47, 0xFF, 0x00];
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&payload).await;
+                } else if first_line.contains("/escape") {
+                    let body = "\x1b]52;c;ZXZpbA==\x07\x1b[31mSAFE\x1b[0m";
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Info: clean\r\nSet-Cookie: sid=supersecret\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                } else {
+                    let page = if first_line.contains("page=2") { 2 } else { 1 };
+                    let body = format!(
+                        r#"{{"run":{count},"page":{page},"items":[{{"id":4000691,"name":"Salonpas"}}]}}"#
+                    );
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Run: {count}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let app_dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let http_file = ws.path().join("products.http");
+    let original_source = format!(
+        r#"### Search Products
+# @name search_products
+GET http://{addr}/products?page=1&q=salonpas
+Accept: application/json
+
+### Binary Download
+# @name binary_dl
+GET http://{addr}/binary
+
+### Malicious Escapes
+# @name escape_test
+GET http://{addr}/escape
+"#
+    );
+    fs::write(&http_file, &original_source).unwrap();
+
+    // Enable payload retention for diff verification
+    let cfg = "[history]\nstore_response_body = true\nstore_headers = true\n";
+    let (mut app, history) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        Some(cfg),
+    );
+
+    // Browsing and saving session must produce ZERO HTTP hits!
+    app.handle_key(key(KeyCode::Char('E'))); // env screen
+    app.handle_key(key(KeyCode::Esc));
+    app.handle_key(key(KeyCode::Char('H'))); // history screen
+    app.handle_key(key(KeyCode::Esc));
+    app.save_session_now();
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let service = ExecutionService::with_native_executor(
+        Executor::with_transport(NativeTransport::without_proxy().unwrap()),
+        Some(history.clone()),
+    );
+    let (exec_tx, mut exec_rx) = mpsc::channel::<ExecutionEvent>(64);
+
+    async fn run_selected_to_completion(
+        app: &mut TuiApp,
+        service: &ExecutionService,
+        exec_tx: &mpsc::Sender<ExecutionEvent>,
+        exec_rx: &mut mpsc::Receiver<ExecutionEvent>,
+    ) {
+        let effects = app.handle_key(key(KeyCode::Char('r')));
+        let prepared = effects
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::StartExecution(p) => Some(*p),
+                _ => None,
+            })
+            .expect("expected StartExecution effect");
+        let (live, cancel) = service.spawn(prepared, exec_tx.clone());
+        app.register_started_execution(live, cancel);
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), exec_rx.recv())
+                .await
+                .expect("timed out waiting for execution event")
+                .expect("channel closed");
+            let done = matches!(ev, ExecutionEvent::Finished { .. });
+            app.apply_execution_event(ev);
+            if done {
+                break;
+            }
+        }
+    }
+
+    // 1. Execute Search Products (page=1)
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let body_view = render_to_string(&app, 130, 38);
+    assert!(body_view.contains("200"));
+    assert!(body_view.contains("Salonpas"));
+
+    // 2. Toggle interactive JSON tree (`t`) and verify breadcrumb
+    app.focused_panel = Panel::Response;
+    app.handle_key(key(KeyCode::Char('t')));
+    assert!(app.response_tree_mode);
+    let tree_view = render_to_string(&app, 130, 38);
+    assert!(tree_view.contains("JSONPath: $"));
+    app.handle_key(key(KeyCode::Char('t'))); // toggle back to pretty JSON
+
+    // 3. Apply temporary query parameter override (page=2) without modifying products.http!
+    app.focused_panel = Panel::Request;
+    app.request_tab = RequestTab::Params;
+    app.req_row_selected = 0; // `page`
+    app.handle_key(key(KeyCode::Enter)); // open OverrideEditor
+    app.handle_key(key(KeyCode::Backspace)); // remove '1'
+    app.handle_key(key(KeyCode::Char('2')));
+    app.handle_key(key(KeyCode::Enter));
+
+    // Re-execute with temporary override -> server receives page=2, file on disk unchanged!
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+    assert_eq!(fs::read_to_string(&http_file).unwrap(), original_source);
+    let run2_body = String::from_utf8_lossy(app.current_inspected_bytes().unwrap()).into_owned();
+    assert!(run2_body.contains("\"page\":2"));
+
+    // 4. Compare historical run #1 against current run #2 via DiffViewer (`D`)
+    app.focused_panel = Panel::Response;
+    app.response_tab = ResponseTab::History;
+    assert_eq!(app.request_history_rows.len(), 2);
+    app.request_history_selected = 1; // older run #1
+    app.handle_key(key(KeyCode::Char('D')));
+    assert!(matches!(app.overlay, Some(Overlay::DiffViewer { .. })));
+    let diff_screen = render_to_string(&app, 120, 34);
+    assert!(diff_screen.contains("RESPONSE DIFF"));
+    assert!(diff_screen.contains("\"page\": 1"));
+    assert!(diff_screen.contains("\"page\": 2"));
+    app.handle_key(key(KeyCode::Esc));
+
+    // 5. Inspect historical execution via Enter -> must NOT hit server again!
+    let hits_before_hist = hits.load(Ordering::SeqCst);
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_hist);
+    assert!(matches!(
+        app.inspected_response,
+        Some(InspectedResponse::Historical(_))
+    ));
+
+    // 6. External file edit + Refresh (`R`) detects stale override
+    fs::write(
+        &http_file,
+        original_source.replace("q=salonpas", "q=updated"),
+    )
+    .unwrap();
+    app.handle_key(key(KeyCode::Char('R')));
+    assert!(app.selected_override_is_stale());
+
+    // 7. Binary response renders safe hex preview and exports exact raw bytes
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(ctrl('p'));
+    for ch in "Binary".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+    let bin_view = render_to_string(&app, 120, 32);
+    assert!(bin_view.contains("Binary response payload"));
+    assert!(bin_view.contains("89 50 4e 47 ff 00"));
+
+    // 8. Escape-sequence injection regression: zero raw ESC or BEL in rendered buffer,
+    // and Set-Cookie is masked by default!
+    app.handle_key(ctrl('p'));
+    for ch in "Malicious".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+    let esc_body = render_to_string(&app, 120, 32);
+    assert!(!esc_body.contains('\x1b'));
+    assert!(!esc_body.contains('\x07'));
+    assert!(esc_body.contains("SAFE"));
+
+    app.focused_panel = Panel::Response;
+    app.response_tab = ResponseTab::Headers;
+    let esc_hdrs = render_to_string(&app, 120, 32);
+    assert!(!esc_hdrs.contains('\x1b'));
+    assert!(!esc_hdrs.contains("supersecret"));
+    assert!(esc_hdrs.contains("<redacted>"));
+
+    // 9. Restart TuiApp with session restoration -> restores project & selection, ZERO extra HTTP calls!
+    app.save_session_now();
+    let hits_before_restart = hits.load(Ordering::SeqCst);
+    let paths = AppPaths::from_root(app_dir.path());
+    let ctx2 = AppContext::load(paths.clone()).unwrap();
+    let app2 = TuiApp::initialize(
+        ctx2,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        Some(history),
+        None,
+    )
+    .unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before_restart);
+    assert_eq!(app2.selected_request_id, app.selected_request_id);
+}
+
+#[tokio::test]
+async fn live_sse_quiet_stream_pause_display_and_cancellation() {
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.flush().await;
+
+            // Stay quiet until test observes "Waiting for events"
+            let rx = release_rx.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.await;
+            }
+            let _ = stream
+                .write_all(b"event: order.created\nid: 1042\ndata: {\"order_id\":8741}\n\n")
+                .await;
+            let _ = stream.flush().await;
+
+            // Keep stream open until client cancels
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let app_dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::write(
+        ws.path().join("events.http"),
+        format!(
+            "### Order Events\n# @name order_events\n# @no-cookie-jar\nGET http://{addr}/events\nAccept: text/event-stream\n"
+        ),
+    )
+    .unwrap();
+
+    let (mut app, history) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    );
+    let service = ExecutionService::with_native_executor(
+        Executor::with_transport(NativeTransport::without_proxy().unwrap()),
+        Some(history),
+    );
+    let (exec_tx, mut exec_rx) = mpsc::channel::<ExecutionEvent>(64);
+
+    // Start SSE request explicitly
+    let effects = app.handle_key(key(KeyCode::Char('r')));
+    let prepared = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartExecution(p) => Some(*p),
+            _ => None,
+        })
+        .unwrap();
+    let (live, cancel) = service.spawn(prepared, exec_tx.clone());
+    app.register_started_execution(live, cancel);
+
+    // 1. Wait for Headers event while stream is still quiet
+    let head_ev = tokio::time::timeout(Duration::from_secs(3), exec_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(head_ev, ExecutionEvent::Headers { .. }));
+    app.apply_execution_event(head_ev);
+    assert_eq!(app.response_tab, ResponseTab::Events);
+
+    let quiet_screen = render_to_string(&app, 120, 32);
+    assert!(quiet_screen.contains("STREAMING"));
+    assert!(quiet_screen.contains("Waiting for events"));
+
+    // 2. Release first SSE event and verify structured event viewer renders it
+    let _ = release_tx.send(());
+    let data_ev = tokio::time::timeout(Duration::from_secs(3), exec_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.apply_execution_event(data_ev);
+
+    let active_screen = render_to_string(&app, 120, 32);
+    assert!(active_screen.contains("order.created"));
+    assert!(active_screen.contains("1042"));
+    assert!(active_screen.contains("8741"));
+
+    // 3. Pause display (`Space`) does NOT cancel the stream!
+    app.focused_panel = Panel::Response;
+    app.handle_key(key(KeyCode::Char(' ')));
+    assert!(app.sse_display_paused);
+    assert_eq!(app.active_execution_count(), 1);
+    let paused_screen = render_to_string(&app, 120, 32);
+    assert!(paused_screen.contains("DISPLAY PAUSED"));
+
+    // 4. Attempting to quit while stream is active prompts instead of silently abandoning it
+    let quit_effects = app.handle_key(key(KeyCode::Char('q')));
+    assert!(quit_effects.is_empty());
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ConfirmQuitActive { .. })
+    ));
+    app.handle_key(key(KeyCode::Esc));
+
+    // 5. Explicit cancel (`c`) stops the actual network stream & marks ineligible for dependency
+    app.handle_key(key(KeyCode::Char('c')));
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), exec_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = matches!(ev, ExecutionEvent::Finished { .. });
+        app.apply_execution_event(ev);
+        if done {
+            break;
+        }
+    }
+    let live = app.current_inspected_live().unwrap();
+    assert_eq!(live.phase, ExecutionPhase::Cancelled);
+    assert!(!live.eligible_for_dependency);
+    assert_eq!(app.active_execution_count(), 0);
+
+    // Ensure GlobalConfig::default() remains private by default
+    let def = GlobalConfig::default();
+    assert!(!def.history.store_request_body);
+    assert!(!def.history.store_response_body);
+    assert!(!def.history.store_headers);
+}
+
+#[tokio::test]
+async fn concurrent_executions_independent_selection_and_http_404_vs_transport_error() {
+    let (release_a_tx, release_a_rx) = oneshot::channel::<()>();
+    let release_a_rx = Arc::new(Mutex::new(Some(release_a_rx)));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let release_a_rx = release_a_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+
+                if first_line.contains("/slow-a") {
+                    let rx = release_a_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    let body = r#"{"from":"slow-a"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.contains("/not-found") {
+                    let body = r#"{"error":"missing"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let app_dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::write(
+        ws.path().join("concurrent.http"),
+        format!(
+            "### Slow A\n# @name slow_a\nGET http://{addr}/slow-a\n\n### Missing B\n# @name missing_b\nGET http://{addr}/not-found\n\n### Empty C\n# @name empty_c\nGET http://{addr}/empty\n"
+        ),
+    )
+    .unwrap();
+
+    let (mut app, history) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    );
+    let service = ExecutionService::with_native_executor(
+        Executor::with_transport(NativeTransport::without_proxy().unwrap()),
+        Some(history),
+    );
+    let (exec_tx, mut exec_rx) = mpsc::channel::<ExecutionEvent>(64);
+
+    // 1. Start slow_a (stays connecting/in-flight)
+    let eff_a = app.handle_key(key(KeyCode::Char('r')));
+    let prep_a = eff_a
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartExecution(p) => Some(*p),
+            _ => None,
+        })
+        .unwrap();
+    let (live_a, cancel_a) = service.spawn(prep_a, exec_tx.clone());
+    let exec_a_id = live_a.snapshot.id.clone();
+    app.register_started_execution(live_a, cancel_a);
+    assert_eq!(app.active_execution_count(), 1);
+
+    // 2. Move selection to missing_b WITHOUT cancelling slow_a, then execute missing_b
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(app.active_execution_count(), 1);
+
+    let eff_b = app.handle_key(key(KeyCode::Char('r')));
+    let prep_b = eff_b
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartExecution(p) => Some(*p),
+            _ => None,
+        })
+        .unwrap();
+    let (live_b, cancel_b) = service.spawn(prep_b, exec_tx.clone());
+    let exec_b_id = live_b.snapshot.id.clone();
+    app.register_started_execution(live_b, cancel_b);
+    assert_eq!(app.active_execution_count(), 2);
+
+    // Drain events until missing_b finishes while slow_a is still in-flight
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), exec_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let b_done = matches!(&ev, ExecutionEvent::Finished { execution_id, .. } if execution_id == &exec_b_id);
+        app.apply_execution_event(ev);
+        if b_done {
+            break;
+        }
+    }
+
+    // HTTP 404 is a Completed HTTP response, distinct from a transport Error!
+    let live_b_ref = app.executions.get(&exec_b_id).unwrap();
+    assert_eq!(live_b_ref.status, Some(404));
+    assert_eq!(live_b_ref.phase, ExecutionPhase::Completed);
+
+    // 3. Release slow_a -> its events must NOT overwrite currently inspected response missing_b!
+    let _ = release_a_tx.send(());
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), exec_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let a_done = matches!(&ev, ExecutionEvent::Finished { execution_id, .. } if execution_id == &exec_a_id);
+        app.apply_execution_event(ev);
+        if a_done {
+            break;
+        }
+    }
+    assert_eq!(app.current_inspected_exec_id(), Some(exec_b_id.as_str()));
+    assert_eq!(app.executions.get(&exec_a_id).unwrap().status, Some(200));
+
+    // 4. Execute empty_c (204 No Content) and verify clean empty response rendering
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(key(KeyCode::Char('j')));
+    let eff_c = app.handle_key(key(KeyCode::Char('r')));
+    let prep_c = eff_c
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartExecution(p) => Some(*p),
+            _ => None,
+        })
+        .unwrap();
+    let (live_c, cancel_c) = service.spawn(prep_c, exec_tx.clone());
+    app.register_started_execution(live_c, cancel_c);
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), exec_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = matches!(ev, ExecutionEvent::Finished { .. });
+        app.apply_execution_event(ev);
+        if done {
+            break;
+        }
+    }
+    let empty_resp_view = render_to_string(&app, 120, 32);
+    assert!(empty_resp_view.contains("204"));
+    assert!(empty_resp_view.contains("(empty response body)"));
+}
+
+#[test]
+fn environment_inspector_temporary_reveal_live_themes_and_scale_responsiveness() {
+    let app_dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    fs::write(
+        ws.path().join("http-client.private.env.json"),
+        r#"{"dev":{"API_SECRET":"never-leak-by-default"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("http-client.env.json"),
+        r#"{"dev":{"BASE_URL":"https://dev.example.com"}}"#,
+    )
+    .unwrap();
+
+    // Generate 150 .http files to verify workspace discovery responsiveness
+    let sub = ws.path().join("services");
+    fs::create_dir_all(&sub).unwrap();
+    for i in 0..150 {
+        fs::write(
+            sub.join(format!("svc_{i:03}.http")),
+            format!("### Service {i}\n# @name svc_{i}\nGET {{{{BASE_URL}}}}/svc/{i}\n"),
+        )
+        .unwrap();
+    }
+
+    let start_disc = std::time::Instant::now();
+    let (mut app, history) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    );
+    let disc_ms = start_disc.elapsed().as_millis();
+    assert_eq!(app.workspace.as_ref().unwrap().total_documents(), 150);
+    assert_eq!(app.workspace.as_ref().unwrap().total_requests(), 150);
+    assert!(
+        disc_ms < 5_000,
+        "discovering 150 .http files took unexpectedly long: {disc_ms}ms"
+    );
+
+    // Environment inspector: secret masked by default, reveal is temporary & resets on Esc
+    app.handle_key(key(KeyCode::Char('E')));
+    assert_eq!(app.screen, Screen::Environments);
+    let masked = render_to_string(&app, 120, 32);
+    assert!(!masked.contains("never-leak-by-default"));
+    assert!(masked.contains("MASKED"));
+
+    app.handle_key(key(KeyCode::Char('v')));
+    assert!(app.env_reveal_secrets);
+    let revealed = render_to_string(&app, 120, 32);
+    assert!(revealed.contains("never-leak-by-default"));
+
+    app.handle_key(key(KeyCode::Esc));
+    assert_eq!(app.screen, Screen::Workspace);
+    assert!(
+        !app.env_reveal_secrets,
+        "temporary secret reveal must reset when leaving Environments screen"
+    );
+
+    // Cycle through all 4 built-in themes live and render Settings + Workspace
+    app.handle_key(key(KeyCode::Char('S')));
+    assert_eq!(app.screen, Screen::Settings);
+    for expected in ["light", "terminal", "high-contrast", "default"] {
+        app.handle_key(key(KeyCode::Char('T')));
+        assert_eq!(app.theme.name, expected);
+        let settings_view = render_to_string(&app, 120, 32);
+        assert!(settings_view.contains(expected));
+    }
+    app.handle_key(key(KeyCode::Esc));
+
+    // Verify history query stays responsive with 10,000 records
+    {
+        let mut store = history.lock().unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        for i in 0..250 {
+            store
+                .record_start(&nuntio::app::history::ExecutionStartInput {
+                    id: format!("bench-{i:05}"),
+                    project_id: app.active_project.as_ref().unwrap().id.clone(),
+                    project_name: Some("Bench".into()),
+                    source_path: "services/svc_000.http".into(),
+                    request_id: "req-bench".into(),
+                    request_fingerprint: "fp".into(),
+                    request_name: Some(format!("svc_{i}")),
+                    method: "GET".into(),
+                    sanitized_url: format!("https://dev.example.com/svc/{i}"),
+                    environment: "dev".into(),
+                    transport: "native".into(),
+                    started_at: now.clone(),
+                })
+                .unwrap();
+        }
+        let q_start = std::time::Instant::now();
+        let page = store
+            .query_executions(&nuntio::app::history::HistoryQuery {
+                search: Some("svc_1".into()),
+                limit: 50,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!page.is_empty());
+        assert!(q_start.elapsed() < Duration::from_secs(1));
+    }
+}

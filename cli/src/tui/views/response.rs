@@ -1,0 +1,988 @@
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{List, ListItem, Paragraph, Tabs, Wrap};
+
+use crate::app::execution::ExecutionPhase;
+use crate::app::history::format_relative_timestamp;
+use crate::app::sanitize::{sanitize_terminal_inline, sanitize_terminal_text};
+use crate::tui::action::{InputPurpose, Panel, ResponseTab};
+use crate::tui::app::{InspectedResponse, TuiApp};
+use crate::tui::json_view::highlight_json_lines;
+use crate::tui::views::{format_bytes, format_duration_clock, panel_block};
+
+pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    let focused = app.focused_panel == Panel::Response;
+
+    let (title, has_events) = match &app.inspected_response {
+        Some(InspectedResponse::Live(id)) => {
+            if let Some(exec) = app.executions.get(id) {
+                let status_part = match exec.status {
+                    Some(code) => format!("{code}"),
+                    None => exec.phase.label().to_string(),
+                };
+                let time_part = if exec.phase.is_active() {
+                    format_duration_clock(exec.elapsed_ms())
+                } else {
+                    format!("{}ms", exec.elapsed_ms())
+                };
+                let state_extra = if exec.is_sse && exec.phase == ExecutionPhase::Streaming {
+                    " · STREAMING"
+                } else if exec.phase == ExecutionPhase::Cancelled {
+                    " · CANCELLED"
+                } else if matches!(exec.phase, ExecutionPhase::Error(_)) {
+                    " · ERROR"
+                } else {
+                    ""
+                };
+                (
+                    format!(
+                        "RESPONSE · {status_part} · {time_part} · {}{state_extra}",
+                        format_bytes(exec.received_bytes)
+                    ),
+                    exec.is_sse,
+                )
+            } else {
+                ("RESPONSE".to_string(), false)
+            }
+        }
+        Some(InspectedResponse::Historical(detail)) => {
+            let rec = &detail.record;
+            let status_part = rec
+                .status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| rec.completion_state.as_str().to_uppercase());
+            let dur = rec
+                .total_ms
+                .map(|m| format!("{m}ms"))
+                .unwrap_or_else(|| "-".into());
+            (
+                format!(
+                    "RESPONSE [HISTORY] · {status_part} · {dur} · {}",
+                    format_bytes(rec.received_bytes)
+                ),
+                false,
+            )
+        }
+        None => ("RESPONSE".to_string(), false),
+    };
+
+    let block = panel_block(title, focused, theme);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let tabs_slice: &[ResponseTab] = if has_events {
+        &ResponseTab::WITH_SSE
+    } else {
+        &ResponseTab::BASE
+    };
+
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+
+    let tab_titles: Vec<Line<'_>> = tabs_slice.iter().map(|t| Line::from(t.title())).collect();
+    let sel_tab_idx = tabs_slice
+        .iter()
+        .position(|t| *t == app.response_tab)
+        .unwrap_or(0);
+    let tabs = Tabs::new(tab_titles)
+        .select(sel_tab_idx)
+        .style(Style::default().fg(theme.muted))
+        .highlight_style(
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        )
+        .divider(" | ");
+    frame.render_widget(tabs, layout[0]);
+
+    let body_area = layout[1];
+    match app.response_tab {
+        ResponseTab::Body => render_response_body_tab(frame, body_area, app),
+        ResponseTab::Headers => render_response_headers_tab(frame, body_area, app),
+        ResponseTab::Stats => render_response_stats_tab(frame, body_area, app),
+        ResponseTab::History => render_response_history_tab(frame, body_area, app),
+        ResponseTab::Events => render_response_events_tab(frame, body_area, app),
+    }
+}
+
+fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+
+    let Some(inspected) = &app.inspected_response else {
+        let p = Paragraph::new(vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  No response yet.",
+                Style::default().fg(theme.foreground),
+            )),
+            Line::from(Span::styled(
+                "  Press `r` to execute the selected request explicitly, or inspect History.",
+                Style::default().fg(theme.muted),
+            )),
+        ]);
+        frame.render_widget(p, area);
+        return;
+    };
+
+    // Handle active connecting / pre-header error clearly
+    if let InspectedResponse::Live(id) = inspected
+        && let Some(exec) = app.executions.get(id)
+    {
+        if exec.phase == ExecutionPhase::Connecting {
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!(
+                            "  Connecting to {} ({})…",
+                            sanitize_terminal_inline(&exec.snapshot.sanitized_url),
+                            format_duration_clock(exec.elapsed_ms())
+                        ),
+                        Style::default()
+                            .fg(theme.streaming)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        "  Press `c` to cancel.",
+                        Style::default().fg(theme.muted),
+                    )),
+                ]),
+                area,
+            );
+            return;
+        }
+        if let ExecutionPhase::Error(err_msg) = &exec.phase
+            && exec.retained_body.is_empty()
+        {
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        format!(
+                            "  Transport error ({})",
+                            exec.error_category.as_deref().unwrap_or("error")
+                        ),
+                        Style::default()
+                            .fg(theme.error)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!("  {}", sanitize_terminal_inline(err_msg)),
+                        Style::default().fg(theme.foreground),
+                    )),
+                ])
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+            return;
+        }
+    }
+
+    // Check if historical payload was not retained / pruned
+    if let Some(reason) = app.inspected_payload_missing_reason() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(
+                    format!(
+                        "  {}",
+                        app.inspected_capture_state_label()
+                            .unwrap_or("Payload unavailable")
+                    ),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  {reason}"),
+                    Style::default().fg(theme.muted),
+                )),
+            ])
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+
+    // Optional info strip (search bar, filter indicator, truncation warning, JSONPath breadcrumb)
+    let searching = matches!(app.active_input, Some((InputPurpose::ResponseSearch, _)));
+    let mut banners: Vec<Line<'_>> = Vec::new();
+    if searching {
+        banners.push(Line::from(vec![
+            Span::styled(
+                " Search: ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}_", sanitize_terminal_inline(&app.response_search)),
+                Style::default().fg(theme.foreground),
+            ),
+        ]));
+    } else if !app.response_search.is_empty() {
+        banners.push(Line::from(vec![
+            Span::styled(" Search: ", Style::default().fg(theme.accent)),
+            Span::styled(
+                sanitize_terminal_inline(&app.response_search),
+                Style::default().fg(theme.foreground),
+            ),
+        ]));
+    }
+    if let Some(filter) = &app.applied_filter {
+        let trunc = if filter.truncated { " [TRUNCATED]" } else { "" };
+        banners.push(Line::from(vec![
+            Span::styled(
+                " jq filter: ",
+                Style::default()
+                    .fg(theme.streaming)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{}{trunc}", sanitize_terminal_inline(&filter.expression)),
+                Style::default().fg(theme.foreground),
+            ),
+            Span::styled("  (X clear)", Style::default().fg(theme.muted)),
+        ]));
+    }
+    if let Some(label) = app.inspected_capture_state_label()
+        && label == "Payload truncated"
+    {
+        banners.push(Line::from(Span::styled(
+            " ! Retained body was truncated at configured capture limit.",
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+    if app.response_tree_mode
+        && let Some(path) = app.json_tree.as_ref().and_then(|t| t.selected_path())
+    {
+        banners.push(Line::from(vec![
+            Span::styled(
+                " JSONPath: ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                sanitize_terminal_inline(&path),
+                Style::default().fg(theme.foreground),
+            ),
+            Span::styled(
+                "  (h/l fold  y copy val  Y copy path  t text)",
+                Style::default().fg(theme.muted),
+            ),
+        ]));
+    }
+
+    let content_area = if !banners.is_empty() && area.height > banners.len() as u16 + 1 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(banners.len() as u16), Constraint::Min(1)])
+            .split(area);
+        frame.render_widget(Paragraph::new(banners), split[0]);
+        split[1]
+    } else {
+        area
+    };
+
+    // Interactive JSON Tree mode (Section 32)
+    if app.response_tree_mode
+        && let Some(tree) = &app.json_tree
+    {
+        let rows = tree.visible_rows();
+        let vh = content_area.height as usize;
+        let scroll = if vh > 0 && tree.selected >= vh {
+            tree.selected - vh + 1
+        } else {
+            0
+        };
+        let items: Vec<ListItem<'_>> = rows
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(vh.max(1))
+            .map(|(i, r)| {
+                let is_sel = i == tree.selected;
+                let bg = if is_sel {
+                    theme.selection_background
+                } else {
+                    theme.background
+                };
+                let indent = "  ".repeat(r.depth);
+                let caret = if r.is_container {
+                    if r.is_expanded { "v " } else { "> " }
+                } else {
+                    "  "
+                };
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{indent}{caret}{}", r.key_label),
+                        Style::default()
+                            .fg(if is_sel {
+                                theme.selection_foreground
+                            } else {
+                                theme.syntax_key
+                            })
+                            .bg(bg)
+                            .add_modifier(if is_sel {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled("  ", Style::default().bg(bg)),
+                ];
+                if !r.value_preview.is_empty() {
+                    spans.push(Span::styled(
+                        r.value_preview.clone(),
+                        Style::default()
+                            .fg(if is_sel {
+                                theme.selection_foreground
+                            } else {
+                                theme.syntax_string
+                            })
+                            .bg(bg),
+                    ));
+                    spans.push(Span::styled("  ", Style::default().bg(bg)));
+                }
+                spans.push(Span::styled(
+                    r.type_label.clone(),
+                    Style::default().fg(theme.muted).bg(bg),
+                ));
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        frame.render_widget(List::new(items), content_area);
+        return;
+    }
+
+    // Filtered text or raw/pretty body bytes
+    let raw_bytes: &[u8] = if let Some(filter) = &app.applied_filter {
+        filter.output.as_bytes()
+    } else {
+        app.current_inspected_bytes().unwrap_or(&[])
+    };
+
+    if raw_bytes.is_empty() {
+        let msg = if app
+            .current_inspected_live()
+            .is_some_and(|e| e.is_sse && e.phase == ExecutionPhase::Streaming)
+        {
+            "Connected to SSE stream — waiting for events…"
+        } else {
+            "(empty response body)"
+        };
+        frame.render_widget(
+            Paragraph::new(msg).style(Style::default().fg(theme.muted)),
+            content_area,
+        );
+        return;
+    }
+
+    let search_opt = if app.response_search.is_empty() {
+        None
+    } else {
+        Some(app.response_search.as_str())
+    };
+
+    let lines: Vec<Line<'static>> = if let Some(highlighted) =
+        highlight_json_lines(raw_bytes, app.response_pretty, theme, search_opt)
+    {
+        highlighted
+    } else if let Ok(text) = std::str::from_utf8(raw_bytes) {
+        let safe = sanitize_terminal_text(text);
+        safe.lines()
+            .map(|l| {
+                Line::from(Span::styled(
+                    l.to_string(),
+                    Style::default().fg(theme.foreground),
+                ))
+            })
+            .collect()
+    } else {
+        // Binary content: safe hex+ASCII preview (never decodes arbitrary bytes unsafely)
+        render_binary_preview_lines(raw_bytes, theme)
+    };
+
+    let mut paragraph = Paragraph::new(lines).scroll((
+        app.response_scroll.min(u16::MAX as usize) as u16,
+        app.response_hscroll.min(u16::MAX as usize) as u16,
+    ));
+    if app.response_wrap {
+        paragraph = paragraph.wrap(Wrap { trim: false });
+    }
+    frame.render_widget(paragraph, content_area);
+}
+
+fn render_binary_preview_lines(
+    bytes: &[u8],
+    theme: &crate::tui::theme::Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "Binary response payload ({}) — press `x` to export raw bytes to a file.",
+                format_bytes(bytes.len() as u64)
+            ),
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+
+    let max_preview = bytes.len().min(512);
+    for (row_idx, chunk) in bytes[..max_preview].chunks(16).enumerate() {
+        let offset = row_idx * 16;
+        let hex: String = chunk
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| {
+                if (0x20..=0x7e).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        lines.push(Line::from(vec![
+            Span::styled(format!("{offset:08x}  "), Style::default().fg(theme.muted)),
+            Span::styled(
+                format!("{hex:<47}  "),
+                Style::default().fg(theme.syntax_number),
+            ),
+            Span::styled(ascii, Style::default().fg(theme.foreground)),
+        ]));
+    }
+    if bytes.len() > max_preview {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "… ({} additional bytes omitted from preview)",
+                bytes.len() - max_preview
+            ),
+            Style::default().fg(theme.muted),
+        )));
+    }
+    lines
+}
+
+fn render_response_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    let headers = app.current_response_headers_display();
+    if headers.is_empty() {
+        let msg = match &app.inspected_response {
+            Some(InspectedResponse::Historical(d)) if !d.record.headers_retained => {
+                "Response headers were not retained (history.store_headers = false by default)."
+            }
+            _ => "No response headers available.",
+        };
+        frame.render_widget(
+            Paragraph::new(msg).style(Style::default().fg(theme.muted)),
+            area,
+        );
+        return;
+    }
+
+    let focused = app.focused_panel == Panel::Response;
+    let sel = app
+        .response_header_selected
+        .min(headers.len().saturating_sub(1));
+    let vh = area.height as usize;
+    let scroll = if vh > 0 && sel >= vh { sel - vh + 1 } else { 0 };
+
+    let items: Vec<ListItem<'_>> = headers
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(vh.max(1))
+        .map(|(i, (name, val))| {
+            let is_sel = focused && i == sel;
+            let bg = if is_sel {
+                theme.selection_background
+            } else {
+                theme.background
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if is_sel { "> " } else { "  " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<24}", sanitize_terminal_inline(name)),
+                    Style::default().fg(theme.syntax_key).bg(bg),
+                ),
+                Span::styled(
+                    sanitize_terminal_inline(val),
+                    Style::default()
+                        .fg(if is_sel {
+                            theme.selection_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .bg(bg),
+                ),
+            ]))
+        })
+        .collect();
+    frame.render_widget(List::new(items), area);
+}
+
+fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    let rows: Vec<(&str, String)> = match &app.inspected_response {
+        Some(InspectedResponse::Live(id)) => {
+            let Some(exec) = app.executions.get(id) else {
+                return;
+            };
+            vec![
+                ("Execution ID", exec.snapshot.id.clone()),
+                (
+                    "Endpoint",
+                    format!("{} {}", exec.snapshot.method, exec.snapshot.sanitized_url),
+                ),
+                ("Environment", exec.snapshot.environment.clone()),
+                ("Transport", format!("{:?}", exec.snapshot.transport)),
+                ("State", exec.phase.label().to_string()),
+                (
+                    "HTTP Status",
+                    exec.status
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                (
+                    "HTTP Version",
+                    exec.http_version.clone().unwrap_or_else(|| "-".into()),
+                ),
+                (
+                    "Time to headers",
+                    exec.headers_ms
+                        .map(|m| format!("{m} ms"))
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                ("Total duration", format!("{} ms", exec.elapsed_ms())),
+                (
+                    "Bytes received",
+                    format!(
+                        "{} ({} B)",
+                        format_bytes(exec.received_bytes),
+                        exec.received_bytes
+                    ),
+                ),
+                (
+                    "Bytes retained",
+                    format!(
+                        "{} ({} B){}",
+                        format_bytes(exec.retained_body.len() as u64),
+                        exec.retained_body.len(),
+                        if exec.body_truncated {
+                            " [TRUNCATED]"
+                        } else {
+                            ""
+                        }
+                    ),
+                ),
+                (
+                    "SSE stream",
+                    if exec.is_sse {
+                        format!(
+                            "yes ({} events retained, {} dropped)",
+                            exec.sse_events.len(),
+                            exec.sse_dropped_events
+                        )
+                    } else {
+                        "no".into()
+                    },
+                ),
+                (
+                    "Temporary overrides",
+                    if exec.snapshot.had_overrides {
+                        "yes (in-memory only)".into()
+                    } else {
+                        "no".into()
+                    },
+                ),
+                (
+                    "History persisted",
+                    if exec.persisted {
+                        "yes".into()
+                    } else if let Some(w) = &exec.persistence_warning {
+                        format!("no ({w})")
+                    } else {
+                        "pending / disabled".into()
+                    },
+                ),
+            ]
+        }
+        Some(InspectedResponse::Historical(detail)) => {
+            let rec = &detail.record;
+            vec![
+                ("Execution ID", rec.id.clone()),
+                ("Endpoint", format!("{} {}", rec.method, rec.sanitized_url)),
+                ("Source", rec.source_path.clone()),
+                ("Environment", rec.environment.clone()),
+                ("Transport", rec.transport.clone()),
+                ("Started", rec.started_at.clone()),
+                (
+                    "Completed",
+                    rec.completed_at.clone().unwrap_or_else(|| "-".into()),
+                ),
+                ("State", rec.completion_state.as_str().to_string()),
+                (
+                    "HTTP Status",
+                    rec.status
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                (
+                    "HTTP Version",
+                    rec.http_version.clone().unwrap_or_else(|| "-".into()),
+                ),
+                (
+                    "Time to headers",
+                    rec.headers_ms
+                        .map(|m| format!("{m} ms"))
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                (
+                    "Total duration",
+                    rec.total_ms
+                        .map(|m| format!("{m} ms"))
+                        .unwrap_or_else(|| "-".into()),
+                ),
+                (
+                    "Bytes received",
+                    format!(
+                        "{} ({} B)",
+                        format_bytes(rec.received_bytes),
+                        rec.received_bytes
+                    ),
+                ),
+                (
+                    "Request body",
+                    rec.request_body_state.display_label().to_string(),
+                ),
+                (
+                    "Response body",
+                    rec.response_body_state.display_label().to_string(),
+                ),
+            ]
+        }
+        None => {
+            frame.render_widget(
+                Paragraph::new("No execution statistics to display.")
+                    .style(Style::default().fg(theme.muted)),
+                area,
+            );
+            return;
+        }
+    };
+
+    let lines: Vec<Line<'_>> = rows
+        .into_iter()
+        .skip(app.response_scroll)
+        .map(|(k, v)| {
+            Line::from(vec![
+                Span::styled(format!("  {k:<20} "), Style::default().fg(theme.muted)),
+                Span::styled(
+                    sanitize_terminal_inline(&v),
+                    Style::default().fg(theme.foreground),
+                ),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_response_history_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    if app.request_history_rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No persisted execution history for this request yet.")
+                .style(Style::default().fg(theme.muted)),
+            area,
+        );
+        return;
+    }
+
+    let focused = app.focused_panel == Panel::Response;
+    let sel = app
+        .request_history_selected
+        .min(app.request_history_rows.len().saturating_sub(1));
+    let vh = area.height as usize;
+    let scroll = if vh > 0 && sel >= vh { sel - vh + 1 } else { 0 };
+
+    let items: Vec<ListItem<'_>> = app
+        .request_history_rows
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(vh.max(1))
+        .map(|(i, rec)| {
+            let is_sel = focused && i == sel;
+            let bg = if is_sel {
+                theme.selection_background
+            } else {
+                theme.background
+            };
+            let status_str = rec
+                .status
+                .map(|s| format!("{s:<3}"))
+                .unwrap_or_else(|| "---".into());
+            let status_color = rec
+                .status
+                .map(|s| theme.status_color(s))
+                .unwrap_or(theme.error);
+            let dur = rec
+                .total_ms
+                .map(|m| format!("{m:>5}ms"))
+                .unwrap_or_else(|| "    - ".into());
+            let rel_time = format_relative_timestamp(&rec.started_at);
+            let body_tag = rec.response_body_state.as_str();
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if is_sel { "> " } else { "  " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{status_str} "),
+                    Style::default()
+                        .fg(status_color)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{dur}  "),
+                    Style::default().fg(theme.foreground).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<10} ", sanitize_terminal_inline(&rec.environment)),
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<11} ", rec.completion_state.as_str()),
+                    Style::default().fg(theme.muted).bg(bg),
+                ),
+                Span::styled(
+                    format!("{rel_time:<10} "),
+                    Style::default().fg(theme.muted).bg(bg),
+                ),
+                Span::styled(
+                    format!("[{body_tag}]"),
+                    Style::default().fg(theme.muted).bg(bg),
+                ),
+            ]))
+        })
+        .collect();
+
+    frame.render_widget(List::new(items), area);
+}
+
+fn render_response_events_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    let Some(exec) = app.current_inspected_live() else {
+        frame.render_widget(
+            Paragraph::new("No active SSE stream selected.")
+                .style(Style::default().fg(theme.muted)),
+            area,
+        );
+        return;
+    };
+
+    let banner_line = {
+        let mut parts = vec![
+            Span::styled(
+                format!(" {} ", exec.phase.label()),
+                Style::default()
+                    .fg(if exec.phase == ExecutionPhase::Streaming {
+                        theme.streaming
+                    } else if exec.phase == ExecutionPhase::Cancelled {
+                        theme.warning
+                    } else {
+                        theme.success
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "· {} · {} · {} rx",
+                    exec.http_version.as_deref().unwrap_or("HTTP"),
+                    format_duration_clock(exec.elapsed_ms()),
+                    format_bytes(exec.received_bytes)
+                ),
+                Style::default().fg(theme.foreground),
+            ),
+        ];
+        if app.sse_display_paused {
+            parts.push(Span::styled(
+                " · [DISPLAY PAUSED — stream live]",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if app.sse_follow_tail {
+            parts.push(Span::styled(
+                " · [FOLLOW]",
+                Style::default().fg(theme.streaming),
+            ));
+        }
+        if exec.sse_dropped_events > 0 {
+            parts.push(Span::styled(
+                format!(" · {} older dropped", exec.sse_dropped_events),
+                Style::default().fg(theme.warning),
+            ));
+        }
+        Line::from(parts)
+    };
+
+    let events = app.filtered_sse_events();
+    let searching = matches!(app.active_input, Some((InputPurpose::EventSearch, _)));
+
+    let top_rows = if searching || !app.sse_event_search.is_empty() {
+        2
+    } else {
+        1
+    };
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(top_rows),
+            Constraint::Percentage(55),
+            Constraint::Min(3),
+        ])
+        .split(area);
+
+    let mut header_lines = vec![banner_line];
+    if searching || !app.sse_event_search.is_empty() {
+        header_lines.push(Line::from(vec![
+            Span::styled(" Event filter: ", Style::default().fg(theme.accent)),
+            Span::styled(
+                format!(
+                    "{}{}",
+                    sanitize_terminal_inline(&app.sse_event_search),
+                    if searching { "_" } else { "" }
+                ),
+                Style::default().fg(theme.foreground),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(header_lines), split[0]);
+
+    if events.is_empty() {
+        let msg = if exec.phase == ExecutionPhase::Streaming {
+            "  Waiting for events… (connection established; press `c` to cancel)"
+        } else if !app.sse_event_search.is_empty() {
+            "  No SSE events match the current filter."
+        } else {
+            "  Stream closed with no events."
+        };
+        frame.render_widget(
+            Paragraph::new(msg).style(Style::default().fg(theme.muted)),
+            split[1],
+        );
+        return;
+    }
+
+    let sel = app.sse_event_selected.min(events.len().saturating_sub(1));
+    let vh = split[1].height as usize;
+    let scroll = if vh > 0 && sel >= vh { sel - vh + 1 } else { 0 };
+
+    let items: Vec<ListItem<'_>> = events
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(vh.max(1))
+        .map(|(i, ev)| {
+            let is_sel = i == sel;
+            let bg = if is_sel {
+                theme.selection_background
+            } else {
+                theme.background
+            };
+            let clock = format_duration_clock(ev.elapsed_ms);
+            let id_str = ev.id.as_deref().unwrap_or("-");
+            let preview_raw = sanitize_terminal_inline(&ev.data);
+            let preview: String = preview_raw.chars().take(60).collect();
+            let inc_tag = if ev.incomplete { " [INCOMPLETE]" } else { "" };
+
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if is_sel { "> " } else { "  " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{clock}  "),
+                    Style::default().fg(theme.muted).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<18} ", sanitize_terminal_inline(&ev.event_type)),
+                    Style::default()
+                        .fg(theme.streaming)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:<8} ", sanitize_terminal_inline(id_str)),
+                    Style::default().fg(theme.muted).bg(bg),
+                ),
+                Span::styled(
+                    format!("{preview}{inc_tag}"),
+                    Style::default()
+                        .fg(if is_sel {
+                            theme.selection_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .bg(bg),
+                ),
+            ]))
+        })
+        .collect();
+    frame.render_widget(List::new(items), split[1]);
+
+    // Selected event detail pane
+    if let Some(ev) = events.get(sel) {
+        let detail_block = panel_block(
+            format!(
+                "SELECTED EVENT #{} · {} {}",
+                ev.sequence,
+                sanitize_terminal_inline(&ev.event_type),
+                if ev.incomplete { "[INCOMPLETE]" } else { "" }
+            ),
+            false,
+            theme,
+        );
+        let detail_inner = detail_block.inner(split[2]);
+        frame.render_widget(detail_block, split[2]);
+
+        let lines =
+            if let Some(json_lines) = highlight_json_lines(ev.data.as_bytes(), true, theme, None) {
+                json_lines
+            } else {
+                let safe = sanitize_terminal_text(&ev.data);
+                safe.lines()
+                    .map(|l| {
+                        Line::from(Span::styled(
+                            l.to_string(),
+                            Style::default().fg(theme.foreground),
+                        ))
+                    })
+                    .collect()
+            };
+        frame.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }),
+            detail_inner,
+        );
+    }
+}

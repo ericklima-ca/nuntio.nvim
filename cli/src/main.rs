@@ -30,6 +30,7 @@ use nuntio::redact::redact_url;
 use nuntio::resolver::resolve_request_with_mode;
 use nuntio::stdio::run_stdio_transport;
 use nuntio::transport::TransportMode;
+use nuntio::tui::{app::TuiLaunchOptions, run_tui};
 use uuid::Uuid;
 
 #[tokio::main]
@@ -51,6 +52,15 @@ async fn main() -> ExitCode {
     };
 
     let result = match cli.command {
+        Command::Tui(args) => {
+            run_tui(TuiLaunchOptions {
+                path: args.path,
+                project_alias: args.project,
+                env: args.env,
+                transport: args.transport.map(Into::into),
+            })
+            .await
+        }
         Command::List(args) => run_list(&args.file),
         Command::Run(args) => run_request(args).await,
         // Machine stdio transport boundary must NEVER initialize app services or write history.

@@ -19,6 +19,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Launch the interactive standalone terminal UI
+    Tui(TuiArgs),
     /// List executable requests in a file in order
     List(ListArgs),
     /// Execute a request from an .http or .rest file
@@ -34,6 +36,25 @@ pub enum Command {
     /// Query and maintain persistent execution history
     #[command(subcommand)]
     History(HistoryCommand),
+}
+
+#[derive(Debug, Args)]
+pub struct TuiArgs {
+    /// Optional path to a project directory or .http/.rest file
+    #[arg(conflicts_with = "project")]
+    pub path: Option<PathBuf>,
+
+    /// Open a registered project by alias
+    #[arg(long, conflicts_with = "path")]
+    pub project: Option<String>,
+
+    /// Override initial environment profile
+    #[arg(long)]
+    pub env: Option<String>,
+
+    /// Override HTTP transport backend (`native` or `curl`)
+    #[arg(long, value_enum)]
+    pub transport: Option<CliTransport>,
 }
 
 #[derive(Debug, Args)]

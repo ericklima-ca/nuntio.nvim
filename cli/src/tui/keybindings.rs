@@ -1,0 +1,470 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::Path;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde::Deserialize;
+
+use crate::app::paths::AppPaths;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyChord {
+    pub code: KeyCode,
+    pub modifiers: KeyModifiers,
+}
+
+impl KeyChord {
+    pub fn from_event(ev: KeyEvent) -> Self {
+        let mut mods = ev.modifiers;
+        // Crossterm reports SHIFT alongside uppercase Char('E'); normalize so `E` matches `Char('E')`
+        if let KeyCode::Char(c) = ev.code
+            && (c.is_ascii_uppercase() || !c.is_ascii_alphanumeric())
+        {
+            mods.remove(KeyModifiers::SHIFT);
+        }
+        Self {
+            code: ev.code,
+            modifiers: mods,
+        }
+    }
+
+    pub fn char(c: char) -> Self {
+        Self {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    pub fn ctrl(c: char) -> Self {
+        Self {
+            code: KeyCode::Char(c.to_ascii_lowercase()),
+            modifiers: KeyModifiers::CONTROL,
+        }
+    }
+
+    pub fn plain(code: KeyCode) -> Self {
+        Self {
+            code,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    pub fn display_label(self) -> String {
+        let mut prefix = String::new();
+        if self.modifiers.contains(KeyModifiers::CONTROL) {
+            prefix.push_str("Ctrl-");
+        }
+        if self.modifiers.contains(KeyModifiers::ALT) {
+            prefix.push_str("Alt-");
+        }
+        if self.modifiers.contains(KeyModifiers::SHIFT) {
+            prefix.push_str("Shift-");
+        }
+        let key = match self.code {
+            KeyCode::Char(' ') => "Space".to_string(),
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Enter => "Enter".to_string(),
+            KeyCode::Esc => "Esc".to_string(),
+            KeyCode::Tab => "Tab".to_string(),
+            KeyCode::BackTab => "Shift-Tab".to_string(),
+            KeyCode::Up => "Up".to_string(),
+            KeyCode::Down => "Down".to_string(),
+            KeyCode::Left => "Left".to_string(),
+            KeyCode::Right => "Right".to_string(),
+            KeyCode::PageUp => "PgUp".to_string(),
+            KeyCode::PageDown => "PgDn".to_string(),
+            KeyCode::Home => "Home".to_string(),
+            KeyCode::End => "End".to_string(),
+            KeyCode::Backspace => "Bksp".to_string(),
+            KeyCode::Delete => "Del".to_string(),
+            KeyCode::F(n) => format!("F{n}"),
+            _ => "Key".to_string(),
+        };
+        if matches!(self.code, KeyCode::BackTab) {
+            key
+        } else {
+            format!("{prefix}{key}")
+        }
+    }
+}
+
+pub fn parse_key_chord(raw: &str) -> Result<KeyChord, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("key binding cannot be empty".to_string());
+    }
+
+    // Special literal single-character keys like "-"
+    if trimmed == "-" {
+        return Ok(KeyChord::char('-'));
+    }
+
+    let mut modifiers = KeyModifiers::NONE;
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    let key_part = if parts.len() > 1 {
+        for &m in &parts[..parts.len() - 1] {
+            match m.to_ascii_lowercase().as_str() {
+                "ctrl" | "c" => modifiers |= KeyModifiers::CONTROL,
+                "alt" | "meta" | "m" => modifiers |= KeyModifiers::ALT,
+                "shift" | "s" => modifiers |= KeyModifiers::SHIFT,
+                other => return Err(format!("unknown modifier '{other}' in '{raw}'")),
+            }
+        }
+        parts[parts.len() - 1]
+    } else {
+        trimmed
+    };
+
+    let code = match key_part.to_ascii_lowercase().as_str() {
+        "enter" | "cr" | "return" => KeyCode::Enter,
+        "esc" | "escape" => KeyCode::Esc,
+        "tab" => {
+            if modifiers.contains(KeyModifiers::SHIFT) {
+                modifiers.remove(KeyModifiers::SHIFT);
+                KeyCode::BackTab
+            } else {
+                KeyCode::Tab
+            }
+        }
+        "backtab" => KeyCode::BackTab,
+        "space" => KeyCode::Char(' '),
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "pageup" | "pgup" => KeyCode::PageUp,
+        "pagedown" | "pgdn" => KeyCode::PageDown,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "backspace" | "bs" => KeyCode::Backspace,
+        "delete" | "del" => KeyCode::Delete,
+        _ => {
+            let mut chars = key_part.chars();
+            let Some(ch) = chars.next() else {
+                return Err(format!("missing key in '{raw}'"));
+            };
+            if chars.next().is_some() {
+                return Err(format!("unknown key name '{key_part}' in '{raw}'"));
+            }
+            if modifiers.contains(KeyModifiers::SHIFT) && ch.is_ascii_alphabetic() {
+                modifiers.remove(KeyModifiers::SHIFT);
+                KeyCode::Char(ch.to_ascii_uppercase())
+            } else {
+                KeyCode::Char(ch)
+            }
+        }
+    };
+
+    Ok(KeyChord { code, modifiers })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BindableAction {
+    MoveDown,
+    MoveUp,
+    MoveLeft,
+    MoveRight,
+    NextPanel,
+    PrevPanel,
+    Activate,
+    Search,
+    ExecuteRequest,
+    CancelExecution,
+    EditSource,
+    OpenEnvironments,
+    OpenProjects,
+    OpenHistory,
+    OpenSettings,
+    OpenFilter,
+    OpenCommandPalette,
+    FuzzyFindRequest,
+    ToggleFavorite,
+    RefreshWorkspace,
+    CopyContextual,
+    ExportResponse,
+    TogglePrettyRaw,
+    ToggleJsonTree,
+    ToggleWrap,
+    ToggleFollowTail,
+    TogglePauseDisplay,
+    ToggleRevealSecrets,
+    CycleTheme,
+    CompareHistory,
+    ResetOverride,
+    ResetAllOverrides,
+    Help,
+    Back,
+    Quit,
+}
+
+impl BindableAction {
+    pub fn from_config_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "move_down" => Some(Self::MoveDown),
+            "move_up" => Some(Self::MoveUp),
+            "move_left" => Some(Self::MoveLeft),
+            "move_right" => Some(Self::MoveRight),
+            "next_panel" => Some(Self::NextPanel),
+            "prev_panel" => Some(Self::PrevPanel),
+            "activate" => Some(Self::Activate),
+            "search" => Some(Self::Search),
+            "execute_request" | "run" => Some(Self::ExecuteRequest),
+            "cancel_execution" | "cancel" => Some(Self::CancelExecution),
+            "edit_source" | "edit" => Some(Self::EditSource),
+            "open_environments" | "environments" => Some(Self::OpenEnvironments),
+            "open_projects" | "projects" => Some(Self::OpenProjects),
+            "open_history" | "history" => Some(Self::OpenHistory),
+            "open_settings" | "settings" => Some(Self::OpenSettings),
+            "open_filter" | "filter" => Some(Self::OpenFilter),
+            "command_palette" => Some(Self::OpenCommandPalette),
+            "fuzzy_find" => Some(Self::FuzzyFindRequest),
+            "toggle_favorite" => Some(Self::ToggleFavorite),
+            "refresh_workspace" | "refresh" => Some(Self::RefreshWorkspace),
+            "copy" => Some(Self::CopyContextual),
+            "export" => Some(Self::ExportResponse),
+            "toggle_pretty" => Some(Self::TogglePrettyRaw),
+            "toggle_json_tree" => Some(Self::ToggleJsonTree),
+            "toggle_wrap" => Some(Self::ToggleWrap),
+            "toggle_follow_tail" => Some(Self::ToggleFollowTail),
+            "toggle_pause_display" => Some(Self::TogglePauseDisplay),
+            "toggle_reveal_secrets" => Some(Self::ToggleRevealSecrets),
+            "cycle_theme" => Some(Self::CycleTheme),
+            "compare_history" => Some(Self::CompareHistory),
+            "reset_override" => Some(Self::ResetOverride),
+            "reset_all_overrides" => Some(Self::ResetAllOverrides),
+            "help" => Some(Self::Help),
+            "back" => Some(Self::Back),
+            "quit" => Some(Self::Quit),
+            _ => None,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::MoveDown => "Move selection / scroll down",
+            Self::MoveUp => "Move selection / scroll up",
+            Self::MoveLeft => "Previous tab / collapse node",
+            Self::MoveRight => "Next tab / expand node",
+            Self::NextPanel => "Focus next panel",
+            Self::PrevPanel => "Focus previous panel",
+            Self::Activate => "Open / inspect / edit item",
+            Self::Search => "Search within current panel",
+            Self::ExecuteRequest => "Execute selected request explicitly",
+            Self::CancelExecution => "Cancel active execution",
+            Self::EditSource => "Open request source in external editor",
+            Self::OpenEnvironments => "Open environment manager & provenance",
+            Self::OpenProjects => "Open project selector",
+            Self::OpenHistory => "Open execution history browser",
+            Self::OpenSettings => "Open settings & configuration provenance",
+            Self::OpenFilter => "Filter response with jq",
+            Self::OpenCommandPalette => "Open searchable command palette",
+            Self::FuzzyFindRequest => "Fuzzy-find request in workspace",
+            Self::ToggleFavorite => "Toggle favorite on selected request/project",
+            Self::RefreshWorkspace => "Refresh workspace files from disk",
+            Self::CopyContextual => "Copy selected value / body / header",
+            Self::ExportResponse => "Export raw response body to file",
+            Self::TogglePrettyRaw => "Toggle pretty JSON / raw body",
+            Self::ToggleJsonTree => "Toggle interactive JSON tree view",
+            Self::ToggleWrap => "Toggle line wrapping",
+            Self::ToggleFollowTail => "Toggle SSE follow-tail",
+            Self::TogglePauseDisplay => "Pause / resume SSE display (keeps stream open)",
+            Self::ToggleRevealSecrets => "Temporarily reveal masked secrets",
+            Self::CycleTheme => "Switch color theme live",
+            Self::CompareHistory => "Compare current response with selected history entry",
+            Self::ResetOverride => "Reset selected temporary override",
+            Self::ResetAllOverrides => "Reset all temporary overrides for request",
+            Self::Help => "Toggle contextual help",
+            Self::Back => "Close overlay / return to workspace",
+            Self::Quit => "Close view or quit Nuntio",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KeyMap {
+    bindings: HashMap<KeyChord, BindableAction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeybindingsFile {
+    #[serde(default)]
+    bindings: BTreeMap<String, String>,
+}
+
+impl KeyMap {
+    pub fn defaults(vim_keybindings: bool) -> Self {
+        let mut bindings = HashMap::new();
+
+        // Standard navigation
+        bindings.insert(KeyChord::plain(KeyCode::Down), BindableAction::MoveDown);
+        bindings.insert(KeyChord::plain(KeyCode::Up), BindableAction::MoveUp);
+        bindings.insert(KeyChord::plain(KeyCode::Left), BindableAction::MoveLeft);
+        bindings.insert(KeyChord::plain(KeyCode::Right), BindableAction::MoveRight);
+        if vim_keybindings {
+            bindings.insert(KeyChord::char('j'), BindableAction::MoveDown);
+            bindings.insert(KeyChord::char('k'), BindableAction::MoveUp);
+            bindings.insert(KeyChord::char('h'), BindableAction::MoveLeft);
+            bindings.insert(KeyChord::char('l'), BindableAction::MoveRight);
+        }
+
+        bindings.insert(KeyChord::plain(KeyCode::Tab), BindableAction::NextPanel);
+        bindings.insert(KeyChord::plain(KeyCode::BackTab), BindableAction::PrevPanel);
+        bindings.insert(KeyChord::plain(KeyCode::Enter), BindableAction::Activate);
+        bindings.insert(KeyChord::plain(KeyCode::Esc), BindableAction::Back);
+
+        // Core workflow bindings (Section 25)
+        bindings.insert(KeyChord::char('/'), BindableAction::Search);
+        bindings.insert(KeyChord::char('r'), BindableAction::ExecuteRequest);
+        bindings.insert(KeyChord::char('c'), BindableAction::CancelExecution);
+        bindings.insert(KeyChord::char('e'), BindableAction::EditSource);
+        bindings.insert(KeyChord::char('E'), BindableAction::OpenEnvironments);
+        bindings.insert(KeyChord::char('p'), BindableAction::OpenProjects);
+        bindings.insert(KeyChord::char('f'), BindableAction::OpenFilter);
+        bindings.insert(KeyChord::char('H'), BindableAction::OpenHistory);
+        bindings.insert(KeyChord::char('S'), BindableAction::OpenSettings);
+        bindings.insert(KeyChord::char('y'), BindableAction::CopyContextual);
+        bindings.insert(KeyChord::char('?'), BindableAction::Help);
+        bindings.insert(KeyChord::char('q'), BindableAction::Quit);
+
+        // Productivity & inspection bindings
+        bindings.insert(KeyChord::char(':'), BindableAction::OpenCommandPalette);
+        bindings.insert(KeyChord::ctrl('p'), BindableAction::FuzzyFindRequest);
+        bindings.insert(KeyChord::char('*'), BindableAction::ToggleFavorite);
+        bindings.insert(KeyChord::char('R'), BindableAction::RefreshWorkspace);
+        bindings.insert(KeyChord::char('x'), BindableAction::ExportResponse);
+        bindings.insert(KeyChord::char('P'), BindableAction::TogglePrettyRaw);
+        bindings.insert(KeyChord::char('t'), BindableAction::ToggleJsonTree);
+        bindings.insert(KeyChord::char('w'), BindableAction::ToggleWrap);
+        bindings.insert(KeyChord::char('F'), BindableAction::ToggleFollowTail);
+        bindings.insert(KeyChord::char(' '), BindableAction::TogglePauseDisplay);
+        bindings.insert(KeyChord::char('v'), BindableAction::ToggleRevealSecrets);
+        bindings.insert(KeyChord::char('T'), BindableAction::CycleTheme);
+        bindings.insert(KeyChord::char('D'), BindableAction::CompareHistory);
+        bindings.insert(KeyChord::char('u'), BindableAction::ResetOverride);
+        bindings.insert(KeyChord::char('U'), BindableAction::ResetAllOverrides);
+
+        Self { bindings }
+    }
+
+    /// Load default keybindings merged with optional `~/.config/nuntio/keybindings.toml`.
+    /// Detects unknown action names, invalid keys, and conflicting bindings within the file.
+    pub fn load(vim_keybindings: bool, paths: &AppPaths) -> (Self, Vec<String>) {
+        let mut map = Self::defaults(vim_keybindings);
+        let file = paths.keybindings_file();
+        if !file.exists() {
+            return (map, Vec::new());
+        }
+        let warnings = map.apply_file(&file);
+        (map, warnings)
+    }
+
+    pub fn apply_file(&mut self, path: &Path) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                warnings.push(format!("failed to read {}: {e}", path.display()));
+                return warnings;
+            }
+        };
+        let parsed: KeybindingsFile = match toml::from_str(&raw) {
+            Ok(p) => p,
+            Err(e) => {
+                warnings.push(format!(
+                    "invalid keybindings TOML in {}: {e}",
+                    path.display()
+                ));
+                return warnings;
+            }
+        };
+
+        let mut seen_custom: HashMap<KeyChord, String> = HashMap::new();
+        for (action_name, key_str) in parsed.bindings {
+            let Some(action) = BindableAction::from_config_name(&action_name) else {
+                warnings.push(format!("unknown keybinding action '{action_name}'"));
+                continue;
+            };
+            let chord = match parse_key_chord(&key_str) {
+                Ok(c) => c,
+                Err(err) => {
+                    warnings.push(format!("keybinding '{action_name}': {err}"));
+                    continue;
+                }
+            };
+            if let Some(prev_action) = seen_custom.get(&chord) {
+                warnings.push(format!(
+                    "conflicting custom keybinding '{}': bound to both '{prev_action}' and '{action_name}'",
+                    chord.display_label()
+                ));
+                continue;
+            }
+            seen_custom.insert(chord, action_name);
+            // Remove existing primary binding for this action if rebinding
+            self.bindings.retain(|_, existing| *existing != action);
+            self.bindings.insert(chord, action);
+        }
+
+        warnings
+    }
+
+    pub fn resolve(&self, ev: KeyEvent) -> Option<BindableAction> {
+        self.bindings.get(&KeyChord::from_event(ev)).copied()
+    }
+
+    pub fn key_for(&self, action: BindableAction) -> Option<String> {
+        self.bindings
+            .iter()
+            .find(|(_, a)| **a == action)
+            .map(|(chord, _)| chord.display_label())
+    }
+
+    pub fn help_entries(&self) -> Vec<(String, &'static str)> {
+        let mut grouped: BTreeMap<BindableAction, Vec<String>> = BTreeMap::new();
+        for (chord, action) in &self.bindings {
+            grouped
+                .entry(*action)
+                .or_default()
+                .push(chord.display_label());
+        }
+        grouped
+            .into_iter()
+            .map(|(action, mut keys)| {
+                keys.sort();
+                (keys.join(" / "), action.description())
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_chords_and_detects_custom_conflicts() {
+        assert_eq!(parse_key_chord("Ctrl-p").unwrap(), KeyChord::ctrl('p'));
+        assert_eq!(
+            parse_key_chord("Shift-Tab").unwrap(),
+            KeyChord::plain(KeyCode::BackTab)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keybindings.toml");
+        fs::write(
+            &file,
+            r#"
+[bindings]
+execute_request = "x"
+cancel_execution = "x"
+unknown_cmd = "z"
+"#,
+        )
+        .unwrap();
+
+        let mut km = KeyMap::defaults(true);
+        let warnings = km.apply_file(&file);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().any(|w| w.contains("conflicting")));
+        assert!(warnings.iter().any(|w| w.contains("unknown")));
+    }
+}

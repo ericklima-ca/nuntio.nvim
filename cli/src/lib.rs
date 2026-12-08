@@ -12,6 +12,8 @@ pub mod output;
 pub mod redact;
 pub mod resolver;
 pub mod sse;
+pub mod sse_parser;
 pub mod stdio;
 pub mod transport;
+pub mod tui;
 pub mod vars;
