@@ -411,7 +411,7 @@ fn rejects_unsupported_features_and_unresolved_vars_without_leaking_secrets() {
             "auth.response.body.$.token",
         ),
         (
-            "# @assert status == 200\nGET https://example.com/ok",
+            "# @assert unknown_target == 200\nGET https://example.com/ok",
             "# @assert",
         ),
         (
@@ -424,15 +424,13 @@ fn rejects_unsupported_features_and_unresolved_vars_without_leaking_secrets() {
         ),
         ("# @curl-insecure\nGET https://example.com/ok", "--insecure"),
         (
-            "# @env-json-key tok = $.token\nGET https://example.com/ok",
-            "# @env-json-key",
+            "# @cookie-jar ./cookies.txt\nGET https://example.com/ok",
+            "# @cookie-jar",
         ),
-        ("# @jq .items\nGET https://example.com/ok", "# @jq"),
-        ("POST https://example.com/upload\n\n< ./payload.json", "<"),
-        ("GET https://example.com/robots.txt\n>>! ./out.txt", ">>!"),
+        ("# @load 10\nGET https://example.com/ok", "# @load"),
         (
-            "POST https://example.com/upload\nContent-Type: multipart/form-data\n\ntitle = Hello\nfile = < ./a.pdf",
-            "multipart/form-data",
+            "# @future-unsupported 1\nGET https://example.com/ok",
+            "# @future-unsupported",
         ),
         ("GET https://example.com/h3 HTTP/3", "HTTP/3"),
     ];
@@ -510,7 +508,8 @@ fn runs_supported_request_from_repo_demo_fixture_while_rejecting_unsupported_one
     assert!(body_json["uuid"].as_str().unwrap().len() == 36);
     assert!(body_json["random_id"].as_u64().unwrap() >= 1000);
 
-    // Selecting chained_request from the same file fails cleanly before sending.
+    // Selecting chained_request without an executed ChainStore fails cleanly before sending
+    // indicating the missing prerequisite request.
     let chained = select_request(
         &doc,
         &RequestSelector::Name("chained_request".into()),
@@ -518,7 +517,7 @@ fn runs_supported_request_from_repo_demo_fixture_while_rejecting_unsupported_one
     )
     .unwrap();
     let err = resolve_request(&doc, chained, &env, &demo_path).unwrap_err();
-    assert!(matches!(err, NuntioError::UnsupportedFeature { .. }));
+    assert!(matches!(err, NuntioError::Resolution { .. }));
     assert!(err.to_string().contains("create_session.response"));
 }
 

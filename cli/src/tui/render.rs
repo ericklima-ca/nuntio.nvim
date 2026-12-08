@@ -142,9 +142,18 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ));
     }
 
+    if app.workspace_loading {
+        left_spans.push(Span::styled(
+            "  [INDEXING…]",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if active_count > 0 {
         left_spans.push(Span::styled(
-            format!("  ~ {active_count} active"),
+            format!("  ~ {active_count} active (A)"),
             Style::default()
                 .fg(theme.streaming)
                 .add_modifier(Modifier::BOLD),
@@ -209,17 +218,20 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     "r Run  e Edit  / Find  Ctrl-P Fuzzy  * Fav  F Favs  R Refresh  E Env  H Hist  ? Help  q Quit"
                 }
                 Panel::Request => {
-                    "h/l Tab  Enter Edit  a Add  u/U Reset  r Run  e Source  v Reveal  E Env  ? Help"
+                    "h/l Tab  Space Toggle  Enter Edit  a Add  C cURL  Ctrl-E Body  u/U Reset  r Run  v Reveal  ? Help"
                 }
                 Panel::Response => match app.response_tab {
                     ResponseTab::Events => {
-                        "h/l Tab  c Cancel  F Follow  Space Pause Display  / Filter  y Copy  ? Help"
+                        "h/l Tab  c Cancel  F Follow  Space Pause Display  A Active  / Filter  y Copy  ? Help"
                     }
-                    ResponseTab::History => "h/l Tab  Enter Inspect  D Diff  r Run  ? Help",
+                    ResponseTab::History => {
+                        "h/l Tab  Enter Inspect  D Diff  A Active  r Run  ? Help"
+                    }
+                    ResponseTab::Tests => "h/l Tab  j/k Select  r Re-run  A Active  ? Help",
                     ResponseTab::Body => {
-                        "h/l Tab  P Raw/Pretty  t Tree  w Wrap  f jq  / Search  y Copy  x Export  c Cancel  ? Help"
+                        "h/l Tab  P Raw/Pretty  t Tree  b Table  w Wrap  f jq  A Active  / Search  y Copy  x Export  ? Help"
                     }
-                    _ => "h/l Tab  v Reveal  y Copy  r Run  c Cancel  ? Help",
+                    _ => "h/l Tab  v Reveal  y Copy  A Active  r Run  c Cancel  ? Help",
                 },
             },
         }

@@ -10,6 +10,7 @@ pub mod paths;
 pub mod projects;
 pub mod sanitize;
 pub mod session;
+pub mod tty_prompt;
 pub mod workspace;
 
 use std::path::Path;

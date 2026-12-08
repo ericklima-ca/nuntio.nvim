@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -9,12 +10,19 @@ use clap::Parser;
 use nuntio::app::AppContext;
 use nuntio::app::commands::{run_config_command, run_history_command, run_project_command};
 use nuntio::app::config::{CliConfigOverrides, EffectiveConfig, GlobalConfig};
+use nuntio::app::filters::{JqFilterOptions, run_jq_filter};
 use nuntio::app::history::{
     ExecutionCompletion, ExecutionFinishInput, ExecutionStartInput, HistoryStore,
 };
 use nuntio::app::paths::AppPaths;
 use nuntio::app::projects::unregistered_workspace_id;
+use nuntio::app::tty_prompt::{pick_request_interactive_tty, prompt_missing_vars_tty};
 use nuntio::app::workspace::compute_request_fingerprint;
+use nuntio::assertions::{AssertionSummary, AssertionTarget, run_assertions};
+use nuntio::chain::{
+    ChainRecord, ChainStore, SemanticRequestKey, extract_exported_variables,
+    resolve_dependency_order,
+};
 use nuntio::cli::{Cli, Command, OutputFormat, RunArgs, parse_file_location};
 use nuntio::curl::CurlTransport;
 use nuntio::document::parse_document;
@@ -23,11 +31,13 @@ use nuntio::error::{NuntioError, exit_code};
 use nuntio::executor::{CancelHandle, ExecuteOptions, Executor};
 use nuntio::index::{RequestSelector, select_request};
 use nuntio::output::{
-    write_body_response, write_json_response, write_jsonl_response,
-    write_jsonl_transport_pre_header_failure, write_list,
+    ResponseSummary, apply_redirect, write_body_response, write_json_from_buffered,
+    write_jsonl_response_with_capture, write_jsonl_transport_pre_header_failure, write_list,
 };
 use nuntio::redact::redact_url;
-use nuntio::resolver::resolve_request_with_mode;
+use nuntio::resolver::{
+    ResolveContext, collect_prompt_specs, merge_variables, resolve_request_plan,
+};
 use nuntio::stdio::run_stdio_transport;
 use nuntio::transport::TransportMode;
 use nuntio::tui::{app::TuiLaunchOptions, run_tui};
@@ -169,6 +179,60 @@ fn find_nearest_project_root(start_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn parse_cli_vars(raw_vars: &[String]) -> Result<BTreeMap<String, String>, NuntioError> {
+    let mut map = BTreeMap::new();
+    for entry in raw_vars {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(NuntioError::InvalidArgument(format!(
+                "invalid --var '{entry}': expected KEY=VALUE"
+            )));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(NuntioError::InvalidArgument(format!(
+                "invalid --var '{entry}': variable name cannot be empty"
+            )));
+        }
+        map.insert(key.to_string(), value.to_string());
+    }
+    Ok(map)
+}
+
+fn report_assertion_failures(summary: &AssertionSummary, context: Option<&str>) {
+    let mut stderr = io::stderr();
+    if let Some(ctx) = context {
+        let _ = writeln!(
+            stderr,
+            "assertions failed for prerequisite '{ctx}' ({}/{} passed):",
+            summary.passed, summary.total
+        );
+    } else {
+        let _ = writeln!(
+            stderr,
+            "assertions failed ({}/{} passed):",
+            summary.passed, summary.total
+        );
+    }
+    for res in &summary.results {
+        if res.ok {
+            let _ = writeln!(stderr, "  [PASS] {}", res.expr);
+        } else {
+            let detail = res
+                .message
+                .as_deref()
+                .map(|m| format!(" — {m}"))
+                .unwrap_or_else(|| {
+                    format!(
+                        " — expected {}, got {}",
+                        res.expected.as_deref().unwrap_or(""),
+                        res.actual.as_deref().unwrap_or("<missing>")
+                    )
+                });
+            let _ = writeln!(stderr, "  [FAIL] {}{detail}", res.expr);
+        }
+    }
+}
+
 async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
     let (file_path, file_line) =
         parse_file_location(&args.file).map_err(NuntioError::InvalidArgument)?;
@@ -184,6 +248,8 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                 .to_string(),
         ));
     }
+
+    let mut cli_vars = parse_cli_vars(&args.vars)?;
 
     let (content, request_dir, canonical_file) = read_request_file(&file_path)?;
     let doc = parse_document(&content);
@@ -220,7 +286,17 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         (None, None, Some(name), None, None) => RequestSelector::Name(name),
         (None, None, None, Some(index), None) => RequestSelector::Index(index),
         (None, None, None, None, Some(line)) => RequestSelector::Line(line),
-        (None, None, None, None, None) => RequestSelector::Single,
+        (None, None, None, None, None) => {
+            if doc.executable_blocks().len() > 1
+                && io::stdin().is_terminal()
+                && io::stderr().is_terminal()
+            {
+                let picked = pick_request_interactive_tty(&doc)?;
+                RequestSelector::Index(picked)
+            } else {
+                RequestSelector::Single
+            }
+        }
         _ => {
             return Err(NuntioError::InvalidArgument(
                 "specify at most one request selector (positional target, --name, --index, --line, or <file>:<line>)"
@@ -232,8 +308,211 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
     let mode: TransportMode = effective.transport.value;
     let env_profile = effective.environment.value.clone();
     let selected = select_request(&doc, &selector, &file_path)?;
+    let target_block_index = doc
+        .blocks
+        .iter()
+        .position(|b| std::ptr::eq(b, selected))
+        .ok_or_else(|| {
+            NuntioError::InvalidArgument("selected block not found in document".into())
+        })?;
     let env = resolve_env(&request_dir, &env_profile, None)?;
-    let resolved = resolve_request_with_mode(&doc, selected, &env, &file_path, mode)?;
+
+    // Validate the full transitive request dependency graph BEFORE sending any HTTP call.
+    let mut chain_store = ChainStore::new();
+    let mut dep_env_vars = env.vars.clone();
+    for (k, v) in &cli_vars {
+        dep_env_vars.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    let prereq_indices = resolve_dependency_order(
+        &doc,
+        target_block_index,
+        &canonical_file,
+        &dep_env_vars,
+        &chain_store,
+    )?;
+
+    if !prereq_indices.is_empty() && args.no_deps {
+        let names = prereq_indices
+            .iter()
+            .map(|&idx| {
+                let b = &doc.blocks[idx];
+                b.name
+                    .clone()
+                    .unwrap_or_else(|| format!("line {}", b.display_line()))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(NuntioError::InvalidArgument(format!(
+            "request depends on unexecuted prerequisite(s): {names} (remove --no-deps to run prerequisites automatically)"
+        )));
+    }
+
+    let (cancel_handle, cancel_rx) = CancelHandle::new();
+    let signal_task = spawn_cancel_listener(cancel_handle);
+
+    let executor = match mode {
+        TransportMode::Native => Executor::new()?,
+        TransportMode::Curl => Executor::with_curl(CurlTransport::default()),
+    };
+
+    let options = ExecuteOptions {
+        timeout: effective.timeout.value,
+        enforce_timeout_on_sse: args.timeout.is_some(),
+    };
+
+    // Execute transitive prerequisites in strict topological order (never writing prereq bodies to stdout).
+    for prereq_idx in prereq_indices {
+        let prereq_block = &doc.blocks[prereq_idx];
+        let prereq_label = prereq_block
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("line {}", prereq_block.display_line()));
+
+        let prereq_in_file = merge_variables(&doc, doc.shared_block(), prereq_block);
+        let mut prereq_env = env.vars.clone();
+        for (k, v) in chain_store.exported_var_values() {
+            prereq_env.insert(k, v);
+        }
+        let specs = collect_prompt_specs(&doc, prereq_block);
+        if let Err(err) =
+            prompt_missing_vars_tty(&specs, &prereq_in_file, &prereq_env, &mut cli_vars)
+        {
+            signal_task.abort();
+            return Err(err);
+        }
+
+        let ctx = ResolveContext {
+            mode,
+            chain_store: Some(&chain_store),
+            prompt_values: if cli_vars.is_empty() {
+                None
+            } else {
+                Some(&cli_vars)
+            },
+            preview_mode: false,
+        };
+        let prereq_plan = match resolve_request_plan(&doc, prereq_block, &env, &file_path, &ctx) {
+            Ok(p) => p,
+            Err(err) => {
+                signal_task.abort();
+                return Err(err);
+            }
+        };
+
+        let mut prereq_stream = match executor
+            .execute(&prereq_plan.request, options, cancel_rx.clone())
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                signal_task.abort();
+                return Err(err.into());
+            }
+        };
+
+        let mut prereq_body = Vec::new();
+        loop {
+            match prereq_stream.next_chunk().await {
+                Ok(Some(chunk)) => prereq_body.extend_from_slice(&chunk),
+                Ok(None) => break,
+                Err(err) => {
+                    signal_task.abort();
+                    return Err(err.into());
+                }
+            }
+        }
+
+        let prereq_head = prereq_stream.head().clone();
+        let prereq_timing = prereq_stream.timing();
+
+        if !prereq_plan.assertions.is_empty() {
+            let target = AssertionTarget {
+                status: prereq_head.status,
+                duration_ms: prereq_timing.total_ms,
+                headers: &prereq_head.headers,
+                body: &prereq_body,
+            };
+            let summary = run_assertions(&prereq_plan.assertions, &target);
+            if !summary.all_passed() {
+                signal_task.abort();
+                report_assertion_failures(&summary, Some(&prereq_label));
+                return Err(NuntioError::AssertionFailed {
+                    passed: summary.passed,
+                    failed: summary.failed,
+                    total: summary.total,
+                });
+            }
+        } else if (400..=599).contains(&prereq_head.status) {
+            signal_task.abort();
+            let _ = writeln!(
+                io::stderr(),
+                "prerequisite '{}' failed with HTTP {}; aborting chain",
+                prereq_label,
+                prereq_head.status
+            );
+            return Err(NuntioError::HttpStatus(prereq_head.status));
+        }
+
+        if let Some(redir) = &prereq_plan.redirect
+            && let Err(err) = apply_redirect(redir, &prereq_body)
+        {
+            signal_task.abort();
+            return Err(err);
+        }
+
+        let record = ChainRecord::from_completed(
+            prereq_plan.request.method.clone(),
+            prereq_plan.request.url.clone(),
+            prereq_plan
+                .request
+                .headers
+                .iter()
+                .map(|h| (h.name.clone(), h.value.clone()))
+                .collect(),
+            prereq_plan.request.body.clone(),
+            prereq_head.status,
+            prereq_head.headers,
+            prereq_body,
+        );
+        for exported in extract_exported_variables(&doc, prereq_block, &record) {
+            chain_store.set_exported(exported);
+        }
+        let key = SemanticRequestKey::from_doc(&doc, prereq_idx, &canonical_file);
+        chain_store.record_eligible(key, record);
+    }
+
+    // Prompt for any missing `# @prompt` / `# @secret` on the target request.
+    let target_in_file = merge_variables(&doc, doc.shared_block(), selected);
+    let mut target_env = env.vars.clone();
+    for (k, v) in chain_store.exported_var_values() {
+        target_env.insert(k, v);
+    }
+    let target_prompts = collect_prompt_specs(&doc, selected);
+    if let Err(err) =
+        prompt_missing_vars_tty(&target_prompts, &target_in_file, &target_env, &mut cli_vars)
+    {
+        signal_task.abort();
+        return Err(err);
+    }
+
+    let resolve_ctx = ResolveContext {
+        mode,
+        chain_store: Some(&chain_store),
+        prompt_values: if cli_vars.is_empty() {
+            None
+        } else {
+            Some(&cli_vars)
+        },
+        preview_mode: false,
+    };
+    let plan = match resolve_request_plan(&doc, selected, &env, &file_path, &resolve_ctx) {
+        Ok(p) => p,
+        Err(err) => {
+            signal_task.abort();
+            return Err(err);
+        }
+    };
+    let resolved = &plan.request;
 
     // Optional lazy metadata-only history recording (never creates config/state/cache dirs;
     // never fails execution if history DB is unavailable or read-only).
@@ -282,22 +561,9 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         });
     }
 
-    let (cancel_handle, cancel_rx) = CancelHandle::new();
-    let signal_task = spawn_cancel_listener(cancel_handle);
-
-    let executor = match mode {
-        TransportMode::Native => Executor::new()?,
-        TransportMode::Curl => Executor::with_curl(CurlTransport::default()),
-    };
-
-    let options = ExecuteOptions {
-        timeout: effective.timeout.value,
-        enforce_timeout_on_sse: args.timeout.is_some(),
-    };
-
     let started = Instant::now();
     let mut stdout = io::stdout();
-    let mut stream = match executor.execute(&resolved, options, cancel_rx).await {
+    let mut stream = match executor.execute(resolved, options, cancel_rx.clone()).await {
         Ok(stream) => stream,
         Err(err) => {
             signal_task.abort();
@@ -325,6 +591,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                         response_headers: None,
                         request_body: None,
                         response_body: None,
+                        assertions: None,
                     },
                     effective.max_payload_bytes.value,
                 );
@@ -336,15 +603,10 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         }
     };
 
-    let head_status = stream.head().status;
-    let head_version = stream.head().http_version.clone();
-    let head_ms = stream.head().headers_ms;
-    let head_is_sse = stream.head().is_sse;
+    let head = stream.head().clone();
     let resp_headers_opt = if effective.store_headers.value {
         Some(
-            stream
-                .head()
-                .headers
+            head.headers
                 .iter()
                 .map(|h| {
                     (
@@ -369,10 +631,104 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         None
     };
 
-    let summary_res = match args.output {
-        OutputFormat::Body => write_body_response(&mut stream, &mut stdout).await,
-        OutputFormat::Json => write_json_response(&resolved, &mut stream, &mut stdout).await,
-        OutputFormat::Jsonl => write_jsonl_response(&mut stream, &mut stdout).await,
+    let needs_post_processing =
+        !plan.assertions.is_empty() || plan.redirect.is_some() || plan.jq_filter.is_some();
+
+    let mut assertions_summary: Option<AssertionSummary> = None;
+
+    let summary_res: Result<ResponseSummary, NuntioError> = match args.output {
+        OutputFormat::Body if !needs_post_processing => {
+            write_body_response(&mut stream, &mut stdout).await
+        }
+        OutputFormat::Jsonl => {
+            let mut captured = Vec::new();
+            let capture_opt = if !plan.assertions.is_empty() || plan.redirect.is_some() {
+                Some(&mut captured)
+            } else {
+                None
+            };
+            match write_jsonl_response_with_capture(&mut stream, &mut stdout, capture_opt).await {
+                Ok(summary) => {
+                    if !plan.assertions.is_empty() {
+                        let target = AssertionTarget {
+                            status: head.status,
+                            duration_ms: summary.timing.total_ms,
+                            headers: &head.headers,
+                            body: &captured,
+                        };
+                        assertions_summary = Some(run_assertions(&plan.assertions, &target));
+                    }
+                    if let Some(redir) = &plan.redirect {
+                        apply_redirect(redir, &captured)?;
+                    }
+                    Ok(summary)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        OutputFormat::Body | OutputFormat::Json => {
+            let mut raw_body = Vec::new();
+            let read_res: Result<(), NuntioError> = loop {
+                match stream.next_chunk().await {
+                    Ok(Some(chunk)) => raw_body.extend_from_slice(&chunk),
+                    Ok(None) => break Ok(()),
+                    Err(err) => break Err(err.into()),
+                }
+            };
+            match read_res {
+                Err(err) => Err(err),
+                Ok(()) => {
+                    let timing = stream.timing();
+                    if !plan.assertions.is_empty() {
+                        let target = AssertionTarget {
+                            status: head.status,
+                            duration_ms: timing.total_ms,
+                            headers: &head.headers,
+                            body: &raw_body,
+                        };
+                        assertions_summary = Some(run_assertions(&plan.assertions, &target));
+                    }
+
+                    if let Some(redir) = &plan.redirect {
+                        apply_redirect(redir, &raw_body)?;
+                    }
+
+                    let display_body = if let Some(expr) = &plan.jq_filter {
+                        let out =
+                            run_jq_filter(expr, &raw_body, JqFilterOptions::default(), cancel_rx)
+                                .await?;
+                        out.stdout.into_bytes()
+                    } else {
+                        raw_body
+                    };
+
+                    match args.output {
+                        OutputFormat::Body => {
+                            stdout
+                                .write_all(&display_body)
+                                .map_err(|e| NuntioError::Output(e.to_string()))?;
+                            stdout
+                                .flush()
+                                .map_err(|e| NuntioError::Output(e.to_string()))?;
+                            Ok(ResponseSummary {
+                                status: head.status,
+                                body_bytes: stream.body_bytes(),
+                                timing,
+                            })
+                        }
+                        OutputFormat::Json => write_json_from_buffered(
+                            resolved,
+                            &head,
+                            timing,
+                            display_body,
+                            assertions_summary.as_ref(),
+                            &mut stdout,
+                        ),
+                        OutputFormat::Jsonl => unreachable!(),
+                    }
+                }
+            }
+        }
     };
 
     signal_task.abort();
@@ -401,25 +757,37 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             &ExecutionFinishInput {
                 id: exec_id,
                 completed_at: Utc::now().to_rfc3339(),
-                status: Some(head_status),
-                http_version: Some(head_version),
-                headers_ms: Some(head_ms),
+                status: Some(head.status),
+                http_version: Some(head.http_version.clone()),
+                headers_ms: Some(head.headers_ms),
                 total_ms: Some(timing.total_ms),
                 received_bytes: stream.body_bytes(),
                 completion_state: comp,
                 error_category: err_cat,
                 error_message: err_msg,
-                is_sse: head_is_sse,
+                is_sse: head.is_sse,
                 request_headers: req_headers_opt,
                 response_headers: resp_headers_opt,
                 request_body: None,
                 response_body: None,
+                assertions: assertions_summary.clone(),
             },
             effective.max_payload_bytes.value,
         );
     }
 
     let summary = summary_res?;
+
+    if let Some(ref assert_sum) = assertions_summary
+        && !assert_sum.all_passed()
+    {
+        report_assertion_failures(assert_sum, None);
+        return Err(NuntioError::AssertionFailed {
+            passed: assert_sum.passed,
+            failed: assert_sum.failed,
+            total: assert_sum.total,
+        });
+    }
 
     if args.fail_on_http_error && (400..=599).contains(&summary.status) {
         return Err(NuntioError::HttpStatus(summary.status));

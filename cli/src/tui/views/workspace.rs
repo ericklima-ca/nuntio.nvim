@@ -4,7 +4,6 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph, Tabs, Wrap};
 
-use crate::app::overrides::parse_url_query_params;
 use crate::app::sanitize::{sanitize_terminal_inline, sanitize_terminal_text};
 use crate::app::workspace::RequestValidationState;
 use crate::redact::{is_sensitive_name, redact_header_value};
@@ -17,6 +16,9 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     let focused = app.focused_panel == Panel::Workspace;
 
     let mut title = String::from("WORKSPACE");
+    if app.workspace_loading {
+        title.push_str(" [INDEXING…]");
+    }
     if app.favorites_only {
         title.push_str(" [FAVS]");
     }
@@ -56,7 +58,9 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     };
 
     if app.tree_rows.is_empty() {
-        let msg = if !app.workspace_search.is_empty() {
+        let msg = if app.workspace_loading {
+            "Indexing workspace files…"
+        } else if !app.workspace_search.is_empty() {
             "No requests match filter."
         } else if app.favorites_only {
             "No favorite requests yet.\nPress * on a request to star it."
@@ -385,17 +389,18 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     };
 
     match app.request_tab {
-        RequestTab::Params => render_params_tab(frame, body_area, app, &eff_block.url),
-        RequestTab::Headers => render_headers_tab(frame, body_area, app, doc, &eff_block),
+        RequestTab::Params => render_params_tab(frame, body_area, app),
+        RequestTab::Headers => render_headers_tab(frame, body_area, app),
         RequestTab::Body => render_body_tab(frame, body_area, app, &eff_block),
         RequestTab::Variables => render_variables_tab(frame, body_area, app),
+        RequestTab::Preview => render_preview_tab(frame, body_area, app),
         RequestTab::Source => render_source_tab(frame, body_area, app, doc, req),
     }
 }
 
-fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, url: &str) {
+fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
-    let (_, params, _) = parse_url_query_params(url);
+    let params = app.display_query_params();
     if params.is_empty() {
         frame.render_widget(
             Paragraph::new("No query parameters. Press `a` to add a temporary parameter override.")
@@ -425,31 +430,55 @@ fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, url: &str)
             } else {
                 sanitize_terminal_inline(&p.value)
             };
-            let mod_badge = if p.modified { " [Modified]" } else { "" };
+            let toggle_box = if p.enabled { "[x] " } else { "[ ] " };
+            let key_fg = if !p.enabled {
+                theme.muted
+            } else {
+                theme.syntax_key
+            };
+            let val_fg = if is_sel {
+                theme.selection_foreground
+            } else if !p.enabled {
+                theme.muted
+            } else {
+                theme.foreground
+            };
+            let badge = if !p.enabled {
+                " [Disabled]"
+            } else if p.modified {
+                " [Modified]"
+            } else {
+                ""
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(
                     if is_sel { "> " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<20}", sanitize_terminal_inline(&p.key)),
+                    toggle_box,
                     Style::default()
-                        .fg(theme.syntax_key)
-                        .bg(bg)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" ", Style::default().bg(bg)),
-                Span::styled(
-                    display_val,
-                    Style::default()
-                        .fg(if is_sel {
-                            theme.selection_foreground
+                        .fg(if p.enabled {
+                            theme.success
                         } else {
-                            theme.foreground
+                            theme.muted
                         })
                         .bg(bg),
                 ),
-                Span::styled(mod_badge, Style::default().fg(theme.warning).bg(bg)),
+                Span::styled(
+                    format!("{:<18}", sanitize_terminal_inline(&p.key)),
+                    Style::default()
+                        .fg(key_fg)
+                        .bg(bg)
+                        .add_modifier(if p.enabled {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::CROSSED_OUT
+                        }),
+                ),
+                Span::styled(" ", Style::default().bg(bg)),
+                Span::styled(display_val, Style::default().fg(val_fg).bg(bg)),
+                Span::styled(badge, Style::default().fg(theme.warning).bg(bg)),
             ]))
         })
         .collect();
@@ -457,35 +486,9 @@ fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, url: &str)
     frame.render_widget(List::new(items), area);
 }
 
-fn render_headers_tab(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    app: &TuiApp,
-    doc: &crate::app::workspace::WorkspaceDocument,
-    eff_block: &crate::document::RequestBlock,
-) {
+fn render_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
-    // Combine inherited env default_headers + ### Shared headers + block headers with origin labels
-    let mut rows: Vec<(String, String, &'static str)> = Vec::new();
-    for h in &app.inspected_env.default_headers {
-        rows.push((h.name.clone(), h.value.clone(), "env"));
-    }
-    if let Some(shared) = doc.parsed.shared_block() {
-        for h in &shared.headers {
-            rows.retain(|(k, _, _)| !k.eq_ignore_ascii_case(&h.name));
-            rows.push((h.name.clone(), h.value.clone(), "shared"));
-        }
-    }
-    let ov_headers = app.selected_override().map(|o| &o.header_overrides);
-    for h in &eff_block.headers {
-        let origin = if ov_headers.is_some_and(|m| m.contains_key(&h.name.to_ascii_lowercase())) {
-            "override"
-        } else {
-            "block"
-        };
-        rows.retain(|(k, _, _)| !k.eq_ignore_ascii_case(&h.name));
-        rows.push((h.name.clone(), h.value.clone(), origin));
-    }
+    let rows = app.display_headers();
 
     if rows.is_empty() {
         frame.render_widget(
@@ -501,7 +504,7 @@ fn render_headers_tab(
     let items: Vec<ListItem<'_>> = rows
         .iter()
         .enumerate()
-        .map(|(i, (name, val, origin))| {
+        .map(|(i, (name, val, origin, enabled))| {
             let is_sel = focused && i == selected;
             let bg = if is_sel {
                 theme.selection_background
@@ -513,10 +516,20 @@ fn render_headers_tab(
             } else {
                 sanitize_terminal_inline(&redact_header_value(name, val))
             };
-            let origin_color = match *origin {
-                "override" => theme.warning,
-                "env" | "shared" => theme.muted,
-                _ => theme.accent,
+            let toggle_box = if *enabled { "[x] " } else { "[ ] " };
+            let origin_color = if !*enabled {
+                theme.warning
+            } else {
+                match *origin {
+                    "override" => theme.warning,
+                    "env" | "shared" => theme.muted,
+                    _ => theme.accent,
+                }
+            };
+            let tag = if *enabled {
+                format!("  [{origin}]")
+            } else {
+                format!("  [{origin} · Disabled]")
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
@@ -524,28 +537,198 @@ fn render_headers_tab(
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<22}", sanitize_terminal_inline(name)),
-                    Style::default().fg(theme.syntax_key).bg(bg),
+                    toggle_box,
+                    Style::default()
+                        .fg(if *enabled { theme.success } else { theme.muted })
+                        .bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<20}", sanitize_terminal_inline(name)),
+                    Style::default()
+                        .fg(if *enabled {
+                            theme.syntax_key
+                        } else {
+                            theme.muted
+                        })
+                        .bg(bg)
+                        .add_modifier(if *enabled {
+                            Modifier::empty()
+                        } else {
+                            Modifier::CROSSED_OUT
+                        }),
                 ),
                 Span::styled(
                     display_val,
                     Style::default()
                         .fg(if is_sel {
                             theme.selection_foreground
+                        } else if !*enabled {
+                            theme.muted
                         } else {
                             theme.foreground
                         })
                         .bg(bg),
                 ),
-                Span::styled(
-                    format!("  [{origin}]"),
-                    Style::default().fg(origin_color).bg(bg),
-                ),
+                Span::styled(tag, Style::default().fg(origin_color).bg(bg)),
             ]))
         })
         .collect();
 
     frame.render_widget(List::new(items), area);
+}
+
+fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    let Some(preview) = app.resolved_preview_for_selected() else {
+        frame.render_widget(
+            Paragraph::new("Select a request to preview its resolved parameters.")
+                .style(Style::default().fg(theme.muted)),
+            area,
+        );
+        return;
+    };
+
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let secret_badge = if app.req_reveal_secrets {
+        "REVEALED"
+    } else {
+        "MASKED (v reveal)"
+    };
+    lines.push(Line::from(vec![
+        Span::styled(
+            " Resolved Preview ",
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("· non-mutating · secrets {secret_badge} · C copy cURL"),
+            Style::default().fg(theme.muted),
+        ),
+    ]));
+
+    if let Some(err) = &preview.error {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " ! ",
+                Style::default()
+                    .fg(theme.error)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                sanitize_terminal_inline(err),
+                Style::default().fg(theme.error),
+            ),
+        ]));
+    }
+    if !preview.pending_prereqs.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " Chain prereqs: ",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                sanitize_terminal_inline(&preview.pending_prereqs.join(" -> ")),
+                Style::default().fg(theme.foreground),
+            ),
+        ]));
+    }
+    if !preview.prompt_vars.is_empty() {
+        let names = preview
+            .prompt_vars
+            .iter()
+            .map(|p| {
+                if p.is_secret {
+                    format!("{} (secret)", p.var_name)
+                } else {
+                    p.var_name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(Line::from(vec![
+            Span::styled(" Prompts: ", Style::default().fg(theme.accent)),
+            Span::styled(
+                sanitize_terminal_inline(&names),
+                Style::default().fg(theme.muted),
+            ),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(" {} ", preview.method),
+            Style::default()
+                .fg(theme.method_color(&preview.method))
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            sanitize_terminal_inline(&preview.url),
+            Style::default()
+                .fg(theme.foreground)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+
+    if !preview.headers.is_empty() {
+        lines.push(Line::from(""));
+        for (k, v) in &preview.headers {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {}: ", sanitize_terminal_inline(k)),
+                    Style::default().fg(theme.syntax_key),
+                ),
+                Span::styled(
+                    sanitize_terminal_inline(v),
+                    Style::default().fg(theme.foreground),
+                ),
+            ]));
+        }
+    }
+
+    if !preview.assertions.is_empty() || preview.redirect.is_some() || preview.jq_filter.is_some() {
+        lines.push(Line::from(""));
+        if !preview.assertions.is_empty() {
+            lines.push(Line::from(Span::styled(
+                format!(" Assertions: {} configured", preview.assertions.len()),
+                Style::default().fg(theme.accent),
+            )));
+        }
+        if let Some(r) = &preview.redirect {
+            lines.push(Line::from(Span::styled(
+                format!(" Export: {}", sanitize_terminal_inline(r)),
+                Style::default().fg(theme.accent),
+            )));
+        }
+        if let Some(jq) = &preview.jq_filter {
+            lines.push(Line::from(Span::styled(
+                format!(" Post jq: {}", sanitize_terminal_inline(jq)),
+                Style::default().fg(theme.accent),
+            )));
+        }
+    }
+
+    if preview.body_bytes > 0 {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" Body ({} bytes):", preview.body_bytes),
+            Style::default().fg(theme.muted),
+        )));
+        for line in sanitize_terminal_text(&preview.body_preview).lines() {
+            lines.push(Line::from(Span::styled(
+                format!(" {line}"),
+                Style::default().fg(theme.foreground),
+            )));
+        }
+    }
+
+    let para = Paragraph::new(lines)
+        .scroll((app.req_preview_scroll.min(u16::MAX as usize) as u16, 0))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(para, area);
 }
 
 fn render_body_tab(

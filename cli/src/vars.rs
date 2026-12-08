@@ -5,6 +5,8 @@ use rand::Rng;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::chain::ChainResolveError;
+
 pub const DEFAULT_MAX_DEPTH: usize = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +14,10 @@ pub enum VarIssue {
     UnsupportedRequestReference {
         expression: String,
         request_name: String,
+    },
+    ChainError {
+        expression: String,
+        error: ChainResolveError,
     },
     UnsupportedDynamic {
         expression: String,
@@ -53,7 +59,7 @@ pub fn parse_request_reference(expr: &str) -> Option<(String, &'static str)> {
     }
 }
 
-fn eval_dynamic(expr: &str) -> Result<String, VarIssue> {
+fn eval_dynamic(expr: &str, preview_mode: bool) -> Result<String, VarIssue> {
     let trimmed = expr.trim();
     let mut parts = trimmed.splitn(2, |c: char| c.is_ascii_whitespace());
     let first = parts.next().unwrap_or(trimmed);
@@ -67,6 +73,9 @@ fn eval_dynamic(expr: &str) -> Result<String, VarIssue> {
                     reason: "$uuid does not accept arguments".to_string(),
                 });
             }
+            if preview_mode {
+                return Ok("<dynamic: $uuid>".to_string());
+            }
             Ok(Uuid::new_v4().to_string())
         }
         "$isoTimestamp" => {
@@ -75,6 +84,9 @@ fn eval_dynamic(expr: &str) -> Result<String, VarIssue> {
                     expression: trimmed.to_string(),
                     reason: "$isoTimestamp does not accept arguments".to_string(),
                 });
+            }
+            if preview_mode {
+                return Ok("<dynamic: $isoTimestamp>".to_string());
             }
             Ok(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string())
         }
@@ -85,24 +97,35 @@ fn eval_dynamic(expr: &str) -> Result<String, VarIssue> {
                     reason: "$date does not accept arguments".to_string(),
                 });
             }
+            if preview_mode {
+                return Ok("<dynamic: $date>".to_string());
+            }
             Ok(Local::now().format("%Y-%m-%d").to_string())
         }
         "$timestamp" => {
+            if !args.is_empty() && parse_timestamp_offset(args).is_none() {
+                return Err(VarIssue::UnsupportedDynamic {
+                    expression: trimmed.to_string(),
+                    reason: "invalid $timestamp offset (expected e.g. '+10m', '-1d', or '30s')"
+                        .to_string(),
+                });
+            }
+            if preview_mode {
+                return Ok(format!("<dynamic: {trimmed}>"));
+            }
             let now = Utc::now().timestamp();
             if args.is_empty() {
                 return Ok(now.to_string());
             }
-            let offset_secs =
-                parse_timestamp_offset(args).ok_or_else(|| VarIssue::UnsupportedDynamic {
-                    expression: trimmed.to_string(),
-                    reason: "invalid $timestamp offset (expected e.g. '+10m', '-1d', or '30s')"
-                        .to_string(),
-                })?;
+            let offset_secs = parse_timestamp_offset(args).unwrap();
             Ok(now.saturating_add(offset_secs).to_string())
         }
         "$randomInt" => {
-            let mut rng = rand::rng();
             if args.is_empty() {
+                if preview_mode {
+                    return Ok("<dynamic: $randomInt>".to_string());
+                }
+                let mut rng = rand::rng();
                 return Ok(rng.random_range(0..=999_999u64).to_string());
             }
             let mut arg_parts = args.split_whitespace();
@@ -127,6 +150,10 @@ fn eval_dynamic(expr: &str) -> Result<String, VarIssue> {
                     reason: "$randomInt min must be <= max".to_string(),
                 });
             }
+            if preview_mode {
+                return Ok(format!("<dynamic: {trimmed}>"));
+            }
+            let mut rng = rand::rng();
             Ok(rng.random_range(min_n..=max_n).to_string())
         }
         "$iteration" | "$vu" | "$vuIteration" => Err(VarIssue::UnsupportedDynamic {
@@ -202,10 +229,14 @@ fn value_to_scalar(name: &str, value: &Value) -> Result<String, VarIssue> {
     }
 }
 
+type ChainResolverFn<'a> = &'a dyn Fn(&str) -> Result<String, ChainResolveError>;
+
 fn resolve_one(
     raw_expr: &str,
     in_file_vars: &BTreeMap<String, String>,
     env_vars: &BTreeMap<String, Value>,
+    chain_resolver: Option<ChainResolverFn<'_>>,
+    preview_mode: bool,
 ) -> Result<String, VarIssue> {
     let expr = raw_expr.trim();
     if expr.is_empty() {
@@ -216,6 +247,18 @@ fn resolve_one(
 
     // 1. Request variable chaining
     if let Some((req_name, _part)) = parse_request_reference(expr) {
+        if let Some(resolver) = chain_resolver {
+            return match resolver(expr) {
+                Ok(val) => Ok(val),
+                Err(ChainResolveError::PrerequisiteNotExecuted(name)) if preview_mode => {
+                    Ok(format!("<chain: {name} (not yet run)>"))
+                }
+                Err(err) => Err(VarIssue::ChainError {
+                    expression: expr.to_string(),
+                    error: err,
+                }),
+            };
+        }
         return Err(VarIssue::UnsupportedRequestReference {
             expression: expr.to_string(),
             request_name: req_name,
@@ -224,7 +267,7 @@ fn resolve_one(
 
     // 2. Dynamic variables ($...)
     if expr.starts_with('$') {
-        return eval_dynamic(expr);
+        return eval_dynamic(expr, preview_mode);
     }
 
     // 3. In-file variables (doc -> shared -> block)
@@ -251,12 +294,22 @@ pub fn find_first_placeholder(text: &str) -> Option<&str> {
 }
 
 /// Interpolate all `{{var}}` occurrences recursively up to `max_depth` passes.
-/// Unlike the Neovim plugin, returns an error on any unresolved variable,
-/// unsupported chaining reference, unsupported dynamic variable, or recursion limit.
 pub fn interpolate_strict(
     text: &str,
     in_file_vars: &BTreeMap<String, String>,
     env_vars: &BTreeMap<String, Value>,
+    max_depth: usize,
+) -> Result<String, VarIssue> {
+    interpolate_with_resolver(text, in_file_vars, env_vars, None, false, max_depth)
+}
+
+/// Interpolate variables with optional request-chaining resolver and optional non-mutating preview mode.
+pub fn interpolate_with_resolver(
+    text: &str,
+    in_file_vars: &BTreeMap<String, String>,
+    env_vars: &BTreeMap<String, Value>,
+    chain_resolver: Option<ChainResolverFn<'_>>,
+    preview_mode: bool,
     max_depth: usize,
 ) -> Result<String, VarIssue> {
     if text.is_empty() || !text.contains("{{") {
@@ -281,7 +334,8 @@ pub fn interpolate_strict(
 
             next.push_str(&result[cursor..abs_start]);
             let inner = &result[after_open..abs_end];
-            let resolved = resolve_one(inner, in_file_vars, env_vars)?;
+            let resolved =
+                resolve_one(inner, in_file_vars, env_vars, chain_resolver, preview_mode)?;
             next.push_str(&resolved);
             had_replacement = true;
             cursor = abs_end + 2;
@@ -297,9 +351,13 @@ pub fn interpolate_strict(
     }
 
     if let Some(remaining) = find_first_placeholder(&result) {
-        // Distinguish circular/over-deep recursive expansion from an unresolved variable
-        // at depth limit: check whether the remaining placeholder itself resolves or loops.
-        match resolve_one(remaining, in_file_vars, env_vars) {
+        match resolve_one(
+            remaining,
+            in_file_vars,
+            env_vars,
+            chain_resolver,
+            preview_mode,
+        ) {
             Ok(_) => {
                 return Err(VarIssue::RecursionLimit {
                     expression: remaining.to_string(),
@@ -332,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn interpolates_dynamic_variables() {
+    fn interpolates_dynamic_variables_and_preview_placeholders() {
         let in_file = BTreeMap::new();
         let env = BTreeMap::new();
         let res = interpolate_strict(
@@ -351,6 +409,28 @@ mod tests {
         assert_eq!(parts[4].len(), 10);
         let r: u64 = parts[5].parse().unwrap();
         assert!((10..=20).contains(&r));
+
+        // Preview mode must never generate random/time-varying values
+        let p1 = interpolate_with_resolver(
+            "{{$uuid}}|{{$randomInt 1 10}}",
+            &in_file,
+            &env,
+            None,
+            true,
+            DEFAULT_MAX_DEPTH,
+        )
+        .unwrap();
+        let p2 = interpolate_with_resolver(
+            "{{$uuid}}|{{$randomInt 1 10}}",
+            &in_file,
+            &env,
+            None,
+            true,
+            DEFAULT_MAX_DEPTH,
+        )
+        .unwrap();
+        assert_eq!(p1, "<dynamic: $uuid>|<dynamic: $randomInt 1 10>");
+        assert_eq!(p1, p2);
     }
 
     #[test]

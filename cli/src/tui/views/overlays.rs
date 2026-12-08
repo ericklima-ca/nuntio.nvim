@@ -9,7 +9,7 @@ use crate::tui::action::{Overlay, OverrideEditTarget};
 use crate::tui::app::TuiApp;
 use crate::tui::diff::DiffLineKind;
 use crate::tui::layout::{centered_rect, fixed_modal_rect};
-use crate::tui::views::panel_block;
+use crate::tui::views::{format_bytes, format_duration_clock, panel_block};
 
 pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: &Overlay) {
     let theme = &app.theme;
@@ -202,6 +202,236 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                 ]),
             ];
             frame.render_widget(Paragraph::new(lines), inner);
+        }
+
+        Overlay::ConfirmChain {
+            prereq_labels,
+            target_label,
+            execute_focused,
+            ..
+        } => {
+            let height = (10 + prereq_labels.len().min(6)) as u16;
+            let modal = fixed_modal_rect(74, height, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("CONFIRM CHAINED EXECUTION", true, theme);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+
+            let cancel_style = if !*execute_focused {
+                Style::default()
+                    .fg(theme.selection_foreground)
+                    .bg(theme.selection_background)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.muted)
+            };
+            let exec_style = if *execute_focused {
+                Style::default()
+                    .fg(theme.selection_foreground)
+                    .bg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.warning)
+            };
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "  {} requires {} prerequisite request(s) to run first:",
+                        sanitize_terminal_inline(target_label),
+                        prereq_labels.len()
+                    ),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            for (idx, label) in prereq_labels.iter().take(6).enumerate() {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}. {}", idx + 1, sanitize_terminal_inline(label)),
+                    Style::default().fg(theme.foreground),
+                )));
+            }
+            if prereq_labels.len() > 6 {
+                lines.push(Line::from(Span::styled(
+                    format!("    … (+{} more)", prereq_labels.len() - 6),
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(vec![
+                Span::raw("    "),
+                Span::styled(" [ Cancel ] ", cancel_style),
+                Span::raw("            "),
+                Span::styled(" [ Run Chain ] ", exec_style),
+            ]));
+            lines.push(Line::from(Span::styled(
+                "  Left/Right/Tab choose · Enter confirm · Esc cancel (never runs silently)",
+                Style::default().fg(theme.muted),
+            )));
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+
+        Overlay::PromptVariables {
+            specs,
+            values,
+            focused,
+            error,
+        } => {
+            let height = (7 + specs.len().min(8)) as u16;
+            let modal = fixed_modal_rect(72, height, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("PROMPT VARIABLES (in-memory only)", true, theme);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+
+            let mut lines: Vec<Line<'_>> = Vec::new();
+            for (i, spec) in specs.iter().enumerate() {
+                let is_active = i == *focused;
+                let raw_val = values.get(i).map(String::as_str).unwrap_or("");
+                let displayed = if spec.is_secret {
+                    "•".repeat(raw_val.chars().count())
+                } else {
+                    sanitize_terminal_inline(raw_val)
+                };
+                let secret_tag = if spec.is_secret { " [secret]" } else { "" };
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_active { "> " } else { "  " },
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(
+                        format!("{}{secret_tag}: ", sanitize_terminal_inline(&spec.label)),
+                        Style::default().fg(theme.syntax_key),
+                    ),
+                    Span::styled(
+                        format!("{displayed}{}", if is_active { "_" } else { "" }),
+                        Style::default().fg(if is_active {
+                            theme.accent
+                        } else {
+                            theme.foreground
+                        }),
+                    ),
+                ]));
+            }
+            lines.push(Line::from(""));
+            if let Some(err) = error {
+                lines.push(Line::from(Span::styled(
+                    format!("  Error: {}", sanitize_terminal_inline(err)),
+                    Style::default().fg(theme.error),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "  Tab/Up/Down switch field · Enter submit · Esc cancel",
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+
+        Overlay::ActiveExecutions { selected } => {
+            let modal = centered_rect(82, 65, area);
+            frame.render_widget(Clear, modal);
+            let active_n = app.active_execution_count();
+            let block = panel_block(
+                format!("ACTIVE & RECENT REQUESTS ({active_n} running)"),
+                true,
+                theme,
+            );
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(inner);
+
+            let list = app.ordered_session_executions();
+            if list.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("  No requests executed in this session yet.")
+                        .style(Style::default().fg(theme.muted)),
+                    split[0],
+                );
+            } else {
+                let sel = (*selected).min(list.len().saturating_sub(1));
+                let vh = split[0].height as usize;
+                let scroll = if vh > 0 && sel >= vh { sel - vh + 1 } else { 0 };
+                let items: Vec<ListItem<'_>> = list
+                    .iter()
+                    .enumerate()
+                    .skip(scroll)
+                    .take(vh.max(1))
+                    .map(|(i, exec)| {
+                        let is_sel = i == sel;
+                        let bg = if is_sel {
+                            theme.selection_background
+                        } else {
+                            theme.background
+                        };
+                        let phase_color = if exec.phase.is_active() {
+                            theme.streaming
+                        } else if exec.status.is_some_and(|s| s < 400) {
+                            theme.success
+                        } else {
+                            theme.error
+                        };
+                        let status_or_phase = match exec.status {
+                            Some(code) if !exec.phase.is_active() => format!("{code:<9}"),
+                            _ => format!("{:<9}", exec.phase.label()),
+                        };
+                        let dur = if exec.phase.is_active() {
+                            format_duration_clock(exec.elapsed_ms())
+                        } else {
+                            format!("{}ms", exec.elapsed_ms())
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                if is_sel { "> " } else { "  " },
+                                Style::default().fg(theme.accent).bg(bg),
+                            ),
+                            Span::styled(
+                                format!("{status_or_phase} "),
+                                Style::default()
+                                    .fg(phase_color)
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("{:<6} ", exec.snapshot.method),
+                                Style::default()
+                                    .fg(theme.method_color(&exec.snapshot.method))
+                                    .bg(bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("{dur:>7}  {:>8}  ", format_bytes(exec.received_bytes)),
+                                Style::default().fg(theme.muted).bg(bg),
+                            ),
+                            Span::styled(
+                                sanitize_terminal_inline(&exec.snapshot.sanitized_url),
+                                Style::default()
+                                    .fg(if is_sel {
+                                        theme.selection_foreground
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .bg(bg),
+                            ),
+                        ]))
+                    })
+                    .collect();
+                frame.render_widget(List::new(items), split[0]);
+            }
+
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "  Enter Inspect · c Cancel selected · C Cancel all active · Esc/A Close",
+                    Style::default().fg(theme.muted),
+                )),
+                split[1],
+            );
         }
 
         Overlay::AddProject {

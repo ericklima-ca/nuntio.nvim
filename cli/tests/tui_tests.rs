@@ -98,7 +98,7 @@ fn project_selector_empty_workspace_responsive_layouts_and_input_isolation() {
     let req_file = proj_dir.path().join("api.http");
     fs::write(
         &req_file,
-        "### Health\n# @name health\nGET https://example.com/health\n\n### Unsupported\n# @assert status == 200\nGET https://example.com/check\n",
+        "### Health\n# @name health\nGET https://example.com/health\n\n### Unsupported\n# @load 10\nGET https://example.com/check\n",
     )
     .unwrap();
 
@@ -178,7 +178,7 @@ fn project_selector_empty_workspace_responsive_layouts_and_input_isolation() {
     app.handle_key(key(KeyCode::Enter));
     let req_view = render_to_string(&app, 120, 34);
     assert!(req_view.contains("UNSUPPORTED"));
-    assert!(req_view.contains("# @assert"));
+    assert!(req_view.contains("# @load"));
     let run_effects = app.handle_key(key(KeyCode::Char('r')));
     assert!(run_effects.is_empty());
 
@@ -897,4 +897,559 @@ fn environment_inspector_temporary_reveal_live_themes_and_scale_responsiveness()
         assert!(!page.is_empty());
         assert!(q_start.elapsed() < Duration::from_secs(1));
     }
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    while let Ok(n) = stream.read(&mut tmp).await {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn spawn_test_server<F, Fut>(handler: F) -> (std::net::SocketAddr, Arc<AtomicUsize>)
+where
+    F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let h = handler.clone();
+            tokio::spawn(async move {
+                h(stream).await;
+            });
+        }
+    });
+    (addr, hits)
+}
+
+async fn run_selected_to_completion(
+    app: &mut TuiApp,
+    service: &ExecutionService,
+    exec_tx: &mpsc::Sender<ExecutionEvent>,
+    exec_rx: &mut mpsc::Receiver<ExecutionEvent>,
+) {
+    let effects = app.handle_key(key(KeyCode::Char('r')));
+    let prepared = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartExecution(p) => Some(*p),
+            _ => None,
+        })
+        .expect("expected StartExecution effect");
+    let (live, cancel) = service.spawn(prepared, exec_tx.clone());
+    app.register_started_execution(live, cancel);
+
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), exec_rx.recv())
+            .await
+            .expect("timed out waiting for execution event")
+            .expect("channel closed");
+        let done = matches!(ev, ExecutionEvent::Finished { .. });
+        let _ = app.apply_execution_event(ev);
+        if done {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn tui_stage_e_tests_tab_confirm_chain_prompts_and_exported_vars() {
+    let login_hits = Arc::new(AtomicUsize::new(0));
+    let profile_hits = Arc::new(AtomicUsize::new(0));
+    let login_hits_srv = login_hits.clone();
+    let profile_hits_srv = profile_hits.clone();
+
+    let (addr, _total) = spawn_test_server(move |mut stream| {
+        let login_hits_srv = login_hits_srv.clone();
+        let profile_hits_srv = profile_hits_srv.clone();
+        async move {
+            let req_text = read_http_request(&mut stream).await;
+            let path = req_text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            match path {
+                "/login" => {
+                    login_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"token":"chain_tok_777","uid":55}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                "/users/55" => {
+                    profile_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let auth = req_text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let body = format!(r#"{{"uid":55,"auth":"{auth}","ok":true}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                "/assert-fail" => {
+                    let body = r#"{"ok":false}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                p if p.starts_with("/prompted") => {
+                    let auth = req_text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let body = format!(r#"{{"path":"{p}","auth":"{auth}"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+                _ => {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        }
+    })
+    .await;
+
+    let app_dir = TempDir::new().unwrap();
+    let proj_dir = TempDir::new().unwrap();
+    fs::write(
+        proj_dir.path().join("chain.http"),
+        format!(
+            "\
+### Login
+# @name login
+# @env-json-key SESSION_TOK = $.token
+POST http://{addr}/login
+
+### Profile
+# @name profile
+# @assert status == 200
+# @assert body $.ok == true
+GET http://{addr}/users/{{{{login.response.body.$.uid}}}}
+Authorization: Bearer {{{{SESSION_TOK}}}}
+
+### Failing Assertions
+# @name failing
+# @assert status == 200
+# @assert body $.ok == true
+GET http://{addr}/assert-fail
+
+### Prompted Secret
+# @name prompted
+# @prompt user Username
+# @secret secret_key API Key
+GET http://{addr}/prompted?u={{{{user}}}}
+Authorization: Bearer {{{{secret_key}}}}
+"
+        ),
+    )
+    .unwrap();
+
+    let (mut app, history) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(proj_dir.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    );
+    let service = ExecutionService::with_native_executor(
+        Executor::with_transport(NativeTransport::without_proxy().unwrap()),
+        Some(history),
+    );
+    let (exec_tx, mut exec_rx) = mpsc::channel(128);
+
+    // 1. Select `profile` (chained) and press `r` -> MUST open ConfirmChain (never silently execute!)
+    app.handle_key(ctrl('p'));
+    for ch in "profile".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    let eff = app.handle_key(key(KeyCode::Char('r')));
+    assert!(eff.is_empty());
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ConfirmChain {
+            execute_focused: false,
+            ..
+        })
+    ));
+    let modal_text = render_to_string(&app, 120, 34);
+    assert!(modal_text.contains("CONFIRM CHAINED EXECUTION"));
+    assert!(modal_text.contains("login"));
+
+    // Conservative default: Enter cancels immediately with 0 HTTP hits!
+    assert!(app.handle_key(key(KeyCode::Enter)).is_empty());
+    assert!(app.overlay.is_none());
+    assert_eq!(login_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Re-trigger `r`, focus [Run Chain] with Right + Enter -> executes login then auto-advances to profile!
+    app.handle_key(key(KeyCode::Char('r')));
+    app.handle_key(key(KeyCode::Right));
+    let mut pending_effects = app.handle_key(key(KeyCode::Enter));
+    assert_eq!(pending_effects.len(), 1);
+    while !pending_effects.is_empty() {
+        let mut next = Vec::new();
+        for eff in pending_effects {
+            if let Effect::StartExecution(prep) = eff {
+                let (live, cancel) = service.spawn(*prep, exec_tx.clone());
+                app.register_started_execution(live, cancel);
+                while let Some(ev) = exec_rx.recv().await {
+                    let done = matches!(ev, ExecutionEvent::Finished { .. });
+                    next.extend(app.apply_execution_event(ev));
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+        pending_effects = next;
+    }
+    assert_eq!(login_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(profile_hits.load(Ordering::SeqCst), 1);
+
+    // Verify `SESSION_TOK` appears in inspected environment provenance as Exported (and masked!)
+    assert!(app.chain_store.exported_vars().contains_key("SESSION_TOK"));
+    assert!(app.inspected_env.variables.contains_key("SESSION_TOK"));
+
+    // Verify Tests tab displays PASS 2/2 badges!
+    app.focused_panel = Panel::Response;
+    app.response_tab = ResponseTab::Tests;
+    let tests_view = render_to_string(&app, 120, 34);
+    assert!(tests_view.contains("PASS"));
+    assert!(tests_view.contains("status == 200"));
+    assert!(tests_view.contains("body $.ok == true"));
+
+    // 3. Run `failing` -> Tests tab shows [PASS] and [FAIL]
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(ctrl('p'));
+    for ch in "failing".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+    app.focused_panel = Panel::Response;
+    app.response_tab = ResponseTab::Tests;
+    let fail_view = render_to_string(&app, 120, 34);
+    assert!(fail_view.contains("[PASS]"));
+    assert!(fail_view.contains("[FAIL]"));
+
+    // 4. Prompted request opens PromptVariables modal, masks `# @secret`, and runs cleanly on Enter
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(ctrl('p'));
+    for ch in "prompted".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    let eff = app.handle_key(key(KeyCode::Char('r')));
+    assert!(eff.is_empty());
+    assert!(matches!(app.overlay, Some(Overlay::PromptVariables { .. })));
+
+    for ch in "erick".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Tab));
+    for ch in "my_top_secret".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    let prompt_render = render_to_string(&app, 120, 34);
+    assert!(prompt_render.contains("PROMPT VARIABLES"));
+    assert!(prompt_render.contains("•••••"));
+    assert!(
+        !prompt_render.contains("my_top_secret"),
+        "secret prompt value must NEVER render in plaintext!"
+    );
+
+    let prompt_effects = app.handle_key(key(KeyCode::Enter));
+    assert!(
+        prompt_effects
+            .iter()
+            .any(|e| matches!(e, Effect::StartExecution(_)))
+    );
+    for eff in prompt_effects {
+        if let Effect::StartExecution(prep) = eff {
+            let (live, cancel) = service.spawn(*prep, exec_tx.clone());
+            app.register_started_execution(live, cancel);
+            while let Some(ev) = exec_rx.recv().await {
+                let done = matches!(ev, ExecutionEvent::Finished { .. });
+                let _ = app.apply_execution_event(ev);
+                if done {
+                    break;
+                }
+            }
+        }
+    }
+    let final_body = String::from_utf8_lossy(app.current_inspected_bytes().unwrap()).into_owned();
+    assert!(final_body.contains("/prompted?u=erick"));
+    assert!(final_body.contains("Bearer my_top_secret"));
+}
+
+#[tokio::test]
+async fn tui_daily_driver_preview_toggles_curl_active_drawer_table_and_async_cancel() {
+    let (addr, _hits) = spawn_test_server(|mut stream| async move {
+        let req_text = read_http_request(&mut stream).await;
+        let path = req_text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if path.starts_with("/slow") {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        } else {
+            let body = r#"[{"id":1,"name":"Widget","price":9.99},{"id":2,"name":"Gadget","price":19.5}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    })
+    .await;
+
+    let app_dir = TempDir::new().unwrap();
+    let proj_a = TempDir::new().unwrap();
+    let proj_b = TempDir::new().unwrap();
+    let http_a = proj_a.path().join("api.http");
+    let source_a = format!(
+        "\
+@api_token = tok_secret_value_123
+
+### Search Items
+# @name search
+GET http://{addr}/items?q=widget&debug=true&req={{{{$uuid}}}}
+Authorization: Bearer {{{{api_token}}}}
+X-Extra: keep
+
+### Slow Stream
+# @name slow
+GET http://{addr}/slow
+"
+    );
+    fs::write(&http_a, &source_a).unwrap();
+    fs::write(
+        proj_b.path().join("other.http"),
+        format!("### Other\nGET http://{addr}/items\n"),
+    )
+    .unwrap();
+
+    let (mut app, history) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(proj_a.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    );
+    let service = ExecutionService::with_native_executor(
+        Executor::with_transport(NativeTransport::without_proxy().unwrap()),
+        Some(history),
+    );
+    let (exec_tx, mut exec_rx) = mpsc::channel(128);
+
+    // 1. Preview tab shows resolved URL, `<dynamic: $uuid>` (non-mutating!), and masks Authorization
+    app.focused_panel = Panel::Request;
+    app.request_tab = RequestTab::Preview;
+    let preview_masked = render_to_string(&app, 120, 34);
+    assert!(preview_masked.contains("<dynamic: $uuid>"));
+    assert!(preview_masked.contains("MASKED"));
+    assert!(!preview_masked.contains("tok_secret_value_123"));
+
+    // Press `v` to temporarily reveal secrets in Preview
+    app.handle_key(key(KeyCode::Char('v')));
+    let preview_revealed = render_to_string(&app, 120, 34);
+    assert!(preview_revealed.contains("tok_secret_value_123"));
+    app.handle_key(key(KeyCode::Char('v'))); // mask again
+
+    // 2. Quick Param & Header toggles via `Space` (never mutates .http source file!)
+    app.request_tab = RequestTab::Params;
+    app.req_row_selected = 1; // debug=true
+    app.handle_key(key(KeyCode::Char(' ')));
+    let params_view = render_to_string(&app, 120, 34);
+    assert!(params_view.contains("[Disabled]"));
+    assert!(params_view.contains("[ ]"));
+
+    app.request_tab = RequestTab::Headers;
+    let extra_idx = app
+        .display_headers()
+        .iter()
+        .position(|(n, _, _, _)| n == "X-Extra")
+        .unwrap();
+    app.req_row_selected = extra_idx;
+    app.handle_key(key(KeyCode::Char(' ')));
+    let headers_view = render_to_string(&app, 120, 34);
+    assert!(headers_view.contains("Disabled"));
+
+    // 3. Copy as cURL (`C`) excludes disabled param & header and redacts Authorization by default!
+    let curl_effects = app.handle_key(key(KeyCode::Char('C')));
+    let curl_text = curl_effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::CopyToClipboard { text, .. } => Some(text),
+            _ => None,
+        })
+        .expect("expected CopyToClipboard effect");
+    assert!(curl_text.starts_with("curl -X GET "));
+    assert!(!curl_text.contains("debug=true"));
+    assert!(!curl_text.contains("X-Extra"));
+    assert!(!curl_text.contains("tok_secret_value_123"));
+
+    // 4. External temp body edit (`Ctrl-e`) emits EditTempBodyInEditor & stores override without modifying file
+    let edit_effects = app.handle_key(ctrl('e'));
+    assert!(
+        edit_effects
+            .iter()
+            .any(|e| matches!(e, Effect::EditTempBodyInEditor { .. }))
+    );
+    app.apply_temp_body_from_editor("{\"temp\":true}".into());
+    assert_eq!(
+        app.effective_selected_block().unwrap().body,
+        "{\"temp\":true}"
+    );
+    assert_eq!(fs::read_to_string(&http_a).unwrap(), source_a);
+
+    // 5. Execute Search Items -> JSON Table view (`b`) renders columns & rows cleanly
+    run_selected_to_completion(&mut app, &service, &exec_tx, &mut exec_rx).await;
+    app.focused_panel = Panel::Response;
+    app.response_tab = ResponseTab::Body;
+    app.handle_key(key(KeyCode::Char('b')));
+    assert!(app.response_table_mode);
+    let table_view = render_to_string(&app, 120, 34);
+    assert!(table_view.contains("JSON Table:"));
+    assert!(table_view.contains("Widget"));
+    assert!(table_view.contains("Gadget"));
+
+    // 6. Active Requests drawer (`A`) shows running Slow Stream and cancels it via `c`
+    app.focused_panel = Panel::Workspace;
+    app.handle_key(ctrl('p'));
+    for ch in "Slow".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+    let slow_eff = app.handle_key(key(KeyCode::Char('r')));
+    for eff in slow_eff {
+        if let Effect::StartExecution(prep) = eff {
+            let (live, cancel) = service.spawn(*prep, exec_tx.clone());
+            app.register_started_execution(live, cancel);
+        }
+    }
+    assert_eq!(app.active_execution_count(), 1);
+    app.handle_key(key(KeyCode::Char('A')));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ActiveExecutions { .. })
+    ));
+    let drawer_view = render_to_string(&app, 120, 34);
+    assert!(drawer_view.contains("ACTIVE & RECENT REQUESTS (1 running)"));
+    assert!(drawer_view.contains("/slow"));
+    app.handle_key(key(KeyCode::Char('c'))); // cancel selected active request
+    app.handle_key(key(KeyCode::Esc));
+    while let Some(ev) = exec_rx.recv().await {
+        let done = matches!(ev, ExecutionEvent::Finished { .. });
+        let _ = app.apply_execution_event(ev);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(app.active_execution_count(), 0);
+
+    // 7. Async background workspace indexing cancels stale scan on rapid project switch
+    app.registry
+        .add("pa", proj_a.path(), Some("Project A".into()), None)
+        .unwrap();
+    app.registry
+        .add("pb", proj_b.path(), Some("Project B".into()), None)
+        .unwrap();
+    app.async_workspace_indexing = true;
+
+    let eff_a = app.start_async_open_registered_project("pa").unwrap();
+    let (load_id_a, cancel_a) = match &eff_a[0] {
+        Effect::StartAsyncWorkspaceLoad {
+            load_id, cancel, ..
+        } => (*load_id, cancel.clone()),
+        _ => panic!("expected StartAsyncWorkspaceLoad"),
+    };
+    assert!(app.workspace_loading);
+    assert!(render_to_string(&app, 120, 34).contains("INDEXING"));
+
+    // Immediately switch to Project B -> cancels scan A!
+    let eff_b = app.start_async_open_registered_project("pb").unwrap();
+    let (load_id_b, proj_b_obj, disc_b, trans_b, cancel_b) = match &eff_b[0] {
+        Effect::StartAsyncWorkspaceLoad {
+            load_id,
+            project,
+            discovery_cfg,
+            transport,
+            cancel,
+        } => (
+            *load_id,
+            project.clone(),
+            discovery_cfg.clone(),
+            *transport,
+            cancel.clone(),
+        ),
+        _ => panic!("expected StartAsyncWorkspaceLoad"),
+    };
+    assert!(cancel_a.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!cancel_b.load(std::sync::atomic::Ordering::Relaxed));
+
+    // Stale completion from A is safely discarded
+    let ws_a = nuntio::app::workspace::discover_workspace(
+        "pa",
+        proj_a.path(),
+        None,
+        nuntio::transport::TransportMode::Native,
+    )
+    .unwrap();
+    app.apply_async_workspace_result(load_id_a, Ok(ws_a));
+    assert!(app.workspace_loading); // still waiting for B!
+
+    // Completion from B finishes cleanly
+    let ws_b = nuntio::app::workspace::discover_workspace_cancellable(
+        &proj_b_obj.id,
+        &proj_b_obj.target_path,
+        disc_b.as_ref(),
+        trans_b,
+        Some(&cancel_b),
+    )
+    .unwrap();
+    app.apply_async_workspace_result(load_id_b, Ok(ws_b));
+    assert!(!app.workspace_loading);
+    assert_eq!(app.active_project.as_ref().unwrap().name, "Project B");
 }

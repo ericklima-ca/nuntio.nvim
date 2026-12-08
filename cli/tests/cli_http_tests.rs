@@ -853,12 +853,12 @@ async fn invalid_env_json_and_shared_assert_fail_before_sending() {
     let err1 = String::from_utf8_lossy(&out1.stderr);
     assert!(err1.contains("http-client.env.json"), "stderr: {err1}");
 
-    let dir_shared_assert = tmp.path().join("shared_assert");
-    fs::create_dir_all(&dir_shared_assert).unwrap();
-    let req2 = dir_shared_assert.join("req.http");
+    let dir_shared_invalid = tmp.path().join("shared_invalid");
+    fs::create_dir_all(&dir_shared_invalid).unwrap();
+    let req2 = dir_shared_invalid.join("req.http");
     fs::write(
         &req2,
-        format!("### Shared\n# @assert status == 200\n\n### Req\nGET http://{addr}/test\n"),
+        format!("### Shared\n# @assert invalid_target == 200\n\n### Req\nGET http://{addr}/test\n"),
     )
     .unwrap();
 
@@ -867,6 +867,18 @@ async fn invalid_env_json_and_shared_assert_fail_before_sending() {
     let err2 = String::from_utf8_lossy(&out2.stderr);
     assert!(err2.contains("# @assert"), "stderr: {err2}");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Valid ### Shared assertion now executes and succeeds cleanly
+    let req3 = dir_shared_invalid.join("valid_shared.http");
+    fs::write(
+        &req3,
+        format!("### Shared\n# @assert status == 200\n\n### Req\nGET http://{addr}/test\n"),
+    )
+    .unwrap();
+    let out3 = run_cli_cmd(&["run", req3.to_str().unwrap()], None).await;
+    assert_eq!(out3.status.code(), Some(exit_code::OK as i32));
+    assert_eq!(out3.stdout, b"ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(unix)]

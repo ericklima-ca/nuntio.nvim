@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -15,7 +16,7 @@ use crate::app::environments::{
 };
 use crate::app::execution::{
     ExecutionEvent, ExecutionPhase, LiveExecution, append_bounded_body, append_bounded_sse_events,
-    prepare_execution,
+    prepare_execution_with_context,
 };
 use crate::app::filters::export_bytes_to_file;
 use crate::app::history::{
@@ -33,14 +34,20 @@ use crate::app::session::AppSession;
 use crate::app::workspace::{
     WorkspaceDocument, WorkspaceIndex, WorkspaceRequest, discover_workspace,
 };
+use crate::assertions::AssertionSummary;
+use crate::chain::{ChainStore, resolve_dependency_order};
 use crate::executor::CancelHandle;
-use crate::redact::redact_header_value;
+use crate::redact::{redact_header_value, redact_url};
+use crate::resolver::{
+    PromptSpec, ResolveContext, collect_prompt_specs, format_as_curl, merge_variables,
+    resolve_request_plan,
+};
 use crate::transport::TransportMode;
 use crate::tui::action::{
     Effect, InputPurpose, Overlay, OverrideEditTarget, Panel, RequestTab, ResponseTab, Screen,
 };
 use crate::tui::diff::{ResponseDiffSnapshot, compute_response_diff};
-use crate::tui::json_view::JsonTreeState;
+use crate::tui::json_view::{JsonTableView, JsonTreeState};
 use crate::tui::keybindings::{BindableAction, KeyMap};
 use crate::tui::layout::{LayoutMode, WorkspaceLayout, compute_workspace_layout};
 use crate::tui::theme::Theme;
@@ -176,6 +183,11 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: BindableAction::ToggleJsonTree,
     },
     PaletteCommand {
+        name: "Toggle JSON array table view",
+        shortcut: "b",
+        action: BindableAction::ToggleJsonTable,
+    },
+    PaletteCommand {
         name: "Toggle line wrap",
         shortcut: "w",
         action: BindableAction::ToggleWrap,
@@ -186,7 +198,7 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: BindableAction::ToggleFollowTail,
     },
     PaletteCommand {
-        name: "Pause / resume SSE display",
+        name: "Toggle param/header or pause SSE",
         shortcut: "Space",
         action: BindableAction::TogglePauseDisplay,
     },
@@ -199,6 +211,21 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         name: "Copy contextual value / body",
         shortcut: "y",
         action: BindableAction::CopyContextual,
+    },
+    PaletteCommand {
+        name: "Copy selected request as cURL",
+        shortcut: "C",
+        action: BindableAction::CopyAsCurl,
+    },
+    PaletteCommand {
+        name: "Edit temp request body in $EDITOR",
+        shortcut: "Ctrl-E",
+        action: BindableAction::EditBodyExternal,
+    },
+    PaletteCommand {
+        name: "Open Active Requests drawer",
+        shortcut: "A",
+        action: BindableAction::OpenActiveExecutions,
     },
     PaletteCommand {
         name: "Export raw response body",
@@ -227,6 +254,46 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
     },
 ];
 
+/// Non-mutating resolved request preview computed for the `Preview` tab.
+#[derive(Debug, Clone)]
+pub struct ResolvedPreview {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body_preview: String,
+    pub body_bytes: usize,
+    pub assertions: Vec<String>,
+    pub redirect: Option<String>,
+    pub jq_filter: Option<String>,
+    pub pending_prereqs: Vec<String>,
+    pub prompt_vars: Vec<PromptSpec>,
+    pub error: Option<String>,
+}
+
+/// Explicitly approved multi-step request chain running sequentially in the TUI.
+#[derive(Debug, Clone)]
+pub struct ActiveChainRun {
+    pub doc_abs_path: PathBuf,
+    pub remaining_block_indices: VecDeque<usize>,
+    pub target_block_index: usize,
+    pub in_flight_exec_id: Option<String>,
+    pub prompt_values: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingPromptTarget {
+    SingleTarget,
+    ApprovedChainStep,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAsyncProject {
+    project: ActiveProject,
+    prefs: Option<RegisteredProjectPrefs>,
+    registered_alias: Option<String>,
+    is_refresh: bool,
+}
+
 /// Complete TUI application state machine.
 /// Rendering functions take `&TuiApp` read-only; mutations go through explicit methods returning `Vec<Effect>`.
 pub struct TuiApp {
@@ -247,6 +314,13 @@ pub struct TuiApp {
     pub project_config: Option<ProjectConfig>,
     pub active_project: Option<ActiveProject>,
     pub workspace: Option<WorkspaceIndex>,
+    /// When true (enabled by interactive `run_tui`), project opens and `R` refreshes run
+    /// asynchronously via `Effect::StartAsyncWorkspaceLoad` with cancellation support.
+    pub async_workspace_indexing: bool,
+    pub workspace_loading: bool,
+    pub workspace_load_id: u64,
+    pub workspace_load_cancel: Option<Arc<AtomicBool>>,
+    pending_async_project: Option<PendingAsyncProject>,
 
     // Navigation & screen state
     pub screen: Screen,
@@ -275,6 +349,7 @@ pub struct TuiApp {
     // Request inspector state
     pub req_row_selected: usize,
     pub req_body_scroll: usize,
+    pub req_preview_scroll: usize,
     pub req_source_scroll: usize,
     pub req_reveal_secrets: bool,
     pub overrides: RequestOverrideStore,
@@ -290,6 +365,11 @@ pub struct TuiApp {
     pub env_show_os: bool,
     pub session_var_overrides: SessionVarOverrides,
 
+    // Request chaining & prompt state (in-session only, never populated from SQLite history)
+    pub chain_store: ChainStore,
+    pub active_chain_queue: Option<ActiveChainRun>,
+    pub pending_prompt_target: Option<PendingPromptTarget>,
+
     // Execution & response inspector state
     pub executions: BTreeMap<String, LiveExecution>,
     pub cancel_handles: BTreeMap<String, CancelHandle>,
@@ -299,10 +379,13 @@ pub struct TuiApp {
     pub response_wrap: bool,
     pub response_tree_mode: bool,
     pub json_tree: Option<JsonTreeState>,
+    pub response_table_mode: bool,
+    pub json_table: Option<JsonTableView>,
     pub response_scroll: usize,
     pub response_hscroll: usize,
     pub response_search: String,
     pub response_header_selected: usize,
+    pub response_tests_selected: usize,
     pub response_reveal_secrets: bool,
     pub request_history_rows: Vec<ExecutionRecord>,
     pub request_history_selected: usize,
@@ -402,6 +485,11 @@ impl TuiApp {
             project_config: None,
             active_project: None,
             workspace: None,
+            async_workspace_indexing: false,
+            workspace_loading: false,
+            workspace_load_id: 0,
+            workspace_load_cancel: None,
+            pending_async_project: None,
             screen: Screen::ProjectSelector,
             focused_panel: Panel::Workspace,
             request_tab: RequestTab::Params,
@@ -420,6 +508,7 @@ impl TuiApp {
             stale_favorites: Vec::new(),
             req_row_selected: 0,
             req_body_scroll: 0,
+            req_preview_scroll: 0,
             req_source_scroll: 0,
             req_reveal_secrets: false,
             overrides: RequestOverrideStore::default(),
@@ -432,6 +521,9 @@ impl TuiApp {
             env_reveal_secrets: false,
             env_show_os: false,
             session_var_overrides: SessionVarOverrides::default(),
+            chain_store: ChainStore::new(),
+            active_chain_queue: None,
+            pending_prompt_target: None,
             executions: BTreeMap::new(),
             cancel_handles: BTreeMap::new(),
             request_latest_exec: BTreeMap::new(),
@@ -440,10 +532,13 @@ impl TuiApp {
             response_wrap: false,
             response_tree_mode: false,
             json_tree: None,
+            response_table_mode: false,
+            json_table: None,
             response_scroll: 0,
             response_hscroll: 0,
             response_search: String::new(),
             response_header_selected: 0,
+            response_tests_selected: 0,
             response_reveal_secrets: false,
             request_history_rows: Vec::new(),
             request_history_selected: 0,
@@ -599,7 +694,7 @@ impl TuiApp {
 
     fn activate_project(
         &mut self,
-        mut project: ActiveProject,
+        project: ActiveProject,
         prefs: Option<&RegisteredProjectPrefs>,
     ) -> Result<(), crate::error::NuntioError> {
         let (effective, proj_cfg) = self.ctx.resolve_effective_config(
@@ -609,6 +704,25 @@ impl TuiApp {
             Some(&self.cli_overrides),
         )?;
 
+        let discovery_cfg = proj_cfg.as_ref().map(|p| &p.workspace);
+        let workspace = discover_workspace(
+            &project.id,
+            &project.target_path,
+            discovery_cfg,
+            effective.transport.value,
+        )?;
+
+        self.finish_activate_project_with_workspace(project, effective, proj_cfg, workspace);
+        Ok(())
+    }
+
+    fn finish_activate_project_with_workspace(
+        &mut self,
+        mut project: ActiveProject,
+        effective: EffectiveConfig,
+        proj_cfg: Option<ProjectConfig>,
+        workspace: WorkspaceIndex,
+    ) {
         if let Some(cfg) = &proj_cfg
             && let Some(cfg_name) = &cfg.project.name
             && !cfg_name.trim().is_empty()
@@ -617,13 +731,9 @@ impl TuiApp {
             project.name = cfg_name.clone();
         }
 
-        let discovery_cfg = proj_cfg.as_ref().map(|p| &p.workspace);
-        let workspace = discover_workspace(
-            &project.id,
-            &project.target_path,
-            discovery_cfg,
-            effective.transport.value,
-        )?;
+        // Clear project-scoped chaining store on project switch
+        self.chain_store.clear();
+        self.active_chain_queue = None;
 
         // Restore safe session preferences for this project (never auto-executing anything!)
         let restore = effective.restore_session.value;
@@ -676,6 +786,9 @@ impl TuiApp {
         self.inspected_response = None;
         self.applied_filter = None;
         self.json_tree = None;
+        self.json_table = None;
+        self.response_tree_mode = false;
+        self.response_table_mode = false;
 
         self.reload_favorites();
         self.reload_saved_filters();
@@ -714,7 +827,199 @@ impl TuiApp {
             ),
             false,
         );
-        Ok(())
+    }
+
+    /// Initiate asynchronous background workspace indexing for a registered project,
+    /// cancelling any in-flight scan from a previous project switch or refresh.
+    pub fn start_async_open_registered_project(
+        &mut self,
+        alias: &str,
+    ) -> Result<Vec<Effect>, crate::error::NuntioError> {
+        let entry = self
+            .registry
+            .get(alias)
+            .ok_or_else(|| {
+                crate::error::NuntioError::InvalidArgument(format!(
+                    "project '{alias}' is not registered"
+                ))
+            })?
+            .clone();
+        if entry.status() != ProjectStatus::Available {
+            return Err(crate::error::NuntioError::Io {
+                path: PathBuf::from(&entry.path),
+                message: format!("project '{alias}' path is missing or invalid"),
+            });
+        }
+
+        let target = entry.resolved_path();
+        let root = if target.is_file() {
+            target
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| target.clone())
+        } else {
+            target.clone()
+        };
+
+        let project = ActiveProject {
+            id: entry.id.clone(),
+            alias: Some(alias.to_string()),
+            name: entry.name.clone(),
+            root_path: root,
+            target_path: target,
+            registered: true,
+        };
+        let prefs = RegisteredProjectPrefs {
+            default_environment: entry.default_environment.clone(),
+        };
+        let (effective, proj_cfg) = self.ctx.resolve_effective_config(
+            Some(&project.root_path),
+            Some(&prefs),
+            Some(&self.session_config_overrides),
+            Some(&self.cli_overrides),
+        )?;
+
+        Ok(self.spawn_async_workspace_load(
+            project,
+            Some(prefs),
+            Some(alias.to_string()),
+            proj_cfg.as_ref().map(|p| p.workspace.clone()),
+            effective.transport.value,
+            false,
+        ))
+    }
+
+    pub fn start_async_workspace_refresh(&mut self) -> Vec<Effect> {
+        let Some(proj) = self.active_project.clone() else {
+            return Vec::new();
+        };
+        let discovery_cfg = self.project_config.as_ref().map(|p| p.workspace.clone());
+        let transport = self.effective_config.transport.value;
+        self.spawn_async_workspace_load(proj, None, None, discovery_cfg, transport, true)
+    }
+
+    fn spawn_async_workspace_load(
+        &mut self,
+        project: ActiveProject,
+        prefs: Option<RegisteredProjectPrefs>,
+        registered_alias: Option<String>,
+        discovery_cfg: Option<crate::app::config::WorkspaceDiscoveryConfig>,
+        transport: TransportMode,
+        is_refresh: bool,
+    ) -> Vec<Effect> {
+        if let Some(prev_cancel) = self.workspace_load_cancel.take() {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
+        self.workspace_load_id = self.workspace_load_id.wrapping_add(1);
+        let load_id = self.workspace_load_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.workspace_load_cancel = Some(cancel.clone());
+        self.workspace_loading = true;
+        self.pending_async_project = Some(PendingAsyncProject {
+            project: project.clone(),
+            prefs,
+            registered_alias,
+            is_refresh,
+        });
+        if !is_refresh {
+            self.active_project = Some(project.clone());
+            self.screen = Screen::Workspace;
+        }
+        self.set_status(format!("Indexing {}…", project.name), false);
+        vec![Effect::StartAsyncWorkspaceLoad {
+            load_id,
+            project,
+            discovery_cfg,
+            transport,
+            cancel,
+        }]
+    }
+
+    /// Apply a completed background workspace scan, ignoring stale/cancelled results.
+    pub fn apply_async_workspace_result(
+        &mut self,
+        load_id: u64,
+        result: Result<WorkspaceIndex, crate::error::NuntioError>,
+    ) -> Vec<Effect> {
+        if load_id != self.workspace_load_id {
+            return Vec::new();
+        }
+        self.workspace_loading = false;
+        self.workspace_load_cancel = None;
+        let pending = self.pending_async_project.take();
+
+        match result {
+            Ok(ws) => {
+                if let Some(p) = pending {
+                    if p.is_refresh {
+                        self.apply_refreshed_workspace(ws);
+                        Vec::new()
+                    } else {
+                        match self.ctx.resolve_effective_config(
+                            Some(&p.project.root_path),
+                            p.prefs.as_ref(),
+                            Some(&self.session_config_overrides),
+                            Some(&self.cli_overrides),
+                        ) {
+                            Ok((effective, proj_cfg)) => {
+                                self.finish_activate_project_with_workspace(
+                                    p.project, effective, proj_cfg, ws,
+                                );
+                                if let Some(alias) = p.registered_alias {
+                                    self.registry.record_opened(
+                                        &alias,
+                                        Some(&self.active_env),
+                                        self.selected_request_id.as_deref(),
+                                    );
+                                    let _ = self.registry.save(&self.ctx.paths);
+                                }
+                                vec![Effect::SaveSession]
+                            }
+                            Err(e) => {
+                                self.set_status(format!("Config error: {e}"), true);
+                                Vec::new()
+                            }
+                        }
+                    }
+                } else {
+                    self.apply_refreshed_workspace(ws);
+                    Vec::new()
+                }
+            }
+            Err(crate::error::NuntioError::Cancelled) => Vec::new(),
+            Err(e) => {
+                self.set_status(format!("Workspace indexing failed: {e}"), true);
+                Vec::new()
+            }
+        }
+    }
+
+    fn apply_refreshed_workspace(&mut self, ws: WorkspaceIndex) {
+        let prev_selected = self.selected_request_id.clone();
+        self.workspace = Some(ws);
+        self.reload_favorites();
+        self.rebuild_tree_rows();
+        if let Some(prev) = prev_selected {
+            if self
+                .workspace
+                .as_ref()
+                .and_then(|w| w.find_request(&prev))
+                .is_some()
+            {
+                self.select_request_by_id(&prev);
+            } else if let Some(first) = self.first_request_id() {
+                self.select_request_by_id(&first);
+            }
+        } else if let Some(first) = self.first_request_id() {
+            self.select_request_by_id(&first);
+        }
+        self.refresh_environment_inspection();
+        let stale_note = if self.selected_override_is_stale() {
+            " (temporary override is stale vs edited file — press U to reset)"
+        } else {
+            ""
+        };
+        self.set_status(format!("Workspace refreshed{stale_note}"), false);
     }
 
     pub fn sync_session_snapshot(&mut self) {
@@ -760,29 +1065,7 @@ impl TuiApp {
             self.effective_config.transport.value,
         ) {
             Ok(ws) => {
-                let prev_selected = self.selected_request_id.clone();
-                self.workspace = Some(ws);
-                self.reload_favorites();
-                self.rebuild_tree_rows();
-                if let Some(prev) = prev_selected {
-                    if self
-                        .workspace
-                        .as_ref()
-                        .and_then(|w| w.find_request(&prev))
-                        .is_some()
-                    {
-                        self.select_request_by_id(&prev);
-                    } else if let Some(first) = self.first_request_id() {
-                        self.select_request_by_id(&first);
-                    }
-                }
-                self.refresh_environment_inspection();
-                let stale_note = if self.selected_override_is_stale() {
-                    " (temporary override is stale vs edited file — press U to reset)"
-                } else {
-                    ""
-                };
-                self.set_status(format!("Workspace refreshed{stale_note}"), false);
+                self.apply_refreshed_workspace(ws);
             }
             Err(e) => {
                 self.set_status(format!("Refresh failed: {e}"), true);
@@ -938,6 +1221,7 @@ impl TuiApp {
         }
         self.req_row_selected = 0;
         self.req_body_scroll = 0;
+        self.req_preview_scroll = 0;
         self.req_source_scroll = 0;
         self.req_reveal_secrets = false;
 
@@ -975,6 +1259,252 @@ impl TuiApp {
             &req.block,
             self.selected_override(),
         ))
+    }
+
+    /// Query params for rendering in the Request Params tab (preserving disabled rows so
+    /// `Space` toggles them cleanly in place).
+    pub fn display_query_params(&self) -> Vec<QueryParamRow> {
+        let Some((_, req)) = self.selected_request() else {
+            return Vec::new();
+        };
+        if let Some(ov) = self.selected_override() {
+            if let Some(url) = &ov.url_override {
+                return parse_url_query_params(url).1;
+            }
+            if let Some(params) = &ov.query_params {
+                return params.clone();
+            }
+        }
+        parse_url_query_params(&req.block.url).1
+    }
+
+    /// Headers for rendering in the Request Headers tab (`(name, value, origin, enabled)`),
+    /// keeping disabled headers visible so `Space` toggles them back on cleanly.
+    pub fn display_headers(&self) -> Vec<(String, String, &'static str, bool)> {
+        let Some((doc, req)) = self.selected_request() else {
+            return Vec::new();
+        };
+        let ov = self.selected_override();
+        let disabled = ov.map(|o| &o.disabled_headers);
+        let ov_map = ov.map(|o| &o.header_overrides);
+
+        let mut rows: Vec<(String, String, &'static str)> = Vec::new();
+        for h in &self.inspected_env.default_headers {
+            rows.push((h.name.clone(), h.value.clone(), "env"));
+        }
+        if let Some(shared) = doc.parsed.shared_block() {
+            for h in &shared.headers {
+                rows.retain(|(k, _, _)| !k.eq_ignore_ascii_case(&h.name));
+                rows.push((h.name.clone(), h.value.clone(), "shared"));
+            }
+        }
+        for h in &req.block.headers {
+            let lower = h.name.to_ascii_lowercase();
+            let (val, origin) = match ov_map.and_then(|m| m.get(&lower)) {
+                Some(Some(new_val)) => (new_val.clone(), "override"),
+                Some(None) => continue,
+                None => (h.value.clone(), "block"),
+            };
+            rows.retain(|(k, _, _)| !k.eq_ignore_ascii_case(&h.name));
+            rows.push((h.name.clone(), val, origin));
+        }
+        if let Some(ov) = ov {
+            for (name, value) in &ov.added_headers {
+                rows.retain(|(k, _, _)| !k.eq_ignore_ascii_case(name));
+                rows.push((name.clone(), value.clone(), "override"));
+            }
+        }
+
+        rows.into_iter()
+            .map(|(name, value, origin)| {
+                let is_enabled = !disabled.is_some_and(|d| d.contains(&name.to_ascii_lowercase()));
+                (name, value, origin, is_enabled)
+            })
+            .collect()
+    }
+
+    /// Build a safe, non-mutating resolved request preview for the Request `Preview` tab.
+    /// Dynamic variables expand to `<dynamic: ...>`, unexecuted chains to `<chain: ...>`,
+    /// and credentials/sensitive headers are masked unless `req_reveal_secrets` is enabled.
+    pub fn resolved_preview_for_selected(&self) -> Option<ResolvedPreview> {
+        let (doc, req) = self.selected_request()?;
+        let eff_block = apply_overrides_to_block(&req.block, self.selected_override());
+        let mode = self.effective_config.transport.value;
+        let core_env = self.inspected_env.to_core_env();
+        let prompt_vars = collect_prompt_specs(&doc.parsed, &eff_block);
+
+        let mut dep_env_vars = core_env.vars.clone();
+        if let Some(proj) = &self.active_project
+            && let Some(sv) = self
+                .session_var_overrides
+                .get_scope(&proj.id, &self.active_env)
+        {
+            for (k, v) in sv {
+                dep_env_vars.insert(k.clone(), serde_json::Value::String(v.clone()));
+            }
+        }
+
+        let (pending_prereqs, dep_error) = match resolve_dependency_order(
+            &doc.parsed,
+            req.block_index,
+            &doc.abs_path,
+            &dep_env_vars,
+            &self.chain_store,
+        ) {
+            Ok(indices) => {
+                let labels = indices
+                    .into_iter()
+                    .map(|idx| {
+                        let b = &doc.parsed.blocks[idx];
+                        b.name
+                            .clone()
+                            .unwrap_or_else(|| format!("line {}", b.display_line()))
+                    })
+                    .collect();
+                (labels, None)
+            }
+            Err(err) => (Vec::new(), Some(err.to_string())),
+        };
+
+        let mut final_block = eff_block.clone();
+        if let Some(proj) = &self.active_project
+            && let Some(sv) = self
+                .session_var_overrides
+                .get_scope(&proj.id, &self.active_env)
+        {
+            for (k, v) in sv {
+                final_block.variables.push(crate::document::VariableEntry {
+                    name: k.clone(),
+                    value: v.clone(),
+                    line: req.block.icon_line,
+                });
+            }
+        }
+
+        let resolve_ctx = ResolveContext {
+            mode,
+            chain_store: Some(&self.chain_store),
+            prompt_values: None,
+            preview_mode: true,
+        };
+        match resolve_request_plan(
+            &doc.parsed,
+            &final_block,
+            &core_env,
+            &doc.abs_path,
+            &resolve_ctx,
+        ) {
+            Ok(plan) => {
+                let url = if self.req_reveal_secrets {
+                    plan.request.url.clone()
+                } else {
+                    redact_preview_url(&plan.request.url)
+                };
+                let headers = plan
+                    .request
+                    .headers
+                    .iter()
+                    .map(|h| {
+                        let v = if self.req_reveal_secrets {
+                            h.value.clone()
+                        } else {
+                            redact_header_value(&h.name, &h.value)
+                        };
+                        (h.name.clone(), v)
+                    })
+                    .collect();
+                let body_bytes = plan.request.body.len();
+                let body_preview = if body_bytes == 0 {
+                    String::new()
+                } else if let Ok(text) = std::str::from_utf8(&plan.request.body) {
+                    if text.len() > 8192 {
+                        let mut end = 8192;
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        format!("{}…\n({body_bytes} bytes total)", &text[..end])
+                    } else {
+                        text.to_string()
+                    }
+                } else {
+                    format!("<binary payload: {body_bytes} bytes>")
+                };
+                let redirect = plan.redirect.map(|r| {
+                    format!(
+                        "{} {}",
+                        if r.overwrite { ">>!" } else { ">>" },
+                        r.path.display()
+                    )
+                });
+                Some(ResolvedPreview {
+                    method: plan.request.method,
+                    url,
+                    headers,
+                    body_preview,
+                    body_bytes,
+                    assertions: plan.assertions,
+                    redirect,
+                    jq_filter: plan.jq_filter,
+                    pending_prereqs,
+                    prompt_vars,
+                    error: dep_error,
+                })
+            }
+            Err(err) => Some(ResolvedPreview {
+                method: eff_block.method,
+                url: eff_block.url,
+                headers: Vec::new(),
+                body_preview: String::new(),
+                body_bytes: 0,
+                assertions: Vec::new(),
+                redirect: None,
+                jq_filter: None,
+                pending_prereqs,
+                prompt_vars,
+                error: Some(dep_error.unwrap_or_else(|| err.to_string())),
+            }),
+        }
+    }
+
+    /// Session executions ordered with active/streaming runs first, then newest completed runs.
+    pub fn ordered_session_executions(&self) -> Vec<&LiveExecution> {
+        let mut list: Vec<&LiveExecution> = self.executions.values().collect();
+        list.sort_by(|a, b| {
+            b.phase
+                .is_active()
+                .cmp(&a.phase.is_active())
+                .then_with(|| b.snapshot.started_at.cmp(&a.snapshot.started_at))
+        });
+        list
+    }
+
+    pub fn current_inspected_assertions(&self) -> Option<&AssertionSummary> {
+        match &self.inspected_response {
+            Some(InspectedResponse::Live(id)) => {
+                self.executions.get(id).and_then(|e| e.assertions.as_ref())
+            }
+            Some(InspectedResponse::Historical(detail)) => detail.record.assertions.as_ref(),
+            None => None,
+        }
+    }
+
+    /// Store edited temporary request body from external `$EDITOR` into `RequestOverride`
+    /// without touching any `.http` source file on disk.
+    pub fn apply_temp_body_from_editor(&mut self, new_body: String) {
+        let (Some(proj), Some((_, req))) = (self.active_project.clone(), self.selected_request())
+        else {
+            return;
+        };
+        let req_id = req.identity.stable_id.clone();
+        let fp = req.identity.semantic_fingerprint.clone();
+        let ov = self
+            .overrides
+            .get_or_create_mut(&proj.id, &self.active_env, &req_id, &fp);
+        ov.body_override = Some(new_body);
+        self.set_status(
+            "Updated temporary request body from external editor (source file untouched)",
+            false,
+        );
     }
 
     pub fn refresh_environment_inspection(&mut self) {
@@ -1017,15 +1547,18 @@ impl TuiApp {
             session_vars,
             None,
         ) {
-            Ok(inspected) => {
+            Ok(mut inspected) => {
+                inspected.apply_exported_vars(self.chain_store.exported_vars());
                 self.inspected_env = inspected;
             }
             Err(e) => {
-                self.inspected_env = InspectedEnv {
+                let mut inspected = InspectedEnv {
                     profile: self.active_env.clone(),
                     warnings: vec![e.to_string()],
                     ..Default::default()
                 };
+                inspected.apply_exported_vars(self.chain_store.exported_vars());
+                self.inspected_env = inspected;
             }
         }
     }
@@ -1085,6 +1618,7 @@ impl TuiApp {
         self.response_scroll = 0;
         self.response_hscroll = 0;
         self.response_header_selected = 0;
+        self.response_tests_selected = 0;
         self.response_reveal_secrets = false;
         self.sse_display_paused = false;
         self.sse_paused_snapshot_len = None;
@@ -1102,7 +1636,18 @@ impl TuiApp {
             } else if !exec.is_sse && self.response_tab == ResponseTab::Events {
                 self.response_tab = ResponseTab::Body;
             }
+            if self.applied_filter.is_none()
+                && let Some((expr, out)) = &exec.jq_applied
+            {
+                self.applied_filter = Some(AppliedFilter {
+                    execution_id: exec_id.to_string(),
+                    expression: expr.clone(),
+                    output: out.clone(),
+                    truncated: false,
+                });
+            }
             self.rebuild_json_tree_if_needed();
+            self.rebuild_json_table_if_needed();
         }
     }
 
@@ -1121,12 +1666,14 @@ impl TuiApp {
                 self.response_scroll = 0;
                 self.response_hscroll = 0;
                 self.response_header_selected = 0;
+                self.response_tests_selected = 0;
                 self.response_reveal_secrets = false;
                 self.applied_filter = None;
                 if self.response_tab == ResponseTab::Events {
                     self.response_tab = ResponseTab::Body;
                 }
                 self.rebuild_json_tree_if_needed();
+                self.rebuild_json_table_if_needed();
                 self.set_status(
                     format!(
                         "Inspecting historical execution {} (read-only)",
@@ -1178,10 +1725,27 @@ impl TuiApp {
         self.json_tree = source_bytes.as_deref().and_then(JsonTreeState::from_bytes);
     }
 
+    pub fn rebuild_json_table_if_needed(&mut self) {
+        if !self.response_table_mode {
+            return;
+        }
+        let source_bytes: Option<Vec<u8>> = if let Some(filter) = &self.applied_filter {
+            Some(filter.output.as_bytes().to_vec())
+        } else {
+            self.current_inspected_bytes().map(|b| b.to_vec())
+        };
+        self.json_table = source_bytes.as_deref().and_then(JsonTableView::from_bytes);
+    }
+
     /// Register a newly spawned live execution and focus it in the response inspector.
     pub fn register_started_execution(&mut self, live: LiveExecution, cancel_handle: CancelHandle) {
         let exec_id = live.snapshot.id.clone();
         let req_id = live.snapshot.request_id.clone();
+        if let Some(chain) = &mut self.active_chain_queue
+            && chain.in_flight_exec_id.is_none()
+        {
+            chain.in_flight_exec_id = Some(exec_id.clone());
+        }
         self.executions.insert(exec_id.clone(), live);
         self.cancel_handles.insert(exec_id.clone(), cancel_handle);
         self.request_latest_exec.insert(req_id, exec_id.clone());
@@ -1190,7 +1754,8 @@ impl TuiApp {
     }
 
     /// Apply an asynchronous `ExecutionEvent` without overwriting unrelated response views.
-    pub fn apply_execution_event(&mut self, ev: ExecutionEvent) {
+    /// Returns follow-up `Effect`s when an explicitly approved request chain advances to its next step.
+    pub fn apply_execution_event(&mut self, ev: ExecutionEvent) -> Vec<Effect> {
         let max_capture = usize::try_from(self.effective_config.stream_max_capture_bytes.value)
             .unwrap_or(4 * 1024 * 1024);
         let max_events = self.effective_config.stream_max_events.value;
@@ -1221,6 +1786,7 @@ impl TuiApp {
                         self.set_status(format!("HTTP {} received", head.status), false);
                     }
                 }
+                Vec::new()
             }
             ExecutionEvent::DataUpdate {
                 execution_id,
@@ -1248,6 +1814,7 @@ impl TuiApp {
                 {
                     self.sse_event_selected = new_event_count.saturating_sub(1);
                 }
+                Vec::new()
             }
             ExecutionEvent::Finished {
                 execution_id,
@@ -1259,6 +1826,12 @@ impl TuiApp {
                 error_message,
                 persisted,
                 persistence_warning,
+                assertions,
+                exported_vars,
+                chain_entry,
+                redirect_written,
+                jq_applied,
+                post_warnings,
             } => {
                 self.cancel_handles.remove(&execution_id);
                 let is_inspected = matches!(
@@ -1266,8 +1839,13 @@ impl TuiApp {
                     Some(InspectedResponse::Live(id)) if id == &execution_id
                 );
 
+                let assertions = assertions.map(|b| *b);
+                let chain_entry = chain_entry.map(|b| *b);
+                let trailing_sse_event = trailing_sse_event.map(|b| *b);
+
                 let status_text;
-                let is_err;
+                let mut is_err;
+                let exec_status;
                 if let Some(exec) = self.executions.get_mut(&execution_id) {
                     exec.total_ms = Some(total_ms);
                     exec.received_bytes = received_bytes;
@@ -1278,18 +1856,43 @@ impl TuiApp {
                     exec.error_message = error_message.clone();
                     exec.persisted = persisted;
                     exec.persistence_warning = persistence_warning.clone();
+                    exec.assertions = assertions.clone();
+                    exec.exported_vars = exported_vars.clone();
+                    exec.redirect_written = redirect_written.clone();
+                    exec.jq_applied = jq_applied.clone();
+                    exec.post_warnings = post_warnings.clone();
+                    exec_status = exec.status;
 
                     match completion {
                         ExecutionCompletion::Closed => {
                             exec.phase = ExecutionPhase::Completed;
-                            exec.eligible_for_dependency = true;
-                            status_text = format!(
+                            exec.eligible_for_dependency = chain_entry.is_some();
+                            let mut parts = vec![format!(
                                 "Completed HTTP {} in {total_ms}ms ({received_bytes} B)",
                                 exec.status
                                     .map(|s| s.to_string())
                                     .unwrap_or_else(|| "-".into())
-                            );
+                            )];
                             is_err = false;
+                            if let Some(ref a) = assertions {
+                                if a.all_passed() {
+                                    parts.push(format!("Tests {}/{} PASS", a.passed, a.total));
+                                } else {
+                                    parts.push(format!("Tests {}/{} FAIL", a.failed, a.total));
+                                    is_err = true;
+                                }
+                            }
+                            if !exported_vars.is_empty() {
+                                parts.push(format!("exported {} var(s)", exported_vars.len()));
+                            }
+                            if let Some(ref p) = redirect_written {
+                                parts.push(format!("wrote {}", p.display()));
+                            }
+                            if !post_warnings.is_empty() {
+                                parts.push(post_warnings.join("; "));
+                                is_err = true;
+                            }
+                            status_text = parts.join(" · ");
                         }
                         ExecutionCompletion::Cancelled => {
                             exec.phase = ExecutionPhase::Cancelled;
@@ -1312,11 +1915,33 @@ impl TuiApp {
                         }
                     }
                 } else {
-                    return;
+                    return Vec::new();
+                }
+
+                // Strictly populate in-session ChainStore ONLY for completed Closed executions!
+                if completion == ExecutionCompletion::Closed {
+                    if let Some((key, record)) = chain_entry {
+                        self.chain_store.record_eligible(key, record);
+                    }
+                    if !exported_vars.is_empty() {
+                        for exp in exported_vars {
+                            self.chain_store.set_exported(exp);
+                        }
+                        self.refresh_environment_inspection();
+                    }
+                    if is_inspected && let Some((expr, out)) = jq_applied {
+                        self.applied_filter = Some(AppliedFilter {
+                            execution_id: execution_id.clone(),
+                            expression: expr,
+                            output: out,
+                            truncated: false,
+                        });
+                    }
                 }
 
                 if is_inspected {
                     self.rebuild_json_tree_if_needed();
+                    self.rebuild_json_table_if_needed();
                     if let Some(warn) = persistence_warning {
                         self.set_status(format!("{status_text} [history warn: {warn}]"), true);
                     } else if !status_text.is_empty() {
@@ -1324,6 +1949,18 @@ impl TuiApp {
                     }
                 }
                 self.refresh_request_history();
+
+                // Advance approved multi-step chain if this execution belonged to it
+                if self
+                    .active_chain_queue
+                    .as_ref()
+                    .and_then(|c| c.in_flight_exec_id.as_deref())
+                    == Some(execution_id.as_str())
+                {
+                    return self.advance_active_chain(completion, exec_status, assertions.as_ref());
+                }
+
+                Vec::new()
             }
         }
     }
@@ -1349,6 +1986,7 @@ impl TuiApp {
                 self.response_scroll = 0;
                 self.overlay = None;
                 self.rebuild_json_tree_if_needed();
+                self.rebuild_json_table_if_needed();
                 self.set_status(format!("Applied jq filter: {expression}"), false);
             }
             Err(err) => {
@@ -1805,7 +2443,7 @@ impl TuiApp {
                     editing_value: false,
                 });
             }
-            RequestTab::Source => {}
+            RequestTab::Preview | RequestTab::Source => {}
         }
     }
 
@@ -1888,8 +2526,12 @@ impl TuiApp {
                 self.request_quit()
             }
             BindableAction::RefreshWorkspace => {
-                self.refresh_workspace_from_disk();
-                Vec::new()
+                if self.async_workspace_indexing {
+                    self.start_async_workspace_refresh()
+                } else {
+                    self.refresh_workspace_from_disk();
+                    Vec::new()
+                }
             }
             BindableAction::Search => {
                 match self.screen {
@@ -2009,6 +2651,7 @@ impl TuiApp {
             BindableAction::TogglePrettyRaw => {
                 self.response_pretty = !self.response_pretty;
                 self.response_tree_mode = false;
+                self.response_table_mode = false;
                 self.set_status(
                     if self.response_pretty {
                         "Body view: pretty JSON"
@@ -2022,6 +2665,7 @@ impl TuiApp {
             BindableAction::ToggleJsonTree => {
                 self.response_tree_mode = !self.response_tree_mode;
                 if self.response_tree_mode {
+                    self.response_table_mode = false;
                     self.rebuild_json_tree_if_needed();
                     if self.json_tree.is_none() {
                         self.response_tree_mode = false;
@@ -2034,6 +2678,23 @@ impl TuiApp {
                     }
                 } else {
                     self.set_status("JSON Tree view closed", false);
+                }
+                Vec::new()
+            }
+            BindableAction::ToggleJsonTable => {
+                self.response_table_mode = !self.response_table_mode;
+                if self.response_table_mode {
+                    self.response_tree_mode = false;
+                    self.response_scroll = 0;
+                    self.rebuild_json_table_if_needed();
+                    if self.json_table.is_none() {
+                        self.response_table_mode = false;
+                        self.set_status("Response is not a JSON array of objects", true);
+                    } else {
+                        self.set_status("JSON Table view enabled (j/k scroll, b close)", false);
+                    }
+                } else {
+                    self.set_status("JSON Table view closed", false);
                 }
                 Vec::new()
             }
@@ -2076,7 +2737,12 @@ impl TuiApp {
                 Vec::new()
             }
             BindableAction::TogglePauseDisplay => {
-                if self.response_tab == ResponseTab::Events {
+                if self.screen == Screen::Workspace
+                    && self.focused_panel == Panel::Request
+                    && matches!(self.request_tab, RequestTab::Params | RequestTab::Headers)
+                {
+                    self.toggle_selected_request_item_enabled();
+                } else if self.response_tab == ResponseTab::Events {
                     self.sse_display_paused = !self.sse_display_paused;
                     if self.sse_display_paused {
                         let len = self
@@ -2112,6 +2778,20 @@ impl TuiApp {
                 Vec::new()
             }
             BindableAction::CopyContextual => self.handle_contextual_copy(),
+            BindableAction::CopyAsCurl => self.handle_copy_as_curl(),
+            BindableAction::EditBodyExternal => {
+                if let Some(eff) = self.effective_selected_block() {
+                    return vec![Effect::EditTempBodyInEditor {
+                        initial_body: eff.body,
+                    }];
+                }
+                self.set_status("Select a request before editing its temporary body", true);
+                Vec::new()
+            }
+            BindableAction::OpenActiveExecutions => {
+                self.overlay = Some(Overlay::ActiveExecutions { selected: 0 });
+                Vec::new()
+            }
             BindableAction::ExportResponse => {
                 if self.current_inspected_bytes().is_some() {
                     let default_name = self
@@ -2225,6 +2905,13 @@ impl TuiApp {
                             self.req_body_scroll = self.req_body_scroll.saturating_sub(1);
                         }
                     }
+                    RequestTab::Preview => {
+                        if down {
+                            self.req_preview_scroll = self.req_preview_scroll.saturating_add(1);
+                        } else {
+                            self.req_preview_scroll = self.req_preview_scroll.saturating_sub(1);
+                        }
+                    }
                     RequestTab::Source => {
                         if down {
                             self.req_source_scroll = self.req_source_scroll.saturating_add(1);
@@ -2263,6 +2950,20 @@ impl TuiApp {
                             self.response_scroll = self.response_scroll.saturating_add(1);
                         } else {
                             self.response_scroll = self.response_scroll.saturating_sub(1);
+                        }
+                    }
+                    ResponseTab::Tests => {
+                        let len = self
+                            .current_inspected_assertions()
+                            .map_or(0, |a| a.results.len());
+                        if len > 0 {
+                            if down {
+                                self.response_tests_selected =
+                                    (self.response_tests_selected + 1).min(len - 1);
+                            } else {
+                                self.response_tests_selected =
+                                    self.response_tests_selected.saturating_sub(1);
+                            }
                         }
                     }
                     ResponseTab::History => {
@@ -2405,7 +3106,12 @@ impl TuiApp {
             Screen::ProjectSelector => {
                 let list = self.filtered_projects();
                 if let Some((alias, _)) = list.get(self.project_selected) {
-                    if let Err(e) = self.open_registered_project(alias) {
+                    if self.async_workspace_indexing {
+                        match self.start_async_open_registered_project(alias) {
+                            Ok(effects) => return effects,
+                            Err(e) => self.set_status(e.to_string(), true),
+                        }
+                    } else if let Err(e) = self.open_registered_project(alias) {
                         self.set_status(e.to_string(), true);
                     } else {
                         return vec![Effect::SaveSession];
@@ -2484,6 +3190,10 @@ impl TuiApp {
                     }
                 } else if let Some(prof) = self.discovered_profiles.get(self.env_profile_selected) {
                     let chosen = prof.name.clone();
+                    if self.active_env != chosen {
+                        self.chain_store.clear();
+                        self.active_chain_queue = None;
+                    }
                     self.active_env = chosen.clone();
                     self.session_config_overrides.environment = Some(chosen.clone());
                     self.refresh_environment_inspection();
@@ -2515,7 +3225,7 @@ impl TuiApp {
         };
         match self.request_tab {
             RequestTab::Params => {
-                let (_, params, _) = parse_url_query_params(&eff_block.url);
+                let params = self.display_query_params();
                 if let Some(row) = params.get(self.req_row_selected) {
                     self.overlay = Some(Overlay::OverrideEditor {
                         target: OverrideEditTarget::QueryParam {
@@ -2530,20 +3240,20 @@ impl TuiApp {
                 }
             }
             RequestTab::Headers => {
-                if let Some(hdr) = eff_block.headers.get(self.req_row_selected) {
-                    let val = if crate::redact::is_sensitive_name(&hdr.name)
-                        && !self.req_reveal_secrets
-                    {
-                        String::new()
-                    } else {
-                        hdr.value.clone()
-                    };
+                let headers = self.display_headers();
+                if let Some((name, val, _, _)) = headers.get(self.req_row_selected) {
+                    let display_val =
+                        if crate::redact::is_sensitive_name(name) && !self.req_reveal_secrets {
+                            String::new()
+                        } else {
+                            val.clone()
+                        };
                     self.overlay = Some(Overlay::OverrideEditor {
                         target: OverrideEditTarget::Header {
-                            original_name: Some(hdr.name.clone()),
+                            original_name: Some(name.clone()),
                         },
-                        key: hdr.name.clone(),
-                        value: val,
+                        key: name.clone(),
+                        value: display_val,
                         editing_value: true,
                     });
                 } else {
@@ -2561,8 +3271,146 @@ impl TuiApp {
             RequestTab::Variables => {
                 self.open_add_override_modal();
             }
-            RequestTab::Source => {}
+            RequestTab::Preview | RequestTab::Source => {}
         }
+    }
+
+    fn toggle_selected_request_item_enabled(&mut self) {
+        let (Some(proj), Some((_, req))) = (self.active_project.clone(), self.selected_request())
+        else {
+            return;
+        };
+        let req_id = req.identity.stable_id.clone();
+        let fp = req.identity.semantic_fingerprint.clone();
+        let base_url = req.block.url.clone();
+
+        match self.request_tab {
+            RequestTab::Params => {
+                let mut params = self.display_query_params();
+                let idx = self.req_row_selected.min(params.len().saturating_sub(1));
+                let Some(row) = params.get_mut(idx) else {
+                    return;
+                };
+                row.enabled = !row.enabled;
+                let now_enabled = row.enabled;
+                let key_name = row.key.clone();
+                let ov = self
+                    .overrides
+                    .get_or_create_mut(&proj.id, &self.active_env, &req_id, &fp);
+                if ov.url_override.is_some() {
+                    // Preserve explicit base URL override when converting to param toggles
+                    let (_, _, _) = parse_url_query_params(&base_url);
+                    ov.url_override = None;
+                }
+                ov.query_params = Some(params);
+                self.set_status(
+                    format!(
+                        "{} query param '{key_name}' (temporary)",
+                        if now_enabled { "Enabled" } else { "Disabled" }
+                    ),
+                    false,
+                );
+            }
+            RequestTab::Headers => {
+                let headers = self.display_headers();
+                let idx = self.req_row_selected.min(headers.len().saturating_sub(1));
+                let Some((name, _, _, _)) = headers.get(idx) else {
+                    return;
+                };
+                let lower = name.to_ascii_lowercase();
+                let ov = self
+                    .overrides
+                    .get_or_create_mut(&proj.id, &self.active_env, &req_id, &fp);
+                let now_enabled = if ov.disabled_headers.remove(&lower) {
+                    true
+                } else {
+                    ov.disabled_headers.insert(lower);
+                    false
+                };
+                self.overrides
+                    .cleanup_empty(&proj.id, &self.active_env, &req_id);
+                self.set_status(
+                    format!(
+                        "{} header '{name}' (temporary)",
+                        if now_enabled { "Enabled" } else { "Disabled" }
+                    ),
+                    false,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_copy_as_curl(&mut self) -> Vec<Effect> {
+        let Some((doc, req)) = self.selected_request() else {
+            self.set_status("Select a request to copy as cURL", true);
+            return Vec::new();
+        };
+        let eff_block = apply_overrides_to_block(&req.block, self.selected_override());
+        let mut final_block = eff_block;
+        if let Some(proj) = &self.active_project
+            && let Some(sv) = self
+                .session_var_overrides
+                .get_scope(&proj.id, &self.active_env)
+        {
+            for (k, v) in sv {
+                final_block.variables.push(crate::document::VariableEntry {
+                    name: k.clone(),
+                    value: v.clone(),
+                    line: req.block.icon_line,
+                });
+            }
+        }
+        let core_env = self.inspected_env.to_core_env();
+        let mode = self.effective_config.transport.value;
+
+        let strict_ctx = ResolveContext {
+            mode,
+            chain_store: Some(&self.chain_store),
+            prompt_values: None,
+            preview_mode: false,
+        };
+        let plan = match resolve_request_plan(
+            &doc.parsed,
+            &final_block,
+            &core_env,
+            &doc.abs_path,
+            &strict_ctx,
+        ) {
+            Ok(p) => p,
+            Err(_) => {
+                let preview_ctx = ResolveContext {
+                    mode,
+                    chain_store: Some(&self.chain_store),
+                    prompt_values: None,
+                    preview_mode: true,
+                };
+                match resolve_request_plan(
+                    &doc.parsed,
+                    &final_block,
+                    &core_env,
+                    &doc.abs_path,
+                    &preview_ctx,
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.set_status(format!("Cannot build cURL command: {e}"), true);
+                        return Vec::new();
+                    }
+                }
+            }
+        };
+
+        let redact = !self.req_reveal_secrets;
+        let curl_cmd = format_as_curl(&plan.request, redact);
+        vec![Effect::CopyToClipboard {
+            label: if redact {
+                "cURL command (secrets redacted)".to_string()
+            } else {
+                "cURL command".to_string()
+            },
+            text: curl_cmd,
+        }]
     }
 
     fn reset_selected_override(&mut self) {
@@ -2576,6 +3424,7 @@ impl TuiApp {
             return;
         };
         let orig_headers = req.block.headers.clone();
+        let display_headers = self.display_headers();
 
         if let Some(ov) = self
             .overrides
@@ -2588,8 +3437,16 @@ impl TuiApp {
                     ov.url_override = None;
                 }
                 RequestTab::Headers => {
-                    if let Some(hdr) = orig_headers.get(self.req_row_selected) {
-                        ov.header_overrides.remove(&hdr.name.to_ascii_lowercase());
+                    if let Some((name, _, _, _)) = display_headers.get(self.req_row_selected) {
+                        let lower = name.to_ascii_lowercase();
+                        ov.header_overrides.remove(&lower);
+                        ov.disabled_headers.remove(&lower);
+                        ov.added_headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+                    } else if let Some(hdr) = orig_headers.get(self.req_row_selected) {
+                        let lower = hdr.name.to_ascii_lowercase();
+                        ov.header_overrides.remove(&lower);
+                        ov.disabled_headers.remove(&lower);
                     } else {
                         ov.added_headers.pop();
                     }
@@ -2600,12 +3457,42 @@ impl TuiApp {
                 RequestTab::Variables => {
                     ov.variable_overrides.clear();
                 }
-                RequestTab::Source => {}
+                RequestTab::Preview | RequestTab::Source => {}
             }
         }
         self.overrides
             .cleanup_empty(&proj.id, &self.active_env, &req_id);
         self.set_status("Reset temporary override for current tab", false);
+    }
+
+    fn missing_prompts_for_block(
+        &self,
+        doc: &WorkspaceDocument,
+        block: &crate::document::RequestBlock,
+        supplied_prompts: Option<&BTreeMap<String, String>>,
+    ) -> Vec<PromptSpec> {
+        let specs = collect_prompt_specs(&doc.parsed, block);
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let in_file = merge_variables(&doc.parsed, doc.parsed.shared_block(), block);
+        let core_env = self.inspected_env.to_core_env();
+        let exported = self.chain_store.exported_vars();
+        let session_vars = self.active_project.as_ref().and_then(|p| {
+            self.session_var_overrides
+                .get_scope(&p.id, &self.active_env)
+        });
+
+        specs
+            .into_iter()
+            .filter(|s| {
+                !in_file.contains_key(&s.var_name)
+                    && !core_env.vars.contains_key(&s.var_name)
+                    && !exported.contains_key(&s.var_name)
+                    && !session_vars.is_some_and(|m| m.contains_key(&s.var_name))
+                    && !supplied_prompts.is_some_and(|m| m.contains_key(&s.var_name))
+            })
+            .collect()
     }
 
     fn initiate_execution(&mut self) -> Vec<Effect> {
@@ -2618,11 +3505,88 @@ impl TuiApp {
         let doc = doc.clone();
         let req = req.clone();
         let request_override = self.selected_override().cloned();
+        let eff_block = apply_overrides_to_block(&req.block, request_override.as_ref());
+
+        // 1. Validate transitive request dependency graph BEFORE any network call!
+        let mut dep_env_vars = self.inspected_env.to_core_env().vars;
+        if let Some(sv) = self
+            .session_var_overrides
+            .get_scope(&proj.id, &self.active_env)
+        {
+            for (k, v) in sv {
+                dep_env_vars.insert(k.clone(), serde_json::Value::String(v.clone()));
+            }
+        }
+        match resolve_dependency_order(
+            &doc.parsed,
+            req.block_index,
+            &doc.abs_path,
+            &dep_env_vars,
+            &self.chain_store,
+        ) {
+            Ok(prereqs) if !prereqs.is_empty() => {
+                // Principle 3.7: NEVER execute dependencies silently in TUI!
+                let prereq_labels: Vec<String> = prereqs
+                    .iter()
+                    .map(|&idx| {
+                        let b = &doc.parsed.blocks[idx];
+                        let name = b
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("line {}", b.display_line()));
+                        format!("{} {} ({})", b.method, name, b.url)
+                    })
+                    .collect();
+                self.overlay = Some(Overlay::ConfirmChain {
+                    prereq_labels,
+                    target_label: format!("{} {}", eff_block.method, req.label),
+                    execute_focused: false, // conservative default: Cancel!
+                    prereq_block_indices: prereqs,
+                    target_block_index: req.block_index,
+                    doc_abs_path: doc.abs_path.clone(),
+                });
+                return Vec::new();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.set_status(format!("Cannot execute chain: {err}"), true);
+                return Vec::new();
+            }
+        }
+
+        // 2. Check missing `# @prompt` / `# @secret` variables -> interactive modal
+        let missing_prompts = self.missing_prompts_for_block(&doc, &eff_block, None);
+        if !missing_prompts.is_empty() {
+            let count = missing_prompts.len();
+            self.pending_prompt_target = Some(PendingPromptTarget::SingleTarget);
+            self.overlay = Some(Overlay::PromptVariables {
+                specs: missing_prompts,
+                values: vec![String::new(); count],
+                focused: 0,
+                error: None,
+            });
+            return Vec::new();
+        }
+
+        self.prepare_and_dispatch_selected(None)
+    }
+
+    fn prepare_and_dispatch_selected(
+        &mut self,
+        prompt_values: Option<&BTreeMap<String, String>>,
+    ) -> Vec<Effect> {
+        let (Some(proj), Some((doc, req))) = (self.active_project.clone(), self.selected_request())
+        else {
+            return Vec::new();
+        };
+        let doc = doc.clone();
+        let req = req.clone();
+        let request_override = self.selected_override().cloned();
         let session_vars = self
             .session_var_overrides
             .get_scope(&proj.id, &self.active_env);
 
-        let prepared = match prepare_execution(
+        let prepared = match prepare_execution_with_context(
             &proj.id,
             Some(proj.name.clone()),
             &doc,
@@ -2633,6 +3597,8 @@ impl TuiApp {
             Some(&self.ctx.paths.environments_file()),
             session_vars,
             request_override.as_ref(),
+            Some(&self.chain_store),
+            prompt_values,
             &self.effective_config,
             false,
         ) {
@@ -2668,6 +3634,140 @@ impl TuiApp {
         }
 
         vec![Effect::StartExecution(Box::new(prepared))]
+    }
+
+    fn launch_next_approved_chain_step(&mut self) -> Vec<Effect> {
+        let Some(chain) = self.active_chain_queue.clone() else {
+            return Vec::new();
+        };
+        let Some(&next_block_idx) = chain.remaining_block_indices.front() else {
+            self.active_chain_queue = None;
+            return Vec::new();
+        };
+        let Some(proj) = self.active_project.clone() else {
+            self.active_chain_queue = None;
+            return Vec::new();
+        };
+        let Some((doc, req)) =
+            self.find_workspace_request_by_block(&chain.doc_abs_path, next_block_idx)
+        else {
+            self.active_chain_queue = None;
+            self.set_status("Chain aborted: request no longer found in workspace", true);
+            return Vec::new();
+        };
+        let is_target = next_block_idx == chain.target_block_index;
+        let request_override = if is_target {
+            self.overrides
+                .get(&proj.id, &self.active_env, &req.identity.stable_id)
+                .cloned()
+        } else {
+            None
+        };
+        let eff_block = apply_overrides_to_block(&req.block, request_override.as_ref());
+
+        // Check prompts for this step
+        let missing = self.missing_prompts_for_block(&doc, &eff_block, Some(&chain.prompt_values));
+        if !missing.is_empty() {
+            let count = missing.len();
+            self.pending_prompt_target = Some(PendingPromptTarget::ApprovedChainStep);
+            self.overlay = Some(Overlay::PromptVariables {
+                specs: missing,
+                values: vec![String::new(); count],
+                focused: 0,
+                error: None,
+            });
+            return Vec::new();
+        }
+
+        let session_vars = self
+            .session_var_overrides
+            .get_scope(&proj.id, &self.active_env);
+        let prepared = match prepare_execution_with_context(
+            &proj.id,
+            Some(proj.name.clone()),
+            &doc,
+            &req,
+            &self.active_env,
+            self.project_config.as_ref(),
+            Some(&self.global_envs),
+            Some(&self.ctx.paths.environments_file()),
+            session_vars,
+            request_override.as_ref(),
+            Some(&self.chain_store),
+            if chain.prompt_values.is_empty() {
+                None
+            } else {
+                Some(&chain.prompt_values)
+            },
+            &self.effective_config,
+            false,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.active_chain_queue = None;
+                self.set_status(format!("Chain step failed to resolve: {err}"), true);
+                return Vec::new();
+            }
+        };
+
+        if let Some(q) = &mut self.active_chain_queue {
+            q.in_flight_exec_id = None;
+        }
+        vec![Effect::StartExecution(Box::new(prepared))]
+    }
+
+    fn advance_active_chain(
+        &mut self,
+        completion: ExecutionCompletion,
+        status: Option<u16>,
+        assertions: Option<&AssertionSummary>,
+    ) -> Vec<Effect> {
+        let Some(mut chain) = self.active_chain_queue.take() else {
+            return Vec::new();
+        };
+        let finished_idx = chain.remaining_block_indices.pop_front();
+        chain.in_flight_exec_id = None;
+
+        if chain.remaining_block_indices.is_empty() {
+            // Target finished
+            return Vec::new();
+        }
+
+        // A prerequisite finished — verify eligibility & success before advancing!
+        let prereq_failed = completion != ExecutionCompletion::Closed
+            || assertions.is_some_and(|a| !a.all_passed())
+            || (assertions.is_none() && status.is_some_and(|s| (400..=599).contains(&s)));
+        if prereq_failed {
+            let step_desc = finished_idx
+                .map(|idx| format!("block #{idx}"))
+                .unwrap_or_else(|| "prerequisite".to_string());
+            self.set_status(
+                format!("Chain aborted: prerequisite ({step_desc}) failed or was cancelled"),
+                true,
+            );
+            return Vec::new();
+        }
+
+        self.active_chain_queue = Some(chain);
+        self.launch_next_approved_chain_step()
+    }
+
+    fn find_workspace_request_by_block(
+        &self,
+        doc_abs_path: &Path,
+        block_index: usize,
+    ) -> Option<(WorkspaceDocument, WorkspaceRequest)> {
+        let ws = self.workspace.as_ref()?;
+        for dir in &ws.directories {
+            for doc in &dir.documents {
+                if doc.abs_path == doc_abs_path
+                    && let Some(req) = doc.requests.iter().find(|r| r.block_index == block_index)
+                {
+                    return Some((doc.clone(), req.clone()));
+                }
+            }
+        }
+        None
     }
 
     fn cancel_selected_execution(&mut self) {
@@ -3097,6 +4197,229 @@ impl TuiApp {
                     Vec::new()
                 }
             },
+            Overlay::ConfirmChain {
+                prereq_labels,
+                target_label,
+                mut execute_focused,
+                prereq_block_indices,
+                target_block_index,
+                doc_abs_path,
+            } => match ev.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.set_status("Chained execution cancelled before sending", false);
+                    Vec::new()
+                }
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    execute_focused = !execute_focused;
+                    self.overlay = Some(Overlay::ConfirmChain {
+                        prereq_labels,
+                        target_label,
+                        execute_focused,
+                        prereq_block_indices,
+                        target_block_index,
+                        doc_abs_path,
+                    });
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    if execute_focused {
+                        let mut queue: VecDeque<usize> = prereq_block_indices.into_iter().collect();
+                        queue.push_back(target_block_index);
+                        self.active_chain_queue = Some(ActiveChainRun {
+                            doc_abs_path,
+                            remaining_block_indices: queue,
+                            target_block_index,
+                            in_flight_exec_id: None,
+                            prompt_values: BTreeMap::new(),
+                        });
+                        self.launch_next_approved_chain_step()
+                    } else {
+                        self.set_status("Chained execution cancelled before sending", false);
+                        Vec::new()
+                    }
+                }
+                _ => {
+                    self.overlay = Some(Overlay::ConfirmChain {
+                        prereq_labels,
+                        target_label,
+                        execute_focused,
+                        prereq_block_indices,
+                        target_block_index,
+                        doc_abs_path,
+                    });
+                    Vec::new()
+                }
+            },
+            Overlay::PromptVariables {
+                specs,
+                mut values,
+                mut focused,
+                mut error,
+            } => match ev.code {
+                KeyCode::Esc => {
+                    self.pending_prompt_target = None;
+                    self.active_chain_queue = None;
+                    self.set_status("Prompt cancelled before sending", false);
+                    Vec::new()
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    if !specs.is_empty() {
+                        focused = (focused + 1) % specs.len();
+                    }
+                    self.overlay = Some(Overlay::PromptVariables {
+                        specs,
+                        values,
+                        focused,
+                        error,
+                    });
+                    Vec::new()
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    if !specs.is_empty() {
+                        focused = (focused + specs.len() - 1) % specs.len();
+                    }
+                    self.overlay = Some(Overlay::PromptVariables {
+                        specs,
+                        values,
+                        focused,
+                        error,
+                    });
+                    Vec::new()
+                }
+                KeyCode::Enter => {
+                    if focused + 1 < specs.len() && values[focused + 1].is_empty() {
+                        focused += 1;
+                        self.overlay = Some(Overlay::PromptVariables {
+                            specs,
+                            values,
+                            focused,
+                            error: None,
+                        });
+                        return Vec::new();
+                    }
+                    if let Some((idx, spec)) = specs
+                        .iter()
+                        .enumerate()
+                        .find(|(i, _)| values.get(*i).is_none_or(|v| v.is_empty()))
+                    {
+                        error = Some(format!("'{}' cannot be empty", spec.label));
+                        focused = idx;
+                        self.overlay = Some(Overlay::PromptVariables {
+                            specs,
+                            values,
+                            focused,
+                            error,
+                        });
+                        return Vec::new();
+                    }
+                    let mut map = BTreeMap::new();
+                    for (spec, val) in specs.into_iter().zip(values) {
+                        map.insert(spec.var_name, val);
+                    }
+                    let target = self
+                        .pending_prompt_target
+                        .take()
+                        .unwrap_or(PendingPromptTarget::SingleTarget);
+                    match target {
+                        PendingPromptTarget::SingleTarget => {
+                            self.prepare_and_dispatch_selected(Some(&map))
+                        }
+                        PendingPromptTarget::ApprovedChainStep => {
+                            if let Some(chain) = &mut self.active_chain_queue {
+                                chain.prompt_values.extend(map);
+                            }
+                            self.launch_next_approved_chain_step()
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    if let Some(v) = values.get_mut(focused) {
+                        v.pop();
+                    }
+                    self.overlay = Some(Overlay::PromptVariables {
+                        specs,
+                        values,
+                        focused,
+                        error: None,
+                    });
+                    Vec::new()
+                }
+                KeyCode::Char(c) => {
+                    if let Some(v) = values.get_mut(focused) {
+                        v.push(c);
+                    }
+                    self.overlay = Some(Overlay::PromptVariables {
+                        specs,
+                        values,
+                        focused,
+                        error: None,
+                    });
+                    Vec::new()
+                }
+                _ => {
+                    self.overlay = Some(Overlay::PromptVariables {
+                        specs,
+                        values,
+                        focused,
+                        error,
+                    });
+                    Vec::new()
+                }
+            },
+            Overlay::ActiveExecutions { mut selected } => {
+                let list_ids: Vec<String> = self
+                    .ordered_session_executions()
+                    .into_iter()
+                    .map(|e| e.snapshot.id.clone())
+                    .collect();
+                match ev.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('A') => Vec::new(),
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if !list_ids.is_empty() {
+                            selected = (selected + 1).min(list_ids.len() - 1);
+                        }
+                        self.overlay = Some(Overlay::ActiveExecutions { selected });
+                        Vec::new()
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        self.overlay = Some(Overlay::ActiveExecutions { selected });
+                        Vec::new()
+                    }
+                    KeyCode::Enter => {
+                        if let Some(id) = list_ids.get(selected) {
+                            self.inspect_live_execution(id);
+                            self.focused_panel = Panel::Response;
+                        }
+                        Vec::new()
+                    }
+                    KeyCode::Char('c') => {
+                        if let Some(id) = list_ids.get(selected)
+                            && let Some(handle) = self.cancel_handles.get(id)
+                        {
+                            handle.cancel();
+                            self.set_status("Cancellation requested for selected execution", false);
+                        }
+                        self.overlay = Some(Overlay::ActiveExecutions { selected });
+                        Vec::new()
+                    }
+                    KeyCode::Char('C') => {
+                        self.cancel_all_active();
+                        self.set_status("Cancelled all active executions", false);
+                        self.overlay = Some(Overlay::ActiveExecutions { selected });
+                        Vec::new()
+                    }
+                    _ => {
+                        self.overlay = Some(Overlay::ActiveExecutions { selected });
+                        Vec::new()
+                    }
+                }
+            }
             Overlay::AddProject {
                 mut alias,
                 mut path,
@@ -3661,7 +4984,10 @@ impl TuiApp {
                 if clean_key.is_empty() {
                     return;
                 }
-                let (_, mut params, _) = parse_url_query_params(&current_url);
+                let mut params = ov
+                    .query_params
+                    .clone()
+                    .unwrap_or_else(|| parse_url_query_params(&current_url).1);
                 if let Some(idx) = index
                     && let Some(row) = params.get_mut(idx)
                 {
@@ -3746,6 +5072,40 @@ impl TuiApp {
             _ => None,
         }
     }
+}
+
+fn redact_preview_url(raw: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "<dynamic: ",
+        "<chain: ",
+        "<prompt: ",
+        "<secret: ",
+        "<exported: ",
+    ];
+    let mut masked = String::with_capacity(raw.len());
+    let mut saved: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let rest = &raw[i..];
+        if PREFIXES.iter().any(|p| rest.starts_with(p))
+            && let Some(end) = rest.find('>')
+        {
+            let orig = &rest[..=end];
+            let token = format!("__NUNTIO_PREVIEW_PH_{}__", saved.len());
+            masked.push_str(&token);
+            saved.push((token, orig.to_string()));
+            i += end + 1;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        masked.push(ch);
+        i += ch.len_utf8();
+    }
+    let mut redacted = redact_url(&masked);
+    for (token, orig) in saved {
+        redacted = redacted.replace(&token, &orig);
+    }
+    redacted
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {

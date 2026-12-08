@@ -9,6 +9,7 @@ pub mod exit_code {
     pub const TRANSPORT_FAILURE: u8 = 3;
     pub const HTTP_STATUS_ERROR: u8 = 4;
     pub const OUTPUT_FAILED: u8 = 5;
+    pub const ASSERTION_FAILED: u8 = 6;
     pub const CANCELLED: u8 = 130;
 }
 
@@ -51,6 +52,11 @@ pub enum NuntioError {
     Output(String),
     Cancelled,
     HttpStatus(u16),
+    AssertionFailed {
+        passed: usize,
+        failed: usize,
+        total: usize,
+    },
 }
 
 impl NuntioError {
@@ -71,6 +77,7 @@ impl NuntioError {
                 _ => exit_code::TRANSPORT_FAILURE,
             },
             Self::HttpStatus(_) => exit_code::HTTP_STATUS_ERROR,
+            Self::AssertionFailed { .. } => exit_code::ASSERTION_FAILED,
             Self::Output(_) => exit_code::OUTPUT_FAILED,
             Self::Cancelled => exit_code::CANCELLED,
         }
@@ -128,6 +135,16 @@ impl fmt::Display for NuntioError {
             Self::Cancelled => write!(f, "request cancelled"),
             Self::HttpStatus(status) => {
                 write!(f, "HTTP request failed with status {status}")
+            }
+            Self::AssertionFailed {
+                passed,
+                failed,
+                total,
+            } => {
+                write!(
+                    f,
+                    "{failed} of {total} assertion(s) failed ({passed} passed)"
+                )
             }
         }
     }

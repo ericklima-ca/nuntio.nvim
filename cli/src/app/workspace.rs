@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -243,7 +244,27 @@ pub fn static_validate_request(
             let Some(first) = entries.first() else {
                 continue;
             };
-            if key == "no-cookie-jar" {
+            if matches!(
+                key.as_str(),
+                "no-cookie-jar"
+                    | "assert"
+                    | "prompt"
+                    | "secret"
+                    | "env-json-key"
+                    | "env-header-key"
+                    | "jq"
+            ) {
+                if key == "assert" {
+                    for entry in entries {
+                        if !entry.value.contains("{{")
+                            && let Err(err) = crate::assertions::parse_assertion(&entry.value)
+                        {
+                            return Some(RequestValidationState::Warning {
+                                message: format!("line {}: invalid # @assert: {err}", entry.line),
+                            });
+                        }
+                    }
+                }
                 continue;
             }
             if mode == TransportMode::Curl && (key == "cookie-jar" || key.starts_with("curl-")) {
@@ -251,24 +272,16 @@ pub fn static_validate_request(
             }
             let feature = format!("# @{key}");
             let detail = match key.as_str() {
-                "assert" => "# @assert is not yet supported by the standalone engine".to_string(),
-                "prompt" | "secret" => {
-                    "interactive prompts (# @prompt / # @secret) are not yet supported by the standalone engine"
-                        .to_string()
-                }
-                "env-json-key" | "env-header-key" => {
-                    "response variable exports are not yet supported by the standalone engine"
-                        .to_string()
-                }
-                "jq" => "declarative # @jq directives are not yet supported (use interactive TUI filter `f` instead)".to_string(),
                 "cookie-jar" => {
-                    "# @cookie-jar requires --transport curl (unsupported in native transport)".to_string()
+                    "# @cookie-jar requires --transport curl (unsupported in native transport)"
+                        .to_string()
                 }
                 k if k.starts_with("curl-") => {
                     format!("{feature} requires --transport curl (unsupported in native transport)")
                 }
                 "load" | "data" | "scenario" | "steps" | "think" | "load-mix" => {
-                    "load-testing directives are not supported for single-request execution".to_string()
+                    "load-testing directives are not supported for single-request execution"
+                        .to_string()
                 }
                 _ => format!("directive '{feature}' is not supported in this release"),
             };
@@ -276,24 +289,6 @@ pub fn static_validate_request(
                 line: first.line,
                 feature,
                 detail,
-            });
-        }
-
-        if let Some(redir) = &b.redirect {
-            return Some(RequestValidationState::Unsupported {
-                line: redir.line,
-                feature: if redir.overwrite { ">>!" } else { ">>" }.to_string(),
-                detail: "response file redirects are not yet supported by the standalone engine"
-                    .to_string(),
-            });
-        }
-
-        if let Some(bf) = &b.body_file {
-            return Some(RequestValidationState::Unsupported {
-                line: bf.line,
-                feature: if bf.raw { "<@" } else { "<" }.to_string(),
-                detail: "file body includes are not yet supported by the standalone engine"
-                    .to_string(),
             });
         }
         None
@@ -306,25 +301,6 @@ pub fn static_validate_request(
     }
     if let Some(err) = check_block(block) {
         return err;
-    }
-
-    // Check embedded `<` / `<@` body includes
-    for bl in &block.body_lines {
-        let trimmed = bl.text.trim();
-        if let Some(rest) = trimmed.strip_prefix('<') {
-            let after = rest.strip_prefix('@').unwrap_or(rest);
-            if after.starts_with(|c: char| c.is_ascii_whitespace()) {
-                let target = after.trim();
-                if !target.is_empty() && !target.starts_with("{%") {
-                    return RequestValidationState::Unsupported {
-                        line: bl.line,
-                        feature: if rest.starts_with('@') { "<@" } else { "<" }.to_string(),
-                        detail: "file body includes are not yet supported by the standalone engine"
-                            .to_string(),
-                    };
-                }
-            }
-        }
     }
 
     // Check HTTP/3 in native mode
@@ -340,30 +316,9 @@ pub fn static_validate_request(
         };
     }
 
-    // Check simplified multipart/form-data
-    if let Some(ct) = block.header("content-type") {
-        let ct_lower = ct.to_ascii_lowercase();
-        let trimmed_raw_body = block.body.trim();
-        let is_multipart = ct_lower.contains("multipart/form-data");
-        let is_raw_multipart =
-            is_multipart && (trimmed_raw_body.starts_with("--") || ct_lower.contains("boundary="));
-        if is_multipart && !is_raw_multipart && !trimmed_raw_body.is_empty() {
-            let line = block
-                .body_lines
-                .first()
-                .map(|bl| bl.line)
-                .unwrap_or(block.icon_line);
-            return RequestValidationState::Unsupported {
-                line,
-                feature: "multipart/form-data".to_string(),
-                detail: "simplified multipart form-data syntax is not yet supported by the standalone engine"
-                    .to_string(),
-            };
-        }
-    }
-
-    // Check chaining references in URL, headers, or body
-    let check_chaining = |text: &str, line: usize| -> Option<RequestValidationState> {
+    // Statically warn on undefined or ambiguous request chaining references in the document
+    let req_index = RequestIndex::build(doc);
+    let check_chain_refs = |text: &str, line: usize| -> Option<RequestValidationState> {
         let mut cursor = 0;
         while let Some(rel_start) = text[cursor..].find("{{") {
             let after = cursor + rel_start + 2;
@@ -372,32 +327,42 @@ pub fn static_validate_request(
             };
             let expr = text[after..after + rel_end].trim();
             if let Some((req_name, _)) = crate::vars::parse_request_reference(expr) {
-                return Some(RequestValidationState::Unsupported {
-                    line,
-                    feature: format!("{{{{{expr}}}}}"),
-                    detail: format!(
-                        "request chaining reference to '{req_name}' is not yet supported by the standalone engine"
-                    ),
-                });
+                match req_index.resolve(&req_name) {
+                    crate::index::NameResolution::Resolved(_) => {}
+                    crate::index::NameResolution::Undefined => {
+                        return Some(RequestValidationState::Warning {
+                            message: format!(
+                                "line {line}: undefined chained request reference '{req_name}'"
+                            ),
+                        });
+                    }
+                    crate::index::NameResolution::Ambiguous(_) => {
+                        return Some(RequestValidationState::Warning {
+                            message: format!(
+                                "line {line}: ambiguous chained request reference '{req_name}'"
+                            ),
+                        });
+                    }
+                }
             }
             cursor = after + rel_end + 2;
         }
         None
     };
 
-    if let Some(err) = check_chaining(&block.url, block.icon_line) {
+    if let Some(err) = check_chain_refs(&block.url, block.icon_line) {
         return err;
     }
     for h in &block.headers {
-        if let Some(err) = check_chaining(&h.name, h.line) {
+        if let Some(err) = check_chain_refs(&h.name, h.line) {
             return err;
         }
-        if let Some(err) = check_chaining(&h.value, h.line) {
+        if let Some(err) = check_chain_refs(&h.value, h.line) {
             return err;
         }
     }
     for bl in &block.body_lines {
-        if let Some(err) = check_chaining(&bl.text, bl.line) {
+        if let Some(err) = check_chain_refs(&bl.text, bl.line) {
             return err;
         }
     }
@@ -562,6 +527,17 @@ pub fn discover_workspace(
     discovery_cfg: Option<&WorkspaceDiscoveryConfig>,
     transport_mode: TransportMode,
 ) -> Result<WorkspaceIndex, NuntioError> {
+    discover_workspace_cancellable(project_id, target_path, discovery_cfg, transport_mode, None)
+}
+
+/// Cancellable workspace discovery for responsive async background indexing in the TUI.
+pub fn discover_workspace_cancellable(
+    project_id: &str,
+    target_path: &Path,
+    discovery_cfg: Option<&WorkspaceDiscoveryConfig>,
+    transport_mode: TransportMode,
+    cancel: Option<&AtomicBool>,
+) -> Result<WorkspaceIndex, NuntioError> {
     let canonical_target = canonicalize_best_effort(target_path);
     if !canonical_target.exists() {
         return Err(NuntioError::Io {
@@ -631,6 +607,9 @@ pub fn discover_workspace(
     let mut grouped: BTreeMap<String, Vec<WorkspaceDocument>> = BTreeMap::new();
 
     for result in walker.build() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(NuntioError::Cancelled);
+        }
         let entry = match result {
             Ok(e) => e,
             Err(err) => {
@@ -734,6 +713,10 @@ POST https://api.example.com/b
 ### With Assert
 # @assert status == 200
 GET https://api.example.com/health
+
+### With Load Directive
+# @load requests=100 concurrency=10
+GET https://api.example.com/load
 "#,
         )
         .unwrap();
@@ -750,7 +733,7 @@ GET https://api.example.com/health
 
         let index = discover_workspace("proj-1", root, None, TransportMode::Native).unwrap();
         assert_eq!(index.total_documents(), 1);
-        assert_eq!(index.total_requests(), 4);
+        assert_eq!(index.total_requests(), 5);
 
         let reqs = index.all_requests();
         assert_eq!(
@@ -765,10 +748,13 @@ GET https://api.example.com/health
         assert!(reqs[2].identity.duplicate_name);
         assert_ne!(reqs[1].identity.stable_id, reqs[2].identity.stable_id);
 
-        // Unsupported directive is flagged statically without executing anything
+        // # @assert is now supported in the standalone engine
+        assert_eq!(reqs[3].validation, RequestValidationState::Valid);
+
+        // Load directive is flagged statically without executing anything
         assert!(matches!(
-            reqs[3].validation,
-            RequestValidationState::Unsupported { ref feature, .. } if feature == "# @assert"
+            reqs[4].validation,
+            RequestValidationState::Unsupported { ref feature, .. } if feature == "# @load"
         ));
     }
 

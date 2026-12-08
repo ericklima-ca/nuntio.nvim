@@ -1,14 +1,18 @@
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Serialize;
 
+use crate::assertions::AssertionSummary;
 use crate::document::ParsedDocument;
 use crate::error::NuntioError;
 use crate::executor::ResponseStream;
-use crate::resolver::ResolvedRequest;
-use crate::transport::{ResponseHeader, ResponseTiming, TransportError, TransportErrorKind};
+use crate::resolver::{ResolvedRedirect, ResolvedRequest};
+use crate::transport::{
+    ResponseHead, ResponseHeader, ResponseTiming, TransportError, TransportErrorKind,
+};
 
 pub const JSON_OUTPUT_VERSION: u32 = 1;
 pub const STREAM_PROTOCOL_VERSION: u32 = 1;
@@ -77,11 +81,13 @@ pub async fn write_body_response<W: Write>(
 }
 
 #[derive(Debug, Serialize)]
-struct JsonOutputV1 {
+struct JsonOutputV1<'a> {
     version: u32,
     request: JsonRequestInfo,
     response: JsonResponseInfo,
     timing: ResponseTiming,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assertions: Option<&'a AssertionSummary>,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,20 +134,44 @@ fn encode_header(h: &ResponseHeader) -> JsonHeader {
     }
 }
 
-/// Buffer the complete HTTP response, then emit one versioned JSON object to `out`.
-/// If the transfer fails or is cancelled, leaves `out` empty.
-pub async fn write_json_response<W: Write>(
+/// Apply `>>` (append) or `>>!` (overwrite) response file export preserving exact raw bytes.
+pub fn apply_redirect(redirect: &ResolvedRedirect, body: &[u8]) -> Result<(), NuntioError> {
+    if let Some(parent) = redirect.path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| NuntioError::Io {
+            path: parent.to_path_buf(),
+            message: format!("failed to create response export directory: {e}"),
+        })?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+    if redirect.overwrite {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let mut file = opts.open(&redirect.path).map_err(|e| NuntioError::Io {
+        path: redirect.path.clone(),
+        message: format!("failed to open response redirect target: {e}"),
+    })?;
+    file.write_all(body).map_err(|e| NuntioError::Io {
+        path: redirect.path.clone(),
+        message: format!("failed to write response redirect target: {e}"),
+    })?;
+    Ok(())
+}
+
+/// Emit one versioned JSON object to `out` from an already-buffered response payload,
+/// optionally attaching evaluated `# @assert` results.
+pub fn write_json_from_buffered<W: Write>(
     request: &ResolvedRequest,
-    stream: &mut ResponseStream,
+    head: &ResponseHead,
+    timing: ResponseTiming,
+    raw_body: Vec<u8>,
+    assertions: Option<&AssertionSummary>,
     out: &mut W,
 ) -> Result<ResponseSummary, NuntioError> {
-    let mut raw_body = Vec::new();
-    while let Some(chunk) = stream.next_chunk().await? {
-        raw_body.extend_from_slice(&chunk);
-    }
-
-    let head = stream.head();
-    let timing = stream.timing();
     let body_bytes = raw_body.len() as u64;
 
     let body = match String::from_utf8(raw_body) {
@@ -171,6 +201,7 @@ pub async fn write_json_response<W: Write>(
             body_bytes,
         },
         timing,
+        assertions,
     };
 
     let serialized = serde_json::to_string(&doc).map_err(|e| NuntioError::Output(e.to_string()))?;
@@ -183,6 +214,23 @@ pub async fn write_json_response<W: Write>(
         body_bytes,
         timing,
     })
+}
+
+/// Buffer the complete HTTP response, then emit one versioned JSON object to `out`.
+/// If the transfer fails or is cancelled, leaves `out` empty.
+pub async fn write_json_response<W: Write>(
+    request: &ResolvedRequest,
+    stream: &mut ResponseStream,
+    out: &mut W,
+) -> Result<ResponseSummary, NuntioError> {
+    let mut raw_body = Vec::new();
+    while let Some(chunk) = stream.next_chunk().await? {
+        raw_body.extend_from_slice(&chunk);
+    }
+
+    let head = stream.head().clone();
+    let timing = stream.timing();
+    write_json_from_buffered(request, &head, timing, raw_body, None, out)
 }
 
 #[derive(Debug, Serialize)]
@@ -298,6 +346,16 @@ pub async fn write_jsonl_response<W: Write>(
     stream: &mut ResponseStream,
     out: &mut W,
 ) -> Result<ResponseSummary, NuntioError> {
+    write_jsonl_response_with_capture(stream, out, None).await
+}
+
+/// Same as `write_jsonl_response`, optionally accumulating raw response bytes into `capture`
+/// so post-response assertions or redirects can still evaluate after the stream closes.
+pub async fn write_jsonl_response_with_capture<W: Write>(
+    stream: &mut ResponseStream,
+    out: &mut W,
+    mut capture: Option<&mut Vec<u8>>,
+) -> Result<ResponseSummary, NuntioError> {
     let head = stream.head().clone();
     let headers_record = JsonlHeadersRecord {
         version: STREAM_PROTOCOL_VERSION,
@@ -312,6 +370,9 @@ pub async fn write_jsonl_response<W: Write>(
         match stream.next_chunk().await {
             Ok(Some(chunk)) => {
                 if !chunk.is_empty() {
+                    if let Some(buf) = capture.as_deref_mut() {
+                        buf.extend_from_slice(&chunk);
+                    }
                     let chunk_record = JsonlChunkRecord {
                         version: STREAM_PROTOCOL_VERSION,
                         record_type: "chunk",

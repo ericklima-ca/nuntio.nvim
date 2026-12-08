@@ -9,17 +9,20 @@ pub mod terminal;
 pub mod theme;
 pub mod views;
 
+use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::event::Event as CrosstermEvent;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::app::AppContext;
 use crate::app::editor::run_external_editor;
 use crate::app::execution::{ExecutionEvent, ExecutionService};
 use crate::app::filters::{JqFilterOptions, JqFilterOutput, copy_to_clipboard, run_jq_filter};
 use crate::app::history::HistoryStore;
+use crate::app::workspace::{WorkspaceIndex, discover_workspace_cancellable};
 use crate::error::NuntioError;
 use crate::executor::CancelHandle;
 use crate::tui::action::Effect;
@@ -31,6 +34,11 @@ struct JqTaskResult {
     execution_id: String,
     expression: String,
     result: Result<JqFilterOutput, NuntioError>,
+}
+
+struct WorkspaceLoadResult {
+    load_id: u64,
+    result: Result<WorkspaceIndex, NuntioError>,
 }
 
 /// Launch the interactive standalone Nuntio TUI.
@@ -53,6 +61,7 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
 
     let execution_service = ExecutionService::new(history.clone())?;
     let mut app = TuiApp::initialize(ctx, launch, history, memory_only_reason)?;
+    app.async_workspace_indexing = true;
 
     let mouse_enabled = app.effective_config.mouse.value;
     let mut guard = TerminalGuard::enter(mouse_enabled)?;
@@ -61,6 +70,7 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
     let (term_tx, mut term_rx) = mpsc::channel::<CrosstermEvent>(128);
     let (exec_tx, mut exec_rx) = mpsc::channel::<ExecutionEvent>(256);
     let (jq_tx, mut jq_rx) = mpsc::channel::<JqTaskResult>(16);
+    let (ws_tx, mut ws_rx) = mpsc::channel::<WorkspaceLoadResult>(8);
 
     let mut reader = Some(EventReaderHandle::spawn(term_tx.clone()));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -107,11 +117,15 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                 }
             }
             Some(exec_ev) = exec_rx.recv() => {
-                app.apply_execution_event(exec_ev);
+                effects.extend(app.apply_execution_event(exec_ev));
                 // Drain any immediately queued execution events to coalesce redraws cleanly
                 while let Ok(more) = exec_rx.try_recv() {
-                    app.apply_execution_event(more);
+                    effects.extend(app.apply_execution_event(more));
                 }
+                dirty = true;
+            }
+            Some(ws_res) = ws_rx.recv() => {
+                effects.extend(app.apply_async_workspace_result(ws_res.load_id, ws_res.result));
                 dirty = true;
             }
             Some(jq_res) = jq_rx.recv() => {
@@ -119,8 +133,8 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                 dirty = true;
             }
             _ = tick.tick() => {
-                // Only redraw on tick when active requests/streams need live elapsed clock updates
-                if app.active_execution_count() > 0 {
+                // Only redraw on tick when active requests/streams or workspace indexing need live UI updates
+                if app.active_execution_count() > 0 || app.workspace_loading {
                     dirty = true;
                 }
             }
@@ -172,6 +186,66 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                         }
                     }
                     dirty = true;
+                }
+                Effect::EditTempBodyInEditor { initial_body } => {
+                    let temp_path = std::env::temp_dir()
+                        .join(format!("nuntio-temp-body-{}.txt", Uuid::new_v4()));
+                    if let Err(e) = fs::write(&temp_path, &initial_body) {
+                        app.set_status(format!("Failed creating temp body file: {e}"), true);
+                        dirty = true;
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
+                    }
+                    if let Some(r) = reader.take() {
+                        r.stop();
+                    }
+                    let cfg_editor = app.effective_config.editor.value.clone();
+                    let edit_res = guard.suspend_for(|| {
+                        run_external_editor(cfg_editor.as_deref(), &temp_path, None)
+                    })?;
+                    reader = Some(EventReaderHandle::spawn(term_tx.clone()));
+                    match edit_res {
+                        Ok(()) => match fs::read_to_string(&temp_path) {
+                            Ok(updated) => app.apply_temp_body_from_editor(updated),
+                            Err(e) => {
+                                app.set_status(
+                                    format!("Failed reading edited temp body: {e}"),
+                                    true,
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            app.set_status(format!("Editor error: {e}"), true);
+                        }
+                    }
+                    let _ = fs::remove_file(&temp_path);
+                    dirty = true;
+                }
+                Effect::StartAsyncWorkspaceLoad {
+                    load_id,
+                    project,
+                    discovery_cfg,
+                    transport,
+                    cancel,
+                } => {
+                    let tx = ws_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let res = discover_workspace_cancellable(
+                            &project.id,
+                            &project.target_path,
+                            discovery_cfg.as_ref(),
+                            transport,
+                            Some(&cancel),
+                        );
+                        let _ = tx.blocking_send(WorkspaceLoadResult {
+                            load_id,
+                            result: res,
+                        });
+                    });
                 }
                 Effect::CopyToClipboard { label, text } => {
                     match copy_to_clipboard(&text) {

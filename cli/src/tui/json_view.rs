@@ -4,7 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 
-use crate::app::sanitize::sanitize_terminal_text;
+use crate::app::sanitize::{sanitize_terminal_inline, sanitize_terminal_text};
 use crate::tui::theme::Theme;
 
 /// Maximum JSON size automatically pretty-printed / tree-parsed on the UI thread
@@ -425,6 +425,162 @@ fn lookup_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(curr)
 }
 
+/// Compact tabular projection for JSON arrays of objects (either root array or a
+/// single array-of-objects wrapper field such as `{"items": [...]}`).
+#[derive(Debug, Clone)]
+pub struct JsonTableView {
+    pub source_path: String,
+    pub columns: Vec<String>,
+    pub col_widths: Vec<usize>,
+    pub rows: Vec<Vec<String>>,
+    pub total_rows: usize,
+    pub truncated_rows: bool,
+    pub truncated_cols: bool,
+}
+
+impl JsonTableView {
+    pub const MAX_COLS: usize = 16;
+    pub const MAX_ROWS: usize = 500;
+    pub const MAX_CELL_CHARS: usize = 36;
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_INTERACTIVE_JSON_BYTES {
+            return None;
+        }
+        let text = std::str::from_utf8(bytes).ok()?;
+        let parsed: Value = serde_json::from_str(text.trim()).ok()?;
+        Self::from_value(&parsed)
+    }
+
+    pub fn from_value(root: &Value) -> Option<Self> {
+        let (source_path, arr) = match root {
+            Value::Array(items) if is_non_empty_object_array(items) => {
+                ("$".to_string(), items.as_slice())
+            }
+            Value::Object(map) => {
+                // Prefer well-known collection keys, otherwise a unique array-of-objects field
+                let preferred = ["items", "data", "results", "rows", "records", "entries"];
+                let mut found: Option<(String, &[Value])> = None;
+                for key in preferred {
+                    if let Some(Value::Array(items)) = map.get(key)
+                        && is_non_empty_object_array(items)
+                    {
+                        found = Some((format!("$.{key}"), items.as_slice()));
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    let candidates: Vec<(&String, &[Value])> = map
+                        .iter()
+                        .filter_map(|(k, v)| match v {
+                            Value::Array(items) if is_non_empty_object_array(items) => {
+                                Some((k, items.as_slice()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if candidates.len() == 1 {
+                        found = Some((format!("$.{}", candidates[0].0), candidates[0].1));
+                    }
+                }
+                found?
+            }
+            _ => return None,
+        };
+
+        let mut all_cols: Vec<String> = Vec::new();
+        let mut seen_cols: BTreeSet<String> = BTreeSet::new();
+        let mut truncated_cols = false;
+
+        for item in arr.iter().take(Self::MAX_ROWS) {
+            if let Some(obj) = item.as_object() {
+                for key in obj.keys() {
+                    if seen_cols.insert(key.clone()) {
+                        if all_cols.len() < Self::MAX_COLS {
+                            all_cols.push(key.clone());
+                        } else {
+                            truncated_cols = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if all_cols.is_empty() {
+            return None;
+        }
+
+        let mut col_widths: Vec<usize> = all_cols
+            .iter()
+            .map(|c| {
+                sanitize_terminal_inline(c)
+                    .chars()
+                    .count()
+                    .clamp(3, Self::MAX_CELL_CHARS)
+            })
+            .collect();
+
+        let total_rows = arr.len();
+        let truncated_rows = total_rows > Self::MAX_ROWS;
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(total_rows.min(Self::MAX_ROWS));
+
+        for item in arr.iter().take(Self::MAX_ROWS) {
+            let obj = item.as_object();
+            let mut row = Vec::with_capacity(all_cols.len());
+            for (ci, col) in all_cols.iter().enumerate() {
+                let raw_cell = obj
+                    .and_then(|m| m.get(col))
+                    .map(format_table_cell)
+                    .unwrap_or_else(|| "-".to_string());
+                let safe = sanitize_terminal_inline(&raw_cell);
+                let clipped = clip_chars(&safe, Self::MAX_CELL_CHARS);
+                col_widths[ci] = col_widths[ci].max(clipped.chars().count());
+                row.push(clipped);
+            }
+            rows.push(row);
+        }
+
+        Some(Self {
+            source_path,
+            columns: all_cols
+                .into_iter()
+                .map(|c| clip_chars(&sanitize_terminal_inline(&c), Self::MAX_CELL_CHARS))
+                .collect(),
+            col_widths,
+            rows,
+            total_rows,
+            truncated_rows,
+            truncated_cols,
+        })
+    }
+}
+
+fn is_non_empty_object_array(items: &[Value]) -> bool {
+    !items.is_empty() && items.iter().all(Value::is_object)
+}
+
+fn format_table_cell(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(arr) => format!("[{} items]", arr.len()),
+        Value::Object(map) => format!("{{{} keys}}", map.len()),
+    }
+}
+
+fn clip_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else if max_chars <= 1 {
+        "…".to_string()
+    } else {
+        format!("{}…", s.chars().take(max_chars - 1).collect::<String>())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,5 +637,25 @@ mod tests {
             .join("\n");
         assert!(joined.contains("\"msg\""));
         assert!(!joined.contains('\x1b'));
+    }
+
+    #[test]
+    fn builds_json_table_for_direct_and_wrapped_object_arrays() {
+        let direct = br#"[{"id":1,"name":"Alpha\u001b[31m","active":true},{"id":2,"name":"Beta","extra":9}]"#;
+        let table = JsonTableView::from_bytes(direct).unwrap();
+        assert_eq!(table.source_path, "$");
+        assert_eq!(table.total_rows, 2);
+        assert!(table.columns.contains(&"id".to_string()));
+        assert!(table.columns.contains(&"name".to_string()));
+        assert!(table.columns.contains(&"extra".to_string()));
+        assert!(!table.rows[0].iter().any(|c| c.contains('\x1b')));
+
+        let wrapped = br#"{"total":2,"items":[{"sku":"A1","price":10},{"sku":"B2","price":20}]}"#;
+        let wtable = JsonTableView::from_bytes(wrapped).unwrap();
+        assert_eq!(wtable.source_path, "$.items");
+        assert_eq!(wtable.rows.len(), 2);
+
+        // Plain object without array-of-objects returns None
+        assert!(JsonTableView::from_bytes(br#"{"ok":true,"count":3}"#).is_none());
     }
 }

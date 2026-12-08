@@ -1,16 +1,23 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use http::{HeaderName, HeaderValue, Method, Version};
 use url::Url;
+use uuid::Uuid;
 
+use crate::assertions::parse_assertion;
+use crate::chain::{
+    ChainResolveError, ChainStore, parse_export_directives, resolve_chain_expression,
+    resolve_rel_path,
+};
 use crate::curl::validate_curl_flag;
 use crate::document::{BodyLine, ParsedDocument, RequestBlock};
 use crate::env::ResolvedEnv;
 use crate::error::NuntioError;
-use crate::redact::redact_url;
+use crate::redact::{redact_header_value, redact_url};
 use crate::transport::TransportMode;
-use crate::vars::{DEFAULT_MAX_DEPTH, VarIssue, interpolate_strict};
+use crate::vars::{DEFAULT_MAX_DEPTH, VarIssue, interpolate_with_resolver};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedHeader {
@@ -46,6 +53,41 @@ impl ResolvedRequest {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRedirect {
+    pub path: PathBuf,
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSpec {
+    pub var_name: String,
+    pub label: String,
+    pub is_secret: bool,
+    pub line: usize,
+}
+
+/// Complete resolved execution plan: wire `ResolvedRequest` plus post-response
+/// assertions, optional response file redirect (`>>` / `>>!`), and optional `# @jq`.
+#[derive(Debug, Clone)]
+pub struct ResolvedExecutionPlan {
+    pub request: ResolvedRequest,
+    pub assertions: Vec<String>,
+    pub redirect: Option<ResolvedRedirect>,
+    pub jq_filter: Option<String>,
+}
+
+/// Optional contextual inputs for resolving requests with chaining, prompts, or preview mode.
+#[derive(Debug, Clone, Default)]
+pub struct ResolveContext<'a> {
+    pub mode: TransportMode,
+    pub chain_store: Option<&'a ChainStore>,
+    pub prompt_values: Option<&'a BTreeMap<String, String>>,
+    /// When true, dynamic variables (`$uuid`, `$timestamp`, etc.) expand to non-mutating
+    /// `<dynamic: ...>` labels and unexecuted chain refs expand to `<chain: ...>` labels.
+    pub preview_mode: bool,
+}
+
 #[derive(Debug, Clone)]
 struct SourcedHeader {
     name: String,
@@ -76,6 +118,62 @@ pub fn merge_variables(
     merged
 }
 
+/// Collect interactive `# @prompt` and `# @secret` declarations on shared and selected blocks.
+pub fn collect_prompt_specs(doc: &ParsedDocument, block: &RequestBlock) -> Vec<PromptSpec> {
+    let mut specs = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    let sources: Vec<&RequestBlock> = doc
+        .shared_block()
+        .into_iter()
+        .chain(std::iter::once(block))
+        .collect();
+
+    for src in sources {
+        for (meta_key, is_secret) in [("prompt", false), ("secret", true)] {
+            if let Some(entries) = src.metadata.get(meta_key) {
+                for entry in entries {
+                    let trimmed = entry.value.trim();
+                    let bytes = trimmed.as_bytes();
+                    let mut end = 0;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || bytes[end] == b'_'
+                            || bytes[end] == b'-')
+                    {
+                        end += 1;
+                    }
+                    if end == 0 {
+                        continue;
+                    }
+                    let var_name = trimmed[..end].to_string();
+                    if !seen.insert(var_name.clone()) {
+                        continue;
+                    }
+                    let rest = trimmed[end..].trim();
+                    let label = if rest.is_empty() {
+                        if is_secret {
+                            format!("Enter secret {var_name}")
+                        } else {
+                            format!("Enter {var_name}")
+                        }
+                    } else {
+                        rest.to_string()
+                    };
+                    specs.push(PromptSpec {
+                        var_name,
+                        label,
+                        is_secret,
+                        line: entry.line,
+                    });
+                }
+            }
+        }
+    }
+
+    specs
+}
+
 fn format_curl_option_name(raw_flag: &str) -> String {
     if raw_flag.len() == 1 {
         format!("-{raw_flag}")
@@ -103,9 +201,47 @@ fn check_unsupported_metadata(
             });
         }
 
-        // `# @no-cookie-jar` is already satisfied because standalone transports do not
-        // persist cookies by default.
-        if key == "no-cookie-jar" {
+        // Supported standalone directives:
+        if matches!(
+            key.as_str(),
+            "no-cookie-jar"
+                | "assert"
+                | "prompt"
+                | "secret"
+                | "env-json-key"
+                | "env-header-key"
+                | "jq"
+        ) {
+            // Validate non-empty arguments for directives requiring them
+            for entry in entries {
+                if key == "env-json-key" || key == "env-header-key" {
+                    let valid = parse_export_syntax(&entry.value);
+                    if !valid {
+                        return Err(NuntioError::Resolution {
+                            path: source_path.to_path_buf(),
+                            line: Some(entry.line),
+                            field: feature.clone(),
+                            detail: format!("invalid {feature} syntax; expected `<VAR> = <path>`"),
+                        });
+                    }
+                } else if key == "prompt" || key == "secret" {
+                    if entry.value.trim().is_empty() {
+                        return Err(NuntioError::Resolution {
+                            path: source_path.to_path_buf(),
+                            line: Some(entry.line),
+                            field: feature.clone(),
+                            detail: format!("{feature} requires a variable name"),
+                        });
+                    }
+                } else if key == "jq" && entry.value.trim().is_empty() {
+                    return Err(NuntioError::Resolution {
+                        path: source_path.to_path_buf(),
+                        line: Some(entry.line),
+                        field: feature.clone(),
+                        detail: "# @jq requires a filter expression".to_string(),
+                    });
+                }
+            }
             continue;
         }
 
@@ -135,21 +271,12 @@ fn check_unsupported_metadata(
         }
 
         let detail = match key.as_str() {
-            "assert" => "assertions (# @assert) are not yet supported in this release".to_string(),
-            "prompt" | "secret" => {
-                "interactive prompts (# @prompt / # @secret) are not yet supported in this release"
-                    .to_string()
-            }
-            "env-json-key" | "env-header-key" => {
-                "response variable exports are not yet supported in this release".to_string()
-            }
-            "jq" => "jq response filtering (# @jq) is not yet supported in this release".to_string(),
             "cookie-jar" => {
                 "cookie jar persistence (# @cookie-jar) is not supported by the native transport (use --transport curl)"
                     .to_string()
             }
             "load" | "data" | "scenario" | "steps" | "think" | "load-mix" => {
-                "load-testing directives are not supported by `nuntio run`".to_string()
+                "load-testing directives are not supported for single-request execution".to_string()
             }
             k if k.starts_with("curl-") => {
                 let raw_flag = &k[5..];
@@ -171,30 +298,23 @@ fn check_unsupported_metadata(
     Ok(())
 }
 
-fn check_embedded_body_file_includes(
-    body_lines: &[BodyLine],
-    source_path: &Path,
-) -> Result<(), NuntioError> {
-    for bl in body_lines {
-        let trimmed = bl.text.trim();
-        if let Some(rest) = trimmed.strip_prefix('<') {
-            let after = rest.strip_prefix('@').unwrap_or(rest);
-            if after.starts_with(|c: char| c.is_ascii_whitespace()) {
-                let target = after.trim();
-                if !target.is_empty() && !target.starts_with("{%") {
-                    let feature = if rest.starts_with('@') { "<@" } else { "<" };
-                    return Err(NuntioError::UnsupportedFeature {
-                        path: source_path.to_path_buf(),
-                        line: bl.line,
-                        feature: feature.to_string(),
-                        detail: "file body includes are not yet supported in this release"
-                            .to_string(),
-                    });
-                }
-            }
-        }
+fn parse_export_syntax(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let mut end = 0;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+    {
+        end += 1;
     }
-    Ok(())
+    if end == 0 {
+        return false;
+    }
+    let mut rest = trimmed[end..].trim();
+    if let Some(after) = rest.strip_prefix('=') {
+        rest = after.trim();
+    }
+    !rest.is_empty()
 }
 
 fn parse_http_version(
@@ -230,14 +350,41 @@ fn var_issue_to_error(
         VarIssue::UnsupportedRequestReference {
             expression,
             request_name,
-        } => NuntioError::UnsupportedFeature {
+        } => NuntioError::Resolution {
             path: source_path.to_path_buf(),
-            line: line.unwrap_or(1),
-            feature: format!("{{{{{expression}}}}}"),
+            line,
+            field: field.to_string(),
             detail: format!(
-                "request chaining reference to '{request_name}' in {field} is not yet supported in this release"
+                "request chaining reference '{{{{{expression}}}}}' requires '{request_name}' to execute first"
             ),
         },
+        VarIssue::ChainError { expression, error } => {
+            let detail = match error {
+                ChainResolveError::UndefinedRequest(name) => {
+                    format!("undefined request reference '{name}' in '{{{{{expression}}}}}'")
+                }
+                ChainResolveError::AmbiguousRequest { name, lines } => {
+                    let locs = lines
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    format!(
+                        "ambiguous request reference '{name}' in '{{{{{expression}}}}}': declared at lines {locs}"
+                    )
+                }
+                ChainResolveError::PrerequisiteNotExecuted(name) => format!(
+                    "prerequisite request '{name}' referenced by '{{{{{expression}}}}}' has not been executed yet"
+                ),
+                ChainResolveError::MissingField { detail, .. } => detail,
+            };
+            NuntioError::Resolution {
+                path: source_path.to_path_buf(),
+                line,
+                field: field.to_string(),
+                detail,
+            }
+        }
         VarIssue::UnsupportedDynamic { expression, reason } => NuntioError::UnsupportedFeature {
             path: source_path.to_path_buf(),
             line: line.unwrap_or(1),
@@ -299,6 +446,7 @@ fn locate_placeholder_line(body_lines: &[BodyLine], needle_expr: &str) -> Option
 fn issue_expr(issue: &VarIssue) -> &str {
     match issue {
         VarIssue::UnsupportedRequestReference { expression, .. }
+        | VarIssue::ChainError { expression, .. }
         | VarIssue::UnsupportedDynamic { expression, .. }
         | VarIssue::RecursionLimit { expression } => expression,
         VarIssue::Unresolved { name } | VarIssue::NonScalar { name } => name,
@@ -320,6 +468,161 @@ fn safe_header_label(name: &str) -> String {
     format!("header '{name}'")
 }
 
+fn mime_from_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "json" => Some("application/json"),
+        "xml" => Some("application/xml"),
+        "html" | "htm" => Some("text/html"),
+        "txt" => Some("text/plain"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "pdf" => Some("application/pdf"),
+        "zip" => Some("application/zip"),
+        "csv" => Some("text/csv"),
+        _ => None,
+    }
+}
+
+/// Encode simplified `multipart/form-data` lines (`key = value` or `file = < ./path; type=mime`)
+/// into standard RFC 7578 multipart bytes and return `(boundary, body_bytes)`.
+fn encode_simplified_multipart(
+    interpolated_body: &str,
+    base_dir: &Path,
+    source_path: &Path,
+    fallback_line: usize,
+    preview_mode: bool,
+) -> Result<(String, Vec<u8>), NuntioError> {
+    let boundary = if preview_mode {
+        "----NuntioFormBoundaryPreview".to_string()
+    } else {
+        format!("----NuntioFormBoundary{}", Uuid::new_v4().simple())
+    };
+    let mut out: Vec<u8> = Vec::new();
+    let mut part_count = 0usize;
+
+    for raw_line in interpolated_body.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut key_end = 0;
+        while key_end < bytes.len()
+            && (bytes[key_end].is_ascii_alphanumeric()
+                || matches!(bytes[key_end], b'_' | b'-' | b'[' | b']' | b'.'))
+        {
+            key_end += 1;
+        }
+        if key_end == 0 {
+            return Err(NuntioError::Resolution {
+                path: source_path.to_path_buf(),
+                line: Some(fallback_line),
+                field: "multipart/form-data".to_string(),
+                detail: format!("invalid multipart field line '{line}'; expected `name = value`"),
+            });
+        }
+        let field_name = &line[..key_end];
+        let after_key = line[key_end..].trim_start();
+        let Some(val_raw) = after_key
+            .strip_prefix('=')
+            .or_else(|| after_key.strip_prefix(':'))
+        else {
+            return Err(NuntioError::Resolution {
+                path: source_path.to_path_buf(),
+                line: Some(fallback_line),
+                field: "multipart/form-data".to_string(),
+                detail: format!("invalid multipart field line '{line}'; expected `=` or `:`"),
+            });
+        };
+        let val = val_raw.trim();
+
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        part_count += 1;
+
+        if let Some(after_sigil) = val.strip_prefix('<').or_else(|| val.strip_prefix('@')) {
+            let mut file_spec = after_sigil.trim();
+            let mut mime_type: Option<String> = None;
+            let mut explicit_filename: Option<String> = None;
+
+            // Parse optional `; type=...` / `; filename=...` parameters
+            if let Some((path_part, params_part)) = file_spec.split_once(';') {
+                file_spec = path_part.trim();
+                for param in params_part.split(';') {
+                    if let Some((pk, pv)) = param.split_once('=') {
+                        let pk = pk.trim().to_ascii_lowercase();
+                        let pv = pv.trim().trim_matches('"').to_string();
+                        if pk == "type" && !pv.is_empty() {
+                            mime_type = Some(pv);
+                        } else if pk == "filename" && !pv.is_empty() {
+                            explicit_filename = Some(pv);
+                        }
+                    }
+                }
+            }
+
+            let resolved_file = resolve_rel_path(base_dir, file_spec);
+            let file_bytes = fs::read(&resolved_file).map_err(|e| NuntioError::Io {
+                path: resolved_file.clone(),
+                message: format!("failed to read multipart upload file: {e}"),
+            })?;
+            let filename = explicit_filename.unwrap_or_else(|| {
+                resolved_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("upload.bin")
+                    .to_string()
+            });
+            let safe_field = field_name.replace('"', "_");
+            let safe_file = filename.replace('"', "_");
+            let ct = mime_type
+                .or_else(|| mime_from_extension(&resolved_file).map(str::to_string))
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+
+            out.extend_from_slice(
+                format!(
+                    "Content-Disposition: form-data; name=\"{safe_field}\"; filename=\"{safe_file}\"\r\nContent-Type: {ct}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            if preview_mode {
+                out.extend_from_slice(
+                    format!(
+                        "<file: {} ({} bytes)>",
+                        resolved_file.display(),
+                        file_bytes.len()
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                out.extend_from_slice(&file_bytes);
+            }
+            out.extend_from_slice(b"\r\n");
+        } else {
+            let safe_field = field_name.replace('"', "_");
+            out.extend_from_slice(
+                format!("Content-Disposition: form-data; name=\"{safe_field}\"\r\n\r\n").as_bytes(),
+            );
+            out.extend_from_slice(val.as_bytes());
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+
+    if part_count == 0 {
+        return Err(NuntioError::Resolution {
+            path: source_path.to_path_buf(),
+            line: Some(fallback_line),
+            field: "multipart/form-data".to_string(),
+            detail: "multipart body contains no form fields".to_string(),
+        });
+    }
+
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((boundary, out))
+}
+
 /// Resolve and validate a selected request block for the default `native` transport.
 pub fn resolve_request(
     doc: &ParsedDocument,
@@ -330,8 +633,7 @@ pub fn resolve_request(
     resolve_request_with_mode(doc, block, env, source_path, TransportMode::Native)
 }
 
-/// Completely resolve and validate a selected request block before opening any
-/// network connection, enforcing transport-specific directive compatibility.
+/// Resolve and validate a selected request block for a specific transport mode.
 pub fn resolve_request_with_mode(
     doc: &ParsedDocument,
     block: &RequestBlock,
@@ -339,50 +641,32 @@ pub fn resolve_request_with_mode(
     source_path: &Path,
     mode: TransportMode,
 ) -> Result<ResolvedRequest, NuntioError> {
-    let shared_block = doc.shared_block();
+    let ctx = ResolveContext {
+        mode,
+        ..Default::default()
+    };
+    resolve_request_plan(doc, block, env, source_path, &ctx).map(|plan| plan.request)
+}
 
-    // 1. Pre-flight check for unsupported features on shared block and selected block
+/// Completely resolve and validate a selected request block into a full `ResolvedExecutionPlan`
+/// (wire request + pre-validated assertions + optional redirect + optional jq filter)
+/// BEFORE opening any network connection.
+pub fn resolve_request_plan(
+    doc: &ParsedDocument,
+    block: &RequestBlock,
+    env: &ResolvedEnv,
+    source_path: &Path,
+    ctx: &ResolveContext<'_>,
+) -> Result<ResolvedExecutionPlan, NuntioError> {
+    let shared_block = doc.shared_block();
+    let mode = ctx.mode;
+    let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
+
+    // 1. Pre-flight check for unsupported metadata on shared block and selected block
     if let Some(shared) = shared_block {
         check_unsupported_metadata(shared, source_path, mode)?;
-        if let Some(redir) = &shared.redirect {
-            return Err(NuntioError::UnsupportedFeature {
-                path: source_path.to_path_buf(),
-                line: redir.line,
-                feature: if redir.overwrite { ">>!" } else { ">>" }.to_string(),
-                detail: "response file exports are not yet supported in this release".to_string(),
-            });
-        }
-        if let Some(bf) = &shared.body_file {
-            return Err(NuntioError::UnsupportedFeature {
-                path: source_path.to_path_buf(),
-                line: bf.line,
-                feature: if bf.raw { "<@" } else { "<" }.to_string(),
-                detail: "file body includes are not yet supported in this release".to_string(),
-            });
-        }
     }
-
     check_unsupported_metadata(block, source_path, mode)?;
-
-    if let Some(redir) = &block.redirect {
-        return Err(NuntioError::UnsupportedFeature {
-            path: source_path.to_path_buf(),
-            line: redir.line,
-            feature: if redir.overwrite { ">>!" } else { ">>" }.to_string(),
-            detail: "response file exports are not yet supported in this release".to_string(),
-        });
-    }
-
-    if let Some(bf) = &block.body_file {
-        return Err(NuntioError::UnsupportedFeature {
-            path: source_path.to_path_buf(),
-            line: bf.line,
-            feature: if bf.raw { "<@" } else { "<" }.to_string(),
-            detail: "file body includes are not yet supported in this release".to_string(),
-        });
-    }
-
-    check_embedded_body_file_includes(&block.body_lines, source_path)?;
 
     let http_version = parse_http_version(
         block.http_version.as_deref(),
@@ -402,51 +686,145 @@ pub fn resolve_request_with_mode(
         });
     }
 
-    // 2. Merge in-file variables: document -> shared -> selected block
-    let in_file_vars = merge_variables(doc, shared_block, block);
+    // 2. Merge variables: document -> shared -> selected block, plus prompt answers & exported chain vars
+    let mut in_file_vars = merge_variables(doc, shared_block, block);
+    let mut effective_env_vars = env.vars.clone();
+    if let Some(store) = ctx.chain_store {
+        for (k, v) in store.exported_var_values() {
+            effective_env_vars.insert(k, v);
+        }
+    }
+    if let Some(prompts) = ctx.prompt_values {
+        for (k, v) in prompts {
+            in_file_vars.insert(k.clone(), v.clone());
+        }
+    }
+
+    // Check required `# @prompt` / `# @secret` values are present when not in preview mode.
+    // In preview mode, inject non-mutating placeholder values for missing prompts and unexecuted
+    // `# @env-json-key` / `# @env-header-key` exports so the Request Preview tab stays readable.
+    if ctx.preview_mode {
+        for spec in collect_prompt_specs(doc, block) {
+            if !in_file_vars.contains_key(&spec.var_name)
+                && !effective_env_vars.contains_key(&spec.var_name)
+            {
+                let placeholder = if spec.is_secret {
+                    format!("<secret: {}>", spec.var_name)
+                } else {
+                    format!("<prompt: {}>", spec.var_name)
+                };
+                in_file_vars.insert(spec.var_name, placeholder);
+            }
+        }
+        for other in &doc.blocks {
+            if !other.is_executable() {
+                continue;
+            }
+            for exp in parse_export_directives(other) {
+                if !in_file_vars.contains_key(&exp.var_name)
+                    && !effective_env_vars.contains_key(&exp.var_name)
+                {
+                    in_file_vars.insert(
+                        exp.var_name.clone(),
+                        format!("<exported: {}>", exp.var_name),
+                    );
+                }
+            }
+        }
+    } else {
+        for spec in collect_prompt_specs(doc, block) {
+            let supplied = in_file_vars.contains_key(&spec.var_name)
+                || effective_env_vars.contains_key(&spec.var_name);
+            if !supplied {
+                return Err(NuntioError::Resolution {
+                    path: source_path.to_path_buf(),
+                    line: Some(spec.line),
+                    field: if spec.is_secret {
+                        "# @secret".to_string()
+                    } else {
+                        "# @prompt".to_string()
+                    },
+                    detail: format!(
+                        "missing value for prompted variable '{}' (pass `--var {}=<value>` or run interactively)",
+                        spec.var_name, spec.var_name
+                    ),
+                });
+            }
+        }
+    }
+
+    // Build optional chaining closure
+    let chain_fn = |expr: &str| -> Result<String, ChainResolveError> {
+        let Some(store) = ctx.chain_store else {
+            let req_name = crate::vars::parse_request_reference(expr)
+                .map(|(n, _)| n)
+                .unwrap_or_else(|| expr.to_string());
+            return Err(ChainResolveError::PrerequisiteNotExecuted(req_name));
+        };
+        resolve_chain_expression(expr, doc, source_path, store)
+    };
+    type ChainResolverFn<'a> = &'a dyn Fn(&str) -> Result<String, ChainResolveError>;
+    let chain_opt: Option<ChainResolverFn<'_>> = if ctx.chain_store.is_some() || ctx.preview_mode {
+        Some(&chain_fn)
+    } else {
+        None
+    };
+
+    let interp = |text: &str| -> Result<String, VarIssue> {
+        interpolate_with_resolver(
+            text,
+            &in_file_vars,
+            &effective_env_vars,
+            chain_opt,
+            ctx.preview_mode,
+            DEFAULT_MAX_DEPTH,
+        )
+    };
 
     // 3. Interpolate and validate URL
-    let mut resolved_url =
-        interpolate_strict(&block.url, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH).map_err(
-            |issue| var_issue_to_error(issue, source_path, Some(block.icon_line), "url"),
-        )?;
-    resolved_url = resolved_url.replace(' ', "%20");
+    let mut resolved_url = interp(&block.url)
+        .map_err(|issue| var_issue_to_error(issue, source_path, Some(block.icon_line), "url"))?;
+    if !ctx.preview_mode {
+        resolved_url = resolved_url.replace(' ', "%20");
+    }
 
-    let parsed_url = Url::parse(&resolved_url).map_err(|e| {
-        let detail = if block.url.contains("{{") {
-            format!("could not parse resolved URL: {e}")
-        } else {
-            format!("could not parse URL '{}': {e}", redact_url(&resolved_url))
-        };
-        NuntioError::Resolution {
-            path: source_path.to_path_buf(),
-            line: Some(block.icon_line),
-            field: "url".to_string(),
-            detail,
+    if !ctx.preview_mode {
+        let parsed_url = Url::parse(&resolved_url).map_err(|e| {
+            let detail = if block.url.contains("{{") {
+                format!("could not parse resolved URL: {e}")
+            } else {
+                format!("could not parse URL '{}': {e}", redact_url(&resolved_url))
+            };
+            NuntioError::Resolution {
+                path: source_path.to_path_buf(),
+                line: Some(block.icon_line),
+                field: "url".to_string(),
+                detail,
+            }
+        })?;
+
+        match parsed_url.scheme() {
+            "http" | "https" => {}
+            scheme => {
+                return Err(NuntioError::Resolution {
+                    path: source_path.to_path_buf(),
+                    line: Some(block.icon_line),
+                    field: "url".to_string(),
+                    detail: format!(
+                        "unsupported URL scheme '{scheme}' in '{}' (expected http or https)",
+                        redact_url(&resolved_url)
+                    ),
+                });
+            }
         }
-    })?;
-
-    match parsed_url.scheme() {
-        "http" | "https" => {}
-        scheme => {
+        if parsed_url.host_str().is_none() {
             return Err(NuntioError::Resolution {
                 path: source_path.to_path_buf(),
                 line: Some(block.icon_line),
                 field: "url".to_string(),
-                detail: format!(
-                    "unsupported URL scheme '{scheme}' in '{}' (expected http or https)",
-                    redact_url(&resolved_url)
-                ),
+                detail: format!("URL '{}' is missing a host", redact_url(&resolved_url)),
             });
         }
-    }
-    if parsed_url.host_str().is_none() {
-        return Err(NuntioError::Resolution {
-            path: source_path.to_path_buf(),
-            line: Some(block.icon_line),
-            field: "url".to_string(),
-            detail: format!("URL '{}' is missing a host", redact_url(&resolved_url)),
-        });
     }
 
     // 4. Merge headers case-insensitively: env default_headers -> shared -> block
@@ -490,38 +868,38 @@ pub fn resolve_request_with_mode(
     // Interpolate and validate header names and values
     let mut resolved_headers: Vec<SourcedHeader> = Vec::new();
     for h in raw_headers {
-        let interp_name = interpolate_strict(&h.name, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH)
+        let interp_name = interp(&h.name)
             .map_err(|issue| var_issue_to_error(issue, &h.source_path, h.line, "header name"))?;
         let header_field = safe_header_label(&interp_name);
-        let interp_value =
-            interpolate_strict(&h.value, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH).map_err(
-                |issue| var_issue_to_error(issue, &h.source_path, h.line, &header_field),
-            )?;
+        let interp_value = interp(&h.value)
+            .map_err(|issue| var_issue_to_error(issue, &h.source_path, h.line, &header_field))?;
 
-        if HeaderName::from_bytes(interp_name.as_bytes()).is_err() {
-            let detail = if h.name.contains("{{") {
-                format!(
-                    "resolved header name from template '{}' is not a valid HTTP header name",
-                    h.name
-                )
-            } else {
-                format!("invalid HTTP header name '{interp_name}'")
-            };
-            return Err(NuntioError::Resolution {
-                path: h.source_path,
-                line: h.line,
-                field: "header name".to_string(),
-                detail,
-            });
-        }
-        if HeaderValue::from_bytes(interp_value.as_bytes()).is_err() {
-            return Err(NuntioError::Resolution {
-                path: h.source_path,
-                line: h.line,
-                field: header_field,
-                detail: "header value contains invalid HTTP header bytes or control characters"
-                    .to_string(),
-            });
+        if !ctx.preview_mode {
+            if HeaderName::from_bytes(interp_name.as_bytes()).is_err() {
+                let detail = if h.name.contains("{{") {
+                    format!(
+                        "resolved header name from template '{}' is not a valid HTTP header name",
+                        h.name
+                    )
+                } else {
+                    format!("invalid HTTP header name '{interp_name}'")
+                };
+                return Err(NuntioError::Resolution {
+                    path: h.source_path,
+                    line: h.line,
+                    field: "header name".to_string(),
+                    detail,
+                });
+            }
+            if HeaderValue::from_bytes(interp_value.as_bytes()).is_err() {
+                return Err(NuntioError::Resolution {
+                    path: h.source_path,
+                    line: h.line,
+                    field: header_field,
+                    detail: "header value contains invalid HTTP header bytes or control characters"
+                        .to_string(),
+                });
+            }
         }
 
         merge_sourced_header(
@@ -535,46 +913,7 @@ pub fn resolve_request_with_mode(
         );
     }
 
-    // 5. Reject simplified multipart/form-data before sending
-    let content_type_val = resolved_headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
-        .map(|h| h.value.as_str());
-    if let Some(ct) = content_type_val {
-        let ct_lower = ct.to_ascii_lowercase();
-        let trimmed_raw_body = block.body.trim();
-        let is_multipart = ct_lower.contains("multipart/form-data");
-        let is_raw_multipart =
-            is_multipart && (trimmed_raw_body.starts_with("--") || ct_lower.contains("boundary="));
-        if is_multipart && !is_raw_multipart && !trimmed_raw_body.is_empty() {
-            let line = block
-                .body_lines
-                .first()
-                .map(|bl| bl.line)
-                .unwrap_or(block.icon_line);
-            return Err(NuntioError::UnsupportedFeature {
-                path: source_path.to_path_buf(),
-                line,
-                feature: "multipart/form-data".to_string(),
-                detail:
-                    "simplified multipart form-data syntax is not yet supported in this release"
-                        .to_string(),
-            });
-        }
-    }
-
-    // 6. Interpolate inline body
-    let resolved_body =
-        interpolate_strict(&block.body, &in_file_vars, &env.vars, DEFAULT_MAX_DEPTH).map_err(
-            |issue| {
-                let expr = issue_expr(&issue);
-                let line =
-                    locate_placeholder_line(&block.body_lines, expr).or(Some(block.icon_line));
-                var_issue_to_error(issue, source_path, line, "body")
-            },
-        )?;
-
-    // 7. Auto-infer Content-Type if unspecified and body is non-empty
+    // 5. Resolve body: standalone `<` / `<@` file, simplified multipart, embedded `<` / `<@`, or inline text
     let mut final_headers: Vec<ResolvedHeader> = resolved_headers
         .into_iter()
         .map(|h| ResolvedHeader {
@@ -583,39 +922,241 @@ pub fn resolve_request_with_mode(
         })
         .collect();
 
+    let content_type_val = final_headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+        .map(|h| h.value.clone());
+
+    let body_bytes: Vec<u8>;
+    let mut inferred_file_mime: Option<&'static str> = None;
+
+    if let Some(bf) = &block.body_file {
+        let interp_path = interp(&bf.path).map_err(|issue| {
+            var_issue_to_error(issue, source_path, Some(bf.line), "body file path")
+        })?;
+        let full_path = resolve_rel_path(base_dir, &interp_path);
+        let raw_bytes = fs::read(&full_path).map_err(|e| NuntioError::Io {
+            path: full_path.clone(),
+            message: format!("failed to read included body file: {e}"),
+        })?;
+        inferred_file_mime = mime_from_extension(&full_path);
+
+        if bf.raw {
+            body_bytes = raw_bytes;
+        } else {
+            let text = String::from_utf8(raw_bytes).map_err(|_| NuntioError::Resolution {
+                path: full_path.clone(),
+                line: None,
+                field: "body file".to_string(),
+                detail:
+                    "included text body file is not valid UTF-8 (use `<@` for raw binary files)"
+                        .to_string(),
+            })?;
+            let interpolated = interp(&text)
+                .map_err(|issue| var_issue_to_error(issue, &full_path, None, "body file"))?;
+            body_bytes = interpolated.into_bytes();
+        }
+    } else {
+        let is_multipart = content_type_val
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"));
+        let trimmed_raw_body = block.body.trim();
+        let is_raw_multipart = is_multipart
+            && (trimmed_raw_body.starts_with("--")
+                || content_type_val
+                    .as_deref()
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("boundary=")));
+
+        if is_multipart && !is_raw_multipart && !trimmed_raw_body.is_empty() {
+            // Interpolate template variables inside simplified multipart lines first, then encode RFC 7578
+            let interp_body = interp(&block.body).map_err(|issue| {
+                let expr = issue_expr(&issue);
+                let line =
+                    locate_placeholder_line(&block.body_lines, expr).or(Some(block.icon_line));
+                var_issue_to_error(issue, source_path, line, "multipart body")
+            })?;
+            let fallback_line = block
+                .body_lines
+                .first()
+                .map(|bl| bl.line)
+                .unwrap_or(block.icon_line);
+            let (boundary, encoded) = encode_simplified_multipart(
+                &interp_body,
+                base_dir,
+                source_path,
+                fallback_line,
+                ctx.preview_mode,
+            )?;
+            body_bytes = encoded;
+            // Replace Content-Type with boundary-qualified multipart/form-data
+            if let Some(ct_hdr) = final_headers
+                .iter_mut()
+                .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+            {
+                ct_hdr.value = format!("multipart/form-data; boundary={boundary}");
+            }
+        } else {
+            // Check for embedded `< ./file` or `<@ ./file` lines inside body (e.g. raw RFC 7578 multipart)
+            let mut assembled: Vec<u8> = Vec::new();
+            let raw_lines: Vec<&str> = if block.body.is_empty() {
+                Vec::new()
+            } else {
+                block.body.split('\n').collect()
+            };
+            let line_sep: &[u8] = if is_raw_multipart { b"\r\n" } else { b"\n" };
+
+            for (idx, raw_line) in raw_lines.iter().enumerate() {
+                if idx > 0 {
+                    assembled.extend_from_slice(line_sep);
+                }
+                let trimmed = raw_line.trim();
+                let line_num = block
+                    .body_lines
+                    .get(idx)
+                    .map(|bl| bl.line)
+                    .unwrap_or(block.icon_line);
+
+                if let Some(rest) = trimmed.strip_prefix('<') {
+                    let (raw_inc, after) = match rest.strip_prefix('@') {
+                        Some(r) => (true, r),
+                        None => (false, rest),
+                    };
+                    if after.starts_with(|c: char| c.is_ascii_whitespace()) {
+                        let target = after.trim();
+                        if !target.is_empty() && !target.starts_with("{%") {
+                            let interp_target = interp(target).map_err(|issue| {
+                                var_issue_to_error(
+                                    issue,
+                                    source_path,
+                                    Some(line_num),
+                                    "body include",
+                                )
+                            })?;
+                            let full_path = resolve_rel_path(base_dir, &interp_target);
+                            let inc_bytes = fs::read(&full_path).map_err(|e| NuntioError::Io {
+                                path: full_path.clone(),
+                                message: format!("failed to read embedded body file: {e}"),
+                            })?;
+                            if raw_inc {
+                                assembled.extend_from_slice(&inc_bytes);
+                            } else {
+                                let text = String::from_utf8(inc_bytes).map_err(|_| {
+                                    NuntioError::Resolution {
+                                        path: full_path.clone(),
+                                        line: None,
+                                        field: "body include".to_string(),
+                                        detail: "embedded body file is not valid UTF-8 (use `<@` for raw binary)".to_string(),
+                                    }
+                                })?;
+                                let interpolated = interp(&text).map_err(|issue| {
+                                    var_issue_to_error(issue, &full_path, None, "body include")
+                                })?;
+                                assembled.extend_from_slice(interpolated.as_bytes());
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let interp_line = interp(raw_line).map_err(|issue| {
+                    var_issue_to_error(issue, source_path, Some(line_num), "body")
+                })?;
+                assembled.extend_from_slice(interp_line.as_bytes());
+            }
+
+            body_bytes = assembled;
+        }
+    }
+
+    // 6. Auto-infer Content-Type if unspecified and body is non-empty
     let has_content_type = final_headers
         .iter()
         .any(|h| h.name.eq_ignore_ascii_case("content-type"));
 
-    if !has_content_type && !resolved_body.is_empty() {
-        let trimmed_body = resolved_body.trim();
-        if (trimmed_body.starts_with('{') && trimmed_body.ends_with('}'))
-            || (trimmed_body.starts_with('[') && trimmed_body.ends_with(']'))
-        {
+    if !has_content_type && !body_bytes.is_empty() {
+        if let Some(mime) = inferred_file_mime {
             final_headers.push(ResolvedHeader {
                 name: "Content-Type".to_string(),
-                value: "application/json".to_string(),
+                value: mime.to_string(),
             });
-        } else if trimmed_body.contains('=') && !trimmed_body.contains('\n') {
-            final_headers.push(ResolvedHeader {
-                name: "Content-Type".to_string(),
-                value: "application/x-www-form-urlencoded".to_string(),
-            });
+        } else if let Ok(body_str) = std::str::from_utf8(&body_bytes) {
+            let trimmed_body = body_str.trim();
+            if (trimmed_body.starts_with('{') && trimmed_body.ends_with('}'))
+                || (trimmed_body.starts_with('[') && trimmed_body.ends_with(']'))
+            {
+                final_headers.push(ResolvedHeader {
+                    name: "Content-Type".to_string(),
+                    value: "application/json".to_string(),
+                });
+            } else if trimmed_body.contains('=') && !trimmed_body.contains('\n') {
+                final_headers.push(ResolvedHeader {
+                    name: "Content-Type".to_string(),
+                    value: "application/x-www-form-urlencoded".to_string(),
+                });
+            }
         }
     }
 
-    // 8. Collect curl flags & cookie-jar when running with `--transport curl`
+    // 7. Collect & pre-validate `# @assert` expressions (### Shared first, then block)
+    let mut assertions = Vec::new();
+    let assert_sources: Vec<&RequestBlock> = shared_block
+        .into_iter()
+        .chain(std::iter::once(block))
+        .collect();
+    for src in &assert_sources {
+        if let Some(entries) = src.metadata.get("assert") {
+            for entry in entries {
+                let interpolated = interp(&entry.value).map_err(|issue| {
+                    var_issue_to_error(issue, source_path, Some(entry.line), "# @assert")
+                })?;
+                if !ctx.preview_mode
+                    && let Err(err) = parse_assertion(&interpolated)
+                {
+                    return Err(NuntioError::Resolution {
+                        path: source_path.to_path_buf(),
+                        line: Some(entry.line),
+                        field: "# @assert".to_string(),
+                        detail: err,
+                    });
+                }
+                assertions.push(interpolated);
+            }
+        }
+    }
+
+    // 8. Resolve optional response redirect (`>>` / `>>!`) and `# @jq`
+    let redirect = match block
+        .redirect
+        .as_ref()
+        .or_else(|| shared_block.and_then(|s| s.redirect.as_ref()))
+    {
+        Some(redir) => {
+            let interp_file = interp(&redir.file).map_err(|issue| {
+                var_issue_to_error(issue, source_path, Some(redir.line), "response redirect")
+            })?;
+            Some(ResolvedRedirect {
+                path: resolve_rel_path(base_dir, &interp_file),
+                overwrite: redir.overwrite,
+            })
+        }
+        None => None,
+    };
+
+    let jq_filter = block
+        .metadata
+        .get("jq")
+        .and_then(|v| v.first())
+        .or_else(|| shared_block.and_then(|s| s.metadata.get("jq").and_then(|v| v.first())))
+        .map(|entry| entry.value.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // 9. Collect curl flags & cookie-jar when running with `--transport curl`
     let mut curl_flags = Vec::new();
     let mut cookie_jar = None;
     if mode == TransportMode::Curl {
-        let sources: Vec<&RequestBlock> = shared_block
-            .into_iter()
-            .chain(std::iter::once(block))
-            .collect();
-        let req_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
         let disabled_cookie_jar = block.metadata.contains_key("no-cookie-jar");
 
-        for src in sources {
+        for src in &assert_sources {
             for (key, entries) in &src.metadata {
                 if let Some(raw_flag) = key.strip_prefix("curl-") {
                     let cli_flag = format_curl_option_name(raw_flag);
@@ -623,13 +1164,7 @@ pub fn resolve_request_with_mode(
                         let val = if entry.value.is_empty() {
                             None
                         } else {
-                            let interp = interpolate_strict(
-                                &entry.value,
-                                &in_file_vars,
-                                &env.vars,
-                                DEFAULT_MAX_DEPTH,
-                            )
-                            .map_err(|issue| {
+                            let interp_val = interp(&entry.value).map_err(|issue| {
                                 var_issue_to_error(
                                     issue,
                                     source_path,
@@ -637,7 +1172,7 @@ pub fn resolve_request_with_mode(
                                     &format!("# @{key}"),
                                 )
                             })?;
-                            Some(interp)
+                            Some(interp_val)
                         };
                         curl_flags.push(CurlFlag {
                             flag: cli_flag.clone(),
@@ -649,34 +1184,76 @@ pub fn resolve_request_with_mode(
                     && let Some(entry) = entries.last()
                     && !entry.value.is_empty()
                 {
-                    let interp = interpolate_strict(
-                        &entry.value,
-                        &in_file_vars,
-                        &env.vars,
-                        DEFAULT_MAX_DEPTH,
-                    )
-                    .map_err(|issue| {
+                    let interp_val = interp(&entry.value).map_err(|issue| {
                         var_issue_to_error(issue, source_path, Some(entry.line), "# @cookie-jar")
                     })?;
-                    let jar_path = PathBuf::from(&interp);
-                    cookie_jar = Some(if jar_path.is_absolute() {
-                        jar_path
-                    } else {
-                        req_dir.join(jar_path)
-                    });
+                    cookie_jar = Some(resolve_rel_path(base_dir, &interp_val));
                 }
             }
         }
     }
 
-    Ok(ResolvedRequest {
-        name: block.name.clone(),
-        method: method_upper,
-        url: resolved_url,
-        http_version,
-        headers: final_headers,
-        body: resolved_body.into_bytes(),
-        curl_flags,
-        cookie_jar,
+    Ok(ResolvedExecutionPlan {
+        request: ResolvedRequest {
+            name: block.name.clone(),
+            method: method_upper,
+            url: resolved_url,
+            http_version,
+            headers: final_headers,
+            body: body_bytes,
+            curl_flags,
+            cookie_jar,
+        },
+        assertions,
+        redirect,
+        jq_filter,
     })
+}
+
+/// Format a resolved request as a POSIX-quoted `curl` command for clipboard copy.
+/// Masks sensitive URL credentials and header values when `redact_secrets` is true.
+pub fn format_as_curl(req: &ResolvedRequest, redact_secrets: bool) -> String {
+    let mut parts = vec!["curl".to_string(), "-X".to_string(), req.method.clone()];
+    let url = if redact_secrets {
+        redact_url(&req.url)
+    } else {
+        req.url.clone()
+    };
+    parts.push(shell_quote(&url));
+
+    for h in &req.headers {
+        let val = if redact_secrets {
+            redact_header_value(&h.name, &h.value)
+        } else {
+            h.value.clone()
+        };
+        parts.push("-H".to_string());
+        parts.push(shell_quote(&format!("{}: {val}", h.name)));
+    }
+
+    if !req.body.is_empty() {
+        if let Ok(text) = std::str::from_utf8(&req.body) {
+            parts.push("--data-raw".to_string());
+            parts.push(shell_quote(text));
+        } else {
+            parts.push(format!("# <binary body: {} bytes omitted>", req.body.len()));
+        }
+    }
+
+    parts.join(" ")
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'_' | b'.' | b'/' | b':' | b'?' | b'=' | b'&' | b'%'
+                )
+        })
+    {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
 }

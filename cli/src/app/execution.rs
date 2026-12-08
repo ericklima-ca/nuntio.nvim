@@ -9,17 +9,24 @@ use uuid::Uuid;
 
 use crate::app::config::{EffectiveConfig, ProjectConfig};
 use crate::app::environments::{GlobalEnvironmentsFile, resolve_env_with_provenance};
+use crate::app::filters::{JqFilterOptions, run_jq_filter};
 use crate::app::history::{
     ExecutionCompletion, ExecutionFinishInput, ExecutionStartInput, HistoryStore,
     PayloadCaptureInput, utf8_safe_prefix_len,
 };
 use crate::app::overrides::{RequestOverride, apply_overrides_to_block};
 use crate::app::workspace::{WorkspaceDocument, WorkspaceRequest};
+use crate::assertions::{AssertionSummary, AssertionTarget, run_assertions};
+use crate::chain::{
+    ChainRecord, ChainStore, ExportedVar, SemanticRequestKey, extract_exported_variables,
+};
 use crate::curl::CurlTransport;
+use crate::document::{ParsedDocument, RequestBlock};
 use crate::error::NuntioError;
 use crate::executor::{CancelHandle, ExecuteOptions, Executor};
+use crate::output::apply_redirect;
 use crate::redact::{redact_header_value, redact_url};
-use crate::resolver::{ResolvedRequest, resolve_request_with_mode};
+use crate::resolver::{ResolveContext, ResolvedRedirect, ResolvedRequest, resolve_request_plan};
 use crate::sse_parser::{SseEvent, SseParser};
 use crate::transport::{ResponseHead, ResponseHeader, TransportErrorKind, TransportMode};
 
@@ -96,6 +103,11 @@ pub struct LiveExecution {
     pub error_message: Option<String>,
     pub persisted: bool,
     pub persistence_warning: Option<String>,
+    pub assertions: Option<AssertionSummary>,
+    pub exported_vars: Vec<ExportedVar>,
+    pub redirect_written: Option<PathBuf>,
+    pub jq_applied: Option<(String, String)>,
+    pub post_warnings: Vec<String>,
     /// Strictly true ONLY for completed, non-cancelled, non-errored in-session executions.
     pub eligible_for_dependency: bool,
 }
@@ -129,11 +141,17 @@ pub enum ExecutionEvent {
         completion: ExecutionCompletion,
         total_ms: u64,
         received_bytes: u64,
-        trailing_sse_event: Option<SseEvent>,
+        trailing_sse_event: Option<Box<SseEvent>>,
         error_category: Option<String>,
         error_message: Option<String>,
         persisted: bool,
         persistence_warning: Option<String>,
+        assertions: Option<Box<AssertionSummary>>,
+        exported_vars: Vec<ExportedVar>,
+        chain_entry: Option<Box<(SemanticRequestKey, ChainRecord)>>,
+        redirect_written: Option<PathBuf>,
+        jq_applied: Option<(String, String)>,
+        post_warnings: Vec<String>,
     },
 }
 
@@ -141,6 +159,12 @@ pub enum ExecutionEvent {
 pub struct PreparedExecution {
     pub snapshot: ExecutionSnapshot,
     pub resolved: ResolvedRequest,
+    pub assertions: Vec<String>,
+    pub redirect: Option<ResolvedRedirect>,
+    pub jq_filter: Option<String>,
+    pub semantic_key: Option<SemanticRequestKey>,
+    pub parsed_doc: Option<ParsedDocument>,
+    pub raw_block: Option<RequestBlock>,
     pub options: ExecuteOptions,
     pub max_capture_bytes: usize,
     pub max_sse_events: usize,
@@ -163,6 +187,41 @@ pub fn prepare_execution(
     global_envs_path: Option<&std::path::Path>,
     session_var_overrides: Option<&BTreeMap<String, String>>,
     request_override: Option<&RequestOverride>,
+    effective_cfg: &EffectiveConfig,
+    explicit_timeout: bool,
+) -> Result<PreparedExecution, NuntioError> {
+    prepare_execution_with_context(
+        project_id,
+        project_name,
+        doc,
+        req,
+        env_name,
+        project_cfg,
+        global_envs,
+        global_envs_path,
+        session_var_overrides,
+        request_override,
+        None,
+        None,
+        effective_cfg,
+        explicit_timeout,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_execution_with_context(
+    project_id: &str,
+    project_name: Option<String>,
+    doc: &WorkspaceDocument,
+    req: &WorkspaceRequest,
+    env_name: &str,
+    project_cfg: Option<&ProjectConfig>,
+    global_envs: Option<&GlobalEnvironmentsFile>,
+    global_envs_path: Option<&std::path::Path>,
+    session_var_overrides: Option<&BTreeMap<String, String>>,
+    request_override: Option<&RequestOverride>,
+    chain_store: Option<&ChainStore>,
+    prompt_values: Option<&BTreeMap<String, String>>,
     effective_cfg: &EffectiveConfig,
     explicit_timeout: bool,
 ) -> Result<PreparedExecution, NuntioError> {
@@ -208,10 +267,22 @@ pub fn prepare_execution(
     }
 
     let mode = effective_cfg.transport.value;
-    let resolved =
-        resolve_request_with_mode(&doc.parsed, &final_block, &core_env, &doc.abs_path, mode)?;
+    let resolve_ctx = ResolveContext {
+        mode,
+        chain_store,
+        prompt_values,
+        preview_mode: false,
+    };
+    let plan = resolve_request_plan(
+        &doc.parsed,
+        &final_block,
+        &core_env,
+        &doc.abs_path,
+        &resolve_ctx,
+    )?;
 
-    let sanitized_request_headers = resolved
+    let sanitized_request_headers = plan
+        .request
         .headers
         .iter()
         .map(|h| (h.name.clone(), redact_header_value(&h.name, &h.value)))
@@ -225,8 +296,8 @@ pub fn prepare_execution(
         request_id: req.identity.stable_id.clone(),
         request_fingerprint: req.identity.semantic_fingerprint.clone(),
         request_name: req.block.name.clone().or_else(|| Some(req.label.clone())),
-        method: resolved.method.clone(),
-        sanitized_url: redact_url(&resolved.url),
+        method: plan.request.method.clone(),
+        sanitized_url: redact_url(&plan.request.url),
         sanitized_request_headers,
         environment: env_name.to_string(),
         transport: mode,
@@ -234,9 +305,25 @@ pub fn prepare_execution(
         had_overrides: request_override.is_some_and(|o| !o.is_empty()),
     };
 
+    let semantic_key = if request_override.is_none_or(RequestOverride::is_empty) {
+        Some(SemanticRequestKey::from_doc(
+            &doc.parsed,
+            req.block_index,
+            &doc.abs_path,
+        ))
+    } else {
+        None
+    };
+
     Ok(PreparedExecution {
         snapshot,
-        resolved,
+        resolved: plan.request,
+        assertions: plan.assertions,
+        redirect: plan.redirect,
+        jq_filter: plan.jq_filter,
+        semantic_key,
+        parsed_doc: Some(doc.parsed.clone()),
+        raw_block: Some(req.block.clone()),
         options: ExecuteOptions {
             timeout: effective_cfg.timeout.value,
             enforce_timeout_on_sse: explicit_timeout,
@@ -308,6 +395,11 @@ impl ExecutionService {
             error_message: None,
             persisted: false,
             persistence_warning: None,
+            assertions: None,
+            exported_vars: Vec::new(),
+            redirect_written: None,
+            jq_applied: None,
+            post_warnings: Vec::new(),
             eligible_for_dependency: false,
         };
 
@@ -356,7 +448,7 @@ impl ExecutionService {
             }
 
             let mut stream = match executor
-                .execute(&prepared.resolved, prepared.options, cancel_rx)
+                .execute(&prepared.resolved, prepared.options, cancel_rx.clone())
                 .await
             {
                 Ok(s) => s,
@@ -400,6 +492,7 @@ impl ExecutionService {
                             response_headers: None,
                             request_body: None,
                             response_body: None,
+                            assertions: None,
                         };
                         match store.record_finish(&finish, prepared.max_payload_bytes) {
                             Ok(()) => persisted = true,
@@ -418,6 +511,12 @@ impl ExecutionService {
                             error_message: Some(err.message),
                             persisted,
                             persistence_warning,
+                            assertions: None,
+                            exported_vars: Vec::new(),
+                            chain_entry: None,
+                            redirect_written: None,
+                            jq_applied: None,
+                            post_warnings: Vec::new(),
                         })
                         .await;
                     return;
@@ -437,6 +536,14 @@ impl ExecutionService {
             } else {
                 None
             };
+            let need_full_body = !head.is_sse
+                && (!prepared.assertions.is_empty()
+                    || prepared.redirect.is_some()
+                    || prepared.jq_filter.is_some()
+                    || prepared.semantic_key.is_some());
+            let mut full_body: Vec<u8> = Vec::new();
+            let full_body_limit = prepared.max_capture_bytes.max(8 * 1024 * 1024);
+
             let mut captured_for_db: Vec<u8> = Vec::new();
             let mut captured_truncated = false;
             let db_limit = usize::try_from(prepared.max_payload_bytes).unwrap_or(1024 * 1024);
@@ -452,6 +559,10 @@ impl ExecutionService {
                     Ok(Some(chunk)) => {
                         if chunk.is_empty() {
                             continue;
+                        }
+                        if need_full_body && full_body.len() < full_body_limit {
+                            let take = (full_body_limit - full_body.len()).min(chunk.len());
+                            full_body.extend_from_slice(&chunk[..take]);
                         }
                         if prepared.store_response_body {
                             if captured_for_db.len() < db_limit {
@@ -515,6 +626,64 @@ impl ExecutionService {
             let timing = stream.timing();
             let received_bytes = stream.body_bytes();
             let trailing_sse_event = sse_parser.as_mut().and_then(|p| p.finish(timing.total_ms));
+
+            // Post-response processors on clean Closed completion (assertions -> exports -> redirect -> # @jq)
+            let mut assertions_summary: Option<AssertionSummary> = None;
+            let mut exported_vars: Vec<ExportedVar> = Vec::new();
+            let mut chain_entry: Option<(SemanticRequestKey, ChainRecord)> = None;
+            let mut redirect_written: Option<PathBuf> = None;
+            let mut jq_applied: Option<(String, String)> = None;
+            let mut post_warnings: Vec<String> = Vec::new();
+
+            if completion == ExecutionCompletion::Closed && !head.is_sse {
+                if !prepared.assertions.is_empty() {
+                    let target = AssertionTarget {
+                        status: head.status,
+                        duration_ms: timing.total_ms,
+                        headers: &head.headers,
+                        body: &full_body,
+                    };
+                    assertions_summary = Some(run_assertions(&prepared.assertions, &target));
+                }
+
+                let record = ChainRecord::from_completed(
+                    prepared.resolved.method.clone(),
+                    prepared.resolved.url.clone(),
+                    prepared
+                        .resolved
+                        .headers
+                        .iter()
+                        .map(|h| (h.name.clone(), h.value.clone()))
+                        .collect(),
+                    prepared.resolved.body.clone(),
+                    head.status,
+                    head.headers.clone(),
+                    full_body.clone(),
+                );
+
+                if let (Some(doc), Some(blk)) = (&prepared.parsed_doc, &prepared.raw_block) {
+                    exported_vars = extract_exported_variables(doc, blk, &record);
+                }
+
+                if let Some(key) = prepared.semantic_key {
+                    chain_entry = Some((key, record));
+                }
+
+                if let Some(redir) = &prepared.redirect {
+                    match apply_redirect(redir, &full_body) {
+                        Ok(()) => redirect_written = Some(redir.path.clone()),
+                        Err(err) => post_warnings.push(format!("redirect failed: {err}")),
+                    }
+                }
+
+                if let Some(expr) = &prepared.jq_filter {
+                    let (_c, rx) = CancelHandle::new();
+                    match run_jq_filter(expr, &full_body, JqFilterOptions::default(), rx).await {
+                        Ok(out) => jq_applied = Some((expr.clone(), out.stdout)),
+                        Err(err) => post_warnings.push(format!("# @jq failed: {err}")),
+                    }
+                }
+            }
 
             let mut persisted = false;
             if started_persisted
@@ -586,6 +755,7 @@ impl ExecutionService {
                     },
                     request_body: req_body_input,
                     response_body: resp_body_input,
+                    assertions: assertions_summary.clone(),
                 };
                 match store.record_finish(&finish, prepared.max_payload_bytes) {
                     Ok(()) => persisted = true,
@@ -599,11 +769,17 @@ impl ExecutionService {
                     completion,
                     total_ms: timing.total_ms,
                     received_bytes,
-                    trailing_sse_event,
+                    trailing_sse_event: trailing_sse_event.map(Box::new),
                     error_category,
                     error_message,
                     persisted,
                     persistence_warning,
+                    assertions: assertions_summary.map(Box::new),
+                    exported_vars,
+                    chain_entry: chain_entry.map(Box::new),
+                    redirect_written,
+                    jq_applied,
+                    post_warnings,
                 })
                 .await;
         });

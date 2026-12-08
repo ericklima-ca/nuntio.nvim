@@ -37,9 +37,14 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
                 } else {
                     ""
                 };
+                let test_badge = match &exec.assertions {
+                    Some(a) if a.all_passed() => format!(" · PASS {}/{}", a.passed, a.total),
+                    Some(a) => format!(" · FAIL {}/{}", a.failed, a.total),
+                    None => String::new(),
+                };
                 (
                     format!(
-                        "RESPONSE · {status_part} · {time_part} · {}{state_extra}",
+                        "RESPONSE · {status_part} · {time_part} · {}{state_extra}{test_badge}",
                         format_bytes(exec.received_bytes)
                     ),
                     exec.is_sse,
@@ -58,9 +63,14 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
                 .total_ms
                 .map(|m| format!("{m}ms"))
                 .unwrap_or_else(|| "-".into());
+            let test_badge = match &rec.assertions {
+                Some(a) if a.all_passed() => format!(" · PASS {}/{}", a.passed, a.total),
+                Some(a) => format!(" · FAIL {}/{}", a.failed, a.total),
+                None => String::new(),
+            };
             (
                 format!(
-                    "RESPONSE [HISTORY] · {status_part} · {dur} · {}",
+                    "RESPONSE [HISTORY] · {status_part} · {dur} · {}{test_badge}",
                     format_bytes(rec.received_bytes)
                 ),
                 false,
@@ -84,7 +94,23 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
-    let tab_titles: Vec<Line<'_>> = tabs_slice.iter().map(|t| Line::from(t.title())).collect();
+    let tab_titles: Vec<Line<'_>> = tabs_slice
+        .iter()
+        .map(|t| {
+            if *t == ResponseTab::Tests
+                && let Some(a) = app.current_inspected_assertions()
+            {
+                let badge = if a.all_passed() {
+                    format!("Tests ({}/{})", a.passed, a.total)
+                } else {
+                    format!("Tests ({} FAIL)", a.failed)
+                };
+                Line::from(badge)
+            } else {
+                Line::from(t.title())
+            }
+        })
+        .collect();
     let sel_tab_idx = tabs_slice
         .iter()
         .position(|t| *t == app.response_tab)
@@ -105,6 +131,7 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         ResponseTab::Body => render_response_body_tab(frame, body_area, app),
         ResponseTab::Headers => render_response_headers_tab(frame, body_area, app),
         ResponseTab::Stats => render_response_stats_tab(frame, body_area, app),
+        ResponseTab::Tests => render_response_tests_tab(frame, body_area, app),
         ResponseTab::History => render_response_history_tab(frame, body_area, app),
         ResponseTab::Events => render_response_events_tab(frame, body_area, app),
     }
@@ -281,6 +308,34 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ]));
     }
 
+    if app.response_table_mode
+        && let Some(table) = &app.json_table
+    {
+        let trunc = if table.truncated_rows || table.truncated_cols {
+            " [TRUNCATED]"
+        } else {
+            ""
+        };
+        banners.push(Line::from(vec![
+            Span::styled(
+                " JSON Table: ",
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "{} · {} row(s) · {} col(s){trunc}",
+                    table.source_path,
+                    table.total_rows,
+                    table.columns.len()
+                ),
+                Style::default().fg(theme.foreground),
+            ),
+            Span::styled("  (j/k scroll  b text)", Style::default().fg(theme.muted)),
+        ]));
+    }
+
     let content_area = if !banners.is_empty() && area.height > banners.len() as u16 + 1 {
         let split = Layout::default()
             .direction(Direction::Vertical)
@@ -291,6 +346,45 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else {
         area
     };
+
+    // JSON Table mode for arrays of objects
+    if app.response_table_mode
+        && let Some(table) = &app.json_table
+    {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let header_cells: Vec<String> = table
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| format!("{:<width$}", col, width = table.col_widths[i]))
+            .collect();
+        let sep_cells: Vec<String> = table.col_widths.iter().map(|w| "─".repeat(*w)).collect();
+        lines.push(Line::from(Span::styled(
+            format!(" {}", header_cells.join(" │ ")),
+            Style::default()
+                .fg(theme.syntax_key)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!(" {}", sep_cells.join("─┼─")),
+            Style::default().fg(theme.muted),
+        )));
+        for row in table.rows.iter().skip(app.response_scroll) {
+            let cells: Vec<String> = row
+                .iter()
+                .enumerate()
+                .map(|(i, cell)| format!("{:<width$}", cell, width = table.col_widths[i]))
+                .collect();
+            lines.push(Line::from(Span::styled(
+                format!(" {}", cells.join(" │ ")),
+                Style::default().fg(theme.foreground),
+            )));
+        }
+        let para =
+            Paragraph::new(lines).scroll((0, app.response_hscroll.min(u16::MAX as usize) as u16));
+        frame.render_widget(para, content_area);
+        return;
+    }
 
     // Interactive JSON Tree mode (Section 32)
     if app.response_tree_mode
@@ -702,6 +796,114 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    let Some(summary) = app.current_inspected_assertions() else {
+        frame.render_widget(
+            Paragraph::new(
+                "No `# @assert` assertions evaluated for this response.\nAdd `# @assert status == 200` in your .http file to see pass/fail badges here.",
+            )
+            .style(Style::default().fg(theme.muted))
+            .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    };
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(2), Constraint::Min(1)])
+        .split(area);
+
+    let overall_color = if summary.all_passed() {
+        theme.success
+    } else {
+        theme.error
+    };
+    let overall_label = if summary.all_passed() {
+        format!(
+            " PASS  {}/{} assertions passed",
+            summary.passed, summary.total
+        )
+    } else {
+        format!(
+            " FAIL  {}/{} passed, {} failed",
+            summary.passed, summary.total, summary.failed
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            overall_label,
+            Style::default()
+                .fg(overall_color)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        split[0],
+    );
+
+    let focused = app.focused_panel == Panel::Response;
+    let sel = app
+        .response_tests_selected
+        .min(summary.results.len().saturating_sub(1));
+    let vh = split[1].height as usize;
+    let scroll = if vh > 0 && sel >= vh { sel - vh + 1 } else { 0 };
+
+    let items: Vec<ListItem<'_>> = summary
+        .results
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(vh.max(1))
+        .map(|(i, res)| {
+            let is_sel = focused && i == sel;
+            let bg = if is_sel {
+                theme.selection_background
+            } else {
+                theme.background
+            };
+            let (badge, badge_color) = if res.ok {
+                ("[PASS]", theme.success)
+            } else {
+                ("[FAIL]", theme.error)
+            };
+            let mut spans = vec![
+                Span::styled(
+                    if is_sel { "> " } else { "  " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{badge} "),
+                    Style::default()
+                        .fg(badge_color)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    sanitize_terminal_inline(&res.expr),
+                    Style::default()
+                        .fg(if is_sel {
+                            theme.selection_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .bg(bg),
+                ),
+            ];
+            if !res.ok {
+                let detail = res.message.clone().unwrap_or_else(|| {
+                    format!("got {}", res.actual.as_deref().unwrap_or("<missing>"))
+                });
+                spans.push(Span::styled(
+                    format!("  — {}", sanitize_terminal_inline(&detail)),
+                    Style::default().fg(theme.warning).bg(bg),
+                ));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    frame.render_widget(List::new(items), split[1]);
 }
 
 fn render_response_history_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {

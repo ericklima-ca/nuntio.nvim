@@ -335,6 +335,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub fail_on_http_error: bool,
 
+    /// Supply a variable or `# @prompt` / `# @secret` value (`KEY=VALUE`, repeatable)
+    #[arg(long = "var", value_name = "KEY=VALUE")]
+    pub vars: Vec<String>,
+
+    /// Do not automatically execute chained prerequisite requests
+    #[arg(long)]
+    pub no_deps: bool,
+
     /// Do not record this execution in persistent history
     #[arg(long)]
     pub no_history: bool,

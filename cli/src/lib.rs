@@ -1,4 +1,6 @@
 pub mod app;
+pub mod assertions;
+pub mod chain;
 pub mod cli;
 pub mod curl;
 pub mod document;
@@ -7,6 +9,7 @@ pub mod env;
 pub mod error;
 pub mod executor;
 pub mod index;
+pub mod jsonpath;
 pub mod native;
 pub mod output;
 pub mod redact;

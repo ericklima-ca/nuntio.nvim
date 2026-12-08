@@ -85,6 +85,11 @@ pub enum VarSource {
         path: PathBuf,
         line: usize,
     },
+    SessionExported {
+        producer: Option<String>,
+        kind: &'static str,
+        path: String,
+    },
     SessionOverride,
 }
 
@@ -100,6 +105,7 @@ impl VarSource {
             Self::DocumentVar { .. } => "Document",
             Self::SharedBlockVar { .. } => "Shared Block",
             Self::BlockVar { .. } => "Request Block",
+            Self::SessionExported { .. } => "Exported",
             Self::SessionOverride => "Session",
         }
     }
@@ -131,6 +137,14 @@ impl VarSource {
             Self::BlockVar { path, line } => {
                 format!("{}:{line} (block)", display_compact_path(path))
             }
+            Self::SessionExported {
+                producer,
+                kind,
+                path,
+            } => format!(
+                "Session exported ({kind} {path}) from '{}'",
+                producer.as_deref().unwrap_or("request")
+            ),
             Self::SessionOverride => "Temporary session override (not saved)".to_string(),
         }
     }
@@ -215,6 +229,49 @@ impl InspectedEnv {
             .values()
             .filter(|v| !matches!(v.source, VarSource::Os))
             .collect()
+    }
+
+    /// Overlay in-session exported variables (`# @env-json-key`, `# @env-header-key`) into
+    /// inspected environment provenance while respecting explicit manual `SessionOverride` precedence.
+    pub fn apply_exported_vars(&mut self, exported: &BTreeMap<String, crate::chain::ExportedVar>) {
+        for (name, exp) in exported {
+            let src = VarSource::SessionExported {
+                producer: exp.producer_name.clone(),
+                kind: exp.kind,
+                path: exp.path.clone(),
+            };
+            let val = Value::String(exp.value.clone());
+            let sensitive =
+                exp.sensitive || is_sensitive_name(name) || looks_like_credential(&exp.value);
+            if let Some(existing) = self.variables.get_mut(name) {
+                if matches!(existing.source, VarSource::SessionOverride) {
+                    existing.overridden.push(VarDefinition {
+                        value: val,
+                        source: src,
+                    });
+                } else {
+                    let prev = VarDefinition {
+                        value: existing.value.clone(),
+                        source: existing.source.clone(),
+                    };
+                    existing.overridden.push(prev);
+                    existing.value = val;
+                    existing.source = src;
+                    existing.sensitive |= sensitive;
+                }
+            } else {
+                self.variables.insert(
+                    name.clone(),
+                    ResolvedVarEntry {
+                        name: name.clone(),
+                        value: val,
+                        source: src,
+                        overridden: Vec::new(),
+                        sensitive,
+                    },
+                );
+            }
+        }
     }
 }
 

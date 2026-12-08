@@ -1,6 +1,12 @@
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use crate::app::config::WorkspaceDiscoveryConfig;
 use crate::app::execution::PreparedExecution;
+use crate::resolver::PromptSpec;
+use crate::transport::TransportMode;
+use crate::tui::app::ActiveProject;
 use crate::tui::diff::ResponseDiff;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,15 +49,17 @@ pub enum RequestTab {
     Headers,
     Body,
     Variables,
+    Preview,
     Source,
 }
 
 impl RequestTab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Params,
         Self::Headers,
         Self::Body,
         Self::Variables,
+        Self::Preview,
         Self::Source,
     ];
 
@@ -61,6 +69,7 @@ impl RequestTab {
             Self::Headers => "Headers",
             Self::Body => "Body",
             Self::Variables => "Variables",
+            Self::Preview => "Preview",
             Self::Source => "Source",
         }
     }
@@ -71,6 +80,7 @@ impl RequestTab {
             "headers" => Some(Self::Headers),
             "body" => Some(Self::Body),
             "variables" => Some(Self::Variables),
+            "preview" => Some(Self::Preview),
             "source" => Some(Self::Source),
             _ => None,
         }
@@ -92,16 +102,24 @@ pub enum ResponseTab {
     Body,
     Headers,
     Stats,
+    Tests,
     History,
     Events,
 }
 
 impl ResponseTab {
-    pub const BASE: [Self; 4] = [Self::Body, Self::Headers, Self::Stats, Self::History];
-    pub const WITH_SSE: [Self; 5] = [
+    pub const BASE: [Self; 5] = [
         Self::Body,
         Self::Headers,
         Self::Stats,
+        Self::Tests,
+        Self::History,
+    ];
+    pub const WITH_SSE: [Self; 6] = [
+        Self::Body,
+        Self::Headers,
+        Self::Stats,
+        Self::Tests,
         Self::History,
         Self::Events,
     ];
@@ -111,6 +129,7 @@ impl ResponseTab {
             Self::Body => "Body",
             Self::Headers => "Headers",
             Self::Stats => "Stats",
+            Self::Tests => "Tests",
             Self::History => "History",
             Self::Events => "Events",
         }
@@ -121,6 +140,7 @@ impl ResponseTab {
             "body" => Some(Self::Body),
             "headers" => Some(Self::Headers),
             "stats" => Some(Self::Stats),
+            "tests" => Some(Self::Tests),
             "history" => Some(Self::History),
             "events" => Some(Self::Events),
             _ => None,
@@ -188,6 +208,24 @@ pub enum Overlay {
         active_count: usize,
         confirm_focused: bool,
     },
+    ConfirmChain {
+        prereq_labels: Vec<String>,
+        target_label: String,
+        /// Conservative default: `false` -> Cancel focused (never silently executes dependencies!)
+        execute_focused: bool,
+        prereq_block_indices: Vec<usize>,
+        target_block_index: usize,
+        doc_abs_path: PathBuf,
+    },
+    PromptVariables {
+        specs: Vec<PromptSpec>,
+        values: Vec<String>,
+        focused: usize,
+        error: Option<String>,
+    },
+    ActiveExecutions {
+        selected: usize,
+    },
     AddProject {
         alias: String,
         path: String,
@@ -243,6 +281,16 @@ pub enum Effect {
     OpenExternalEditor {
         file: PathBuf,
         line: Option<usize>,
+    },
+    EditTempBodyInEditor {
+        initial_body: String,
+    },
+    StartAsyncWorkspaceLoad {
+        load_id: u64,
+        project: ActiveProject,
+        discovery_cfg: Option<WorkspaceDiscoveryConfig>,
+        transport: TransportMode,
+        cancel: Arc<AtomicBool>,
     },
     CopyToClipboard {
         label: String,

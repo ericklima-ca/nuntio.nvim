@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::app::paths::{AppPaths, ensure_private_dir, tighten_file_permissions};
+use crate::assertions::AssertionSummary;
 use crate::error::NuntioError;
 use crate::redact::redact_header_value;
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,6 +149,8 @@ pub struct ExecutionRecord {
     pub headers_retained: bool,
     pub annotations: Option<String>,
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertions: Option<AssertionSummary>,
 }
 
 impl ExecutionRecord {
@@ -191,6 +194,7 @@ pub struct ExecutionFinishInput {
     pub response_headers: Option<Vec<(String, String)>>,
     pub request_body: Option<PayloadCaptureInput>,
     pub response_body: Option<PayloadCaptureInput>,
+    pub assertions: Option<AssertionSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +461,26 @@ impl HistoryStore {
             })?;
         }
 
+        if current < 2 {
+            let tx = self.conn.transaction().map_err(|e| {
+                NuntioError::Persistence(format!("failed to start migration v2 transaction: {e}"))
+            })?;
+            tx.execute_batch(
+                "ALTER TABLE executions ADD COLUMN assertions_passed INTEGER;
+                 ALTER TABLE executions ADD COLUMN assertions_failed INTEGER;
+                 ALTER TABLE executions ADD COLUMN assertions_json TEXT;",
+            )
+            .map_err(|e| NuntioError::Persistence(format!("migration v2 failed: {e}")))?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![2i64, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| NuntioError::Persistence(format!("failed to record migration v2: {e}")))?;
+            tx.commit().map_err(|e| {
+                NuntioError::Persistence(format!("failed to commit migration v2: {e}"))
+            })?;
+        }
+
         Ok(())
     }
 
@@ -571,6 +595,13 @@ impl HistoryStore {
         };
         let headers_retained = input.request_headers.is_some() || input.response_headers.is_some();
 
+        let assertions_passed = input.assertions.as_ref().map(|a| a.passed as i64);
+        let assertions_failed = input.assertions.as_ref().map(|a| a.failed as i64);
+        let assertions_json = input
+            .assertions
+            .as_ref()
+            .and_then(|a| serde_json::to_string(a).ok());
+
         let tx_res = (|| -> Result<(), rusqlite::Error> {
             let tx = self.conn.transaction()?;
             tx.execute(
@@ -587,7 +618,10 @@ impl HistoryStore {
                     is_sse = ?11,
                     request_body_state = ?12,
                     response_body_state = ?13,
-                    headers_retained = ?14
+                    headers_retained = ?14,
+                    assertions_passed = ?15,
+                    assertions_failed = ?16,
+                    assertions_json = ?17
                  WHERE id = ?1",
                 params![
                     input.id,
@@ -604,6 +638,9 @@ impl HistoryStore {
                     req_body_state.as_str(),
                     resp_body_state.as_str(),
                     if headers_retained { 1i64 } else { 0i64 },
+                    assertions_passed,
+                    assertions_failed,
+                    assertions_json,
                 ],
             )?;
 
@@ -726,7 +763,8 @@ impl HistoryStore {
                     request_name, method, sanitized_url, environment, transport, started_at,
                     completed_at, status, http_version, headers_ms, total_ms, received_bytes,
                     completion_state, error_category, error_message, is_sse,
-                    request_body_state, response_body_state, headers_retained, annotations, tags
+                    request_body_state, response_body_state, headers_retained, annotations, tags,
+                    assertions_json
              FROM executions WHERE 1 = 1",
         );
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -834,7 +872,8 @@ impl HistoryStore {
                         request_name, method, sanitized_url, environment, transport, started_at,
                         completed_at, status, http_version, headers_ms, total_ms, received_bytes,
                         completion_state, error_category, error_message, is_sse,
-                        request_body_state, response_body_state, headers_retained, annotations, tags
+                        request_body_state, response_body_state, headers_retained, annotations, tags,
+                        assertions_json
                  FROM executions WHERE id = ?1",
                 params![id_or_prefix],
                 row_to_execution,
@@ -856,7 +895,8 @@ impl HistoryStore {
                                 request_name, method, sanitized_url, environment, transport, started_at,
                                 completed_at, status, http_version, headers_ms, total_ms, received_bytes,
                                 completion_state, error_category, error_message, is_sse,
-                                request_body_state, response_body_state, headers_retained, annotations, tags
+                                request_body_state, response_body_state, headers_retained, annotations, tags,
+                                assertions_json
                          FROM executions WHERE id LIKE ?1 ORDER BY started_at DESC LIMIT 2",
                     )
                     .map_err(|e| NuntioError::Persistence(format!("failed prefix lookup: {e}")))?;
@@ -1420,6 +1460,10 @@ fn row_to_execution(row: &rusqlite::Row<'_>) -> Result<ExecutionRecord, rusqlite
     let headers_retained: i64 = row.get(24)?;
     let tags_json: String = row.get(26)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let assertions_json: Option<String> = row.get(27)?;
+    let assertions: Option<AssertionSummary> = assertions_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
 
     Ok(ExecutionRecord {
         id: row.get(0)?,
@@ -1449,6 +1493,7 @@ fn row_to_execution(row: &rusqlite::Row<'_>) -> Result<ExecutionRecord, rusqlite
         headers_retained: headers_retained != 0,
         annotations: row.get(25)?,
         tags,
+        assertions,
     })
 }
 
@@ -1609,6 +1654,7 @@ mod tests {
                         truncated: false,
                         is_utf8: true,
                     }),
+                    assertions: None,
                 },
                 1024,
             )
@@ -1675,6 +1721,7 @@ mod tests {
                             truncated: false,
                             is_utf8: true,
                         }),
+                        assertions: None,
                     },
                     1024,
                 )

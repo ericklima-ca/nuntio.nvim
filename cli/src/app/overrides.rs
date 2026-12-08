@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::document::{HeaderEntry, RequestBlock};
 
@@ -100,6 +100,7 @@ pub struct RequestOverride {
     pub url_override: Option<String>,
     pub query_params: Option<Vec<QueryParamRow>>,
     pub header_overrides: BTreeMap<String, Option<String>>,
+    pub disabled_headers: BTreeSet<String>,
     pub added_headers: Vec<(String, String)>,
     pub body_override: Option<String>,
     pub variable_overrides: BTreeMap<String, String>,
@@ -112,6 +113,7 @@ impl RequestOverride {
             url_override: None,
             query_params: None,
             header_overrides: BTreeMap::new(),
+            disabled_headers: BTreeSet::new(),
             added_headers: Vec::new(),
             body_override: None,
             variable_overrides: BTreeMap::new(),
@@ -122,6 +124,7 @@ impl RequestOverride {
         self.url_override.is_none()
             && self.query_params.is_none()
             && self.header_overrides.is_empty()
+            && self.disabled_headers.is_empty()
             && self.added_headers.is_empty()
             && self.body_override.is_none()
             && self.variable_overrides.is_empty()
@@ -144,6 +147,7 @@ impl RequestOverride {
                 .max(1);
         }
         n += self.header_overrides.len();
+        n += self.disabled_headers.len();
         n += self.added_headers.len();
         if self.body_override.is_some() {
             n += 1;
@@ -273,6 +277,12 @@ pub fn apply_overrides_to_block(
                 line: block.icon_line,
             });
         }
+    }
+
+    if !ov.disabled_headers.is_empty() {
+        effective
+            .headers
+            .retain(|h| !ov.disabled_headers.contains(&h.name.to_ascii_lowercase()));
     }
 
     if let Some(body) = &ov.body_override {

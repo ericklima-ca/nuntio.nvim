@@ -181,9 +181,13 @@ pub enum BindableAction {
     ToggleFavorite,
     RefreshWorkspace,
     CopyContextual,
+    CopyAsCurl,
+    EditBodyExternal,
+    OpenActiveExecutions,
     ExportResponse,
     TogglePrettyRaw,
     ToggleJsonTree,
+    ToggleJsonTable,
     ToggleWrap,
     ToggleFollowTail,
     TogglePauseDisplay,
@@ -221,9 +225,13 @@ impl BindableAction {
             "toggle_favorite" => Some(Self::ToggleFavorite),
             "refresh_workspace" | "refresh" => Some(Self::RefreshWorkspace),
             "copy" => Some(Self::CopyContextual),
+            "copy_as_curl" | "curl" => Some(Self::CopyAsCurl),
+            "edit_body_external" => Some(Self::EditBodyExternal),
+            "active_executions" | "active" => Some(Self::OpenActiveExecutions),
             "export" => Some(Self::ExportResponse),
             "toggle_pretty" => Some(Self::TogglePrettyRaw),
             "toggle_json_tree" => Some(Self::ToggleJsonTree),
+            "toggle_json_table" => Some(Self::ToggleJsonTable),
             "toggle_wrap" => Some(Self::ToggleWrap),
             "toggle_follow_tail" => Some(Self::ToggleFollowTail),
             "toggle_pause_display" => Some(Self::TogglePauseDisplay),
@@ -262,12 +270,16 @@ impl BindableAction {
             Self::ToggleFavorite => "Toggle favorite on selected request/project",
             Self::RefreshWorkspace => "Refresh workspace files from disk",
             Self::CopyContextual => "Copy selected value / body / header",
+            Self::CopyAsCurl => "Copy selected request as cURL command",
+            Self::EditBodyExternal => "Edit temporary request body in external $EDITOR",
+            Self::OpenActiveExecutions => "Open Active Requests / Streams drawer",
             Self::ExportResponse => "Export raw response body to file",
             Self::TogglePrettyRaw => "Toggle pretty JSON / raw body",
             Self::ToggleJsonTree => "Toggle interactive JSON tree view",
+            Self::ToggleJsonTable => "Toggle JSON array table view",
             Self::ToggleWrap => "Toggle line wrapping",
             Self::ToggleFollowTail => "Toggle SSE follow-tail",
-            Self::TogglePauseDisplay => "Pause / resume SSE display (keeps stream open)",
+            Self::TogglePauseDisplay => "Toggle param/header enabled or pause SSE display",
             Self::ToggleRevealSecrets => "Temporarily reveal masked secrets",
             Self::CycleTheme => "Switch color theme live",
             Self::CompareHistory => "Compare current response with selected history entry",
@@ -323,6 +335,9 @@ impl KeyMap {
         bindings.insert(KeyChord::char('H'), BindableAction::OpenHistory);
         bindings.insert(KeyChord::char('S'), BindableAction::OpenSettings);
         bindings.insert(KeyChord::char('y'), BindableAction::CopyContextual);
+        bindings.insert(KeyChord::char('C'), BindableAction::CopyAsCurl);
+        bindings.insert(KeyChord::ctrl('e'), BindableAction::EditBodyExternal);
+        bindings.insert(KeyChord::char('A'), BindableAction::OpenActiveExecutions);
         bindings.insert(KeyChord::char('?'), BindableAction::Help);
         bindings.insert(KeyChord::char('q'), BindableAction::Quit);
 
@@ -334,6 +349,7 @@ impl KeyMap {
         bindings.insert(KeyChord::char('x'), BindableAction::ExportResponse);
         bindings.insert(KeyChord::char('P'), BindableAction::TogglePrettyRaw);
         bindings.insert(KeyChord::char('t'), BindableAction::ToggleJsonTree);
+        bindings.insert(KeyChord::char('b'), BindableAction::ToggleJsonTable);
         bindings.insert(KeyChord::char('w'), BindableAction::ToggleWrap);
         bindings.insert(KeyChord::char('F'), BindableAction::ToggleFollowTail);
         bindings.insert(KeyChord::char(' '), BindableAction::TogglePauseDisplay);
