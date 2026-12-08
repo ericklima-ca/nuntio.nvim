@@ -1,0 +1,62 @@
+cli/src/app/execution.rs
+  h_e33e178e7fff6d 1-654
+cli/src/app/filters.rs
+  h_e33e178e7fff6d 1-272
+cli/src/app/mod.rs
+  h_e33e178e7fff6d 5-6,8
+cli/src/app/overrides.rs
+  h_e33e178e7fff6d 1-356
+cli/src/cli.rs
+  h_e33e178e7fff6d 22-23,41-59
+cli/src/lib.rs
+  h_e33e178e7fff6d 15,18
+cli/src/main.rs
+  h_e33e178e7fff6d 33,55-63
+cli/src/sse_parser.rs
+  h_e33e178e7fff6d 1-295
+cli/src/tui/action.rs
+  h_e33e178e7fff6d 1-255
+cli/src/tui/app.rs
+  h_e33e178e7fff6d 1-3766
+cli/src/tui/diff.rs
+  h_e33e178e7fff6d 1-340
+cli/src/tui/json_view.rs
+  h_e33e178e7fff6d 1-485
+cli/src/tui/keybindings.rs
+  h_e33e178e7fff6d 1-470
+cli/src/tui/layout.rs
+  h_e33e178e7fff6d 1-173
+cli/src/tui/mod.rs
+  h_e33e178e7fff6d 1-202
+cli/src/tui/render.rs
+  h_e33e178e7fff6d 1-258
+cli/src/tui/terminal.rs
+  h_e33e178e7fff6d 1-177
+cli/src/tui/theme.rs
+  h_e33e178e7fff6d 1-399
+cli/src/tui/views/mod.rs
+  h_e33e178e7fff6d 1-48
+cli/src/tui/views/overlays.rs
+  h_e33e178e7fff6d 1-698
+cli/src/tui/views/projects.rs
+  h_e33e178e7fff6d 1-150
+cli/src/tui/views/response.rs
+  h_e33e178e7fff6d 1-988
+cli/src/tui/views/screens.rs
+  h_e33e178e7fff6d 1-471
+cli/src/tui/views/workspace.rs
+  h_e33e178e7fff6d 1-671
+cli/tests/tui_tests.rs
+  h_e33e178e7fff6d 1-900
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "343b7d87470be9e81c5aa04edac8767e65d93afc",
+  "prompts": {},
+  "humans": {
+    "h_e33e178e7fff6d": {
+      "author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
