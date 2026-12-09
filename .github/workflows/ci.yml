@@ -55,7 +55,10 @@ jobs:
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
+
+      - name: Check Formatting
+        run: cargo fmt --manifest-path cli/Cargo.toml -- --check
 
       - name: Run Clippy
         run: cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked -- -D warnings

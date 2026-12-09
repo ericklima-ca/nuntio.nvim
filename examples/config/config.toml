@@ -1,0 +1,40 @@
+# Example global Nuntio configuration
+# Place at: ~/.config/nuntio/config.toml (Linux/macOS) or %APPDATA%\nuntio\config.toml (Windows)
+
+[general]
+default_environment = "dev"
+# editor = "nvim" # Optional; defaults to $VISUAL -> $EDITOR -> platform fallback
+transport = "native" # "native" or "curl"
+
+[http]
+timeout = "60s"
+follow_redirects = false
+verify_tls = true
+
+[tui]
+theme = "default" # "default", "light", "terminal", "high-contrast", or custom theme name
+layout = "adaptive" # "adaptive", "wide", "medium", or "narrow"
+mouse = true
+restore_session = true
+vim_keybindings = true
+
+[history]
+enabled = true
+retention_days = 90
+max_entries = 10000
+max_storage = "512MB"
+max_payload_size = "1MB"
+# Privacy-first defaults: metadata only. Opt in explicitly if you want headers/bodies persisted.
+store_request_body = false
+store_response_body = false
+store_headers = false
+redact_sensitive = true
+
+[streaming]
+max_capture_size = "4MB"
+follow_tail = true
+max_events = 2000
+
+[security]
+confirm_production = true
+confirm_destructive_requests = true

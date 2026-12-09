@@ -1,0 +1,12 @@
+# Example custom TUI keybindings
+# Place at: ~/.config/nuntio/keybindings.toml
+
+[bindings]
+execute_request = "r"
+cancel_execution = "c"
+open_environments = "E"
+open_projects = "p"
+open_history = "H"
+open_filter = "f"
+fuzzy_find = "Ctrl-p"
+command_palette = ":"

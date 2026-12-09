@@ -9,12 +9,19 @@ pub mod exit_code {
     pub const TRANSPORT_FAILURE: u8 = 3;
     pub const HTTP_STATUS_ERROR: u8 = 4;
     pub const OUTPUT_FAILED: u8 = 5;
+    pub const ASSERTION_FAILED: u8 = 6;
     pub const CANCELLED: u8 = 130;
 }
 
 #[derive(Debug)]
 pub enum NuntioError {
     InvalidArgument(String),
+    Config {
+        path: Option<PathBuf>,
+        message: String,
+    },
+    Persistence(String),
+    Tui(String),
     Io {
         path: PathBuf,
         message: String,
@@ -45,12 +52,20 @@ pub enum NuntioError {
     Output(String),
     Cancelled,
     HttpStatus(u16),
+    AssertionFailed {
+        passed: usize,
+        failed: usize,
+        total: usize,
+    },
 }
 
 impl NuntioError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::InvalidArgument(_)
+            | Self::Config { .. }
+            | Self::Persistence(_)
+            | Self::Tui(_)
             | Self::Io { .. }
             | Self::EnvParse { .. }
             | Self::Selection { .. }
@@ -62,6 +77,7 @@ impl NuntioError {
                 _ => exit_code::TRANSPORT_FAILURE,
             },
             Self::HttpStatus(_) => exit_code::HTTP_STATUS_ERROR,
+            Self::AssertionFailed { .. } => exit_code::ASSERTION_FAILED,
             Self::Output(_) => exit_code::OUTPUT_FAILED,
             Self::Cancelled => exit_code::CANCELLED,
         }
@@ -72,6 +88,12 @@ impl fmt::Display for NuntioError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidArgument(msg) => write!(f, "{msg}"),
+            Self::Config { path, message } => match path {
+                Some(p) => write!(f, "{}: {message}", p.display()),
+                None => write!(f, "configuration error: {message}"),
+            },
+            Self::Persistence(msg) => write!(f, "persistence error: {msg}"),
+            Self::Tui(msg) => write!(f, "{msg}"),
             Self::Io { path, message } => write!(f, "{}: {message}", path.display()),
             Self::EnvParse {
                 path,
@@ -113,6 +135,16 @@ impl fmt::Display for NuntioError {
             Self::Cancelled => write!(f, "request cancelled"),
             Self::HttpStatus(status) => {
                 write!(f, "HTTP request failed with status {status}")
+            }
+            Self::AssertionFailed {
+                passed,
+                failed,
+                total,
+            } => {
+                write!(
+                    f,
+                    "{failed} of {total} assertion(s) failed ({passed} passed)"
+                )
             }
         }
     }

@@ -1,0 +1,20 @@
+[project]
+name = "Nuntio Examples"
+description = "Representative local workspace demonstrating .http requests, environments, and SSE streaming"
+
+[workspace]
+include = ["**/*.http", "**/*.rest"]
+exclude = ["config/**"]
+
+[http]
+timeout = "30s"
+
+[environments.dev]
+description = "Local development and httpbin sandbox"
+
+[environments.staging]
+description = "Staging environment"
+
+[environments.prod]
+protected = true
+description = "Protected production environment (requires explicit confirmation)"

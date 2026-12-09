@@ -103,9 +103,7 @@ fn json_header_value_to_string(
         _ => Err(NuntioError::EnvParse {
             path: path.to_path_buf(),
             line: None,
-            message: format!(
-                "default header '{header_name}' must be a string, number, or boolean"
-            ),
+            message: format!("default header '{header_name}' must be a string, number, or boolean"),
         }),
     }
 }

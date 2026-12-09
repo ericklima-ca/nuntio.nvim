@@ -2,10 +2,10 @@
   <img src="assets/logo.png" alt="nuntio.nvim logo" width="180" />
 </p>
 
-<h1 align="center">nuntio.nvim</h1>
+<h1 align="center">Nuntio</h1>
 
 <p align="center">
-  A fast, keyboard-first, pure Lua HTTP client for Neovim.
+  A local-first, file-first, keyboard-first API development environment for <code>.http</code> and <code>.rest</code> files — featuring a native <strong>Neovim plugin</strong> (<code>nuntio.nvim</code>), plus a standalone <strong>Terminal UI (TUI)</strong> and scriptable <strong>CLI</strong> <em>(Beta — in development)</em>.
 </p>
 
 <p align="center">
@@ -14,7 +14,16 @@
   <a href="https://neovim.io"><img src="https://img.shields.io/badge/Neovim-%E2%89%A5%200.10-green.svg" alt="Neovim >= 0.10" /></a>
 </p>
 
-Powered by native `curl`, `tree-sitter-http`, and Neovim's async system API.
+> **The HTTP file is the project. Nuntio is the application through which you interact with it.**
+> No proprietary collections, mandatory cloud accounts, or background daemons.
+
+---
+
+## Three Complementary Interfaces
+
+- **Nuntio TUI (`nuntio tui`)** *(Beta — in development)*: Standalone Ratatui terminal application with registered projects, gitignore-aware workspace discovery, environment provenance inspection, temporary request overrides, in-TUI syntax-highlighted body editor, file picker, live `jq` filtering with key completion, JSON tree & table views, response diffs, live SSE event viewer, cookie jar inspector, embedded load benchmarking, OpenAPI explorer, and SQLite execution history.
+- **Nuntio CLI (`nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history`)** *(Beta — in development)*: Fast, reproducible terminal execution for scripting and CI with native Reqwest/Tokio HTTP/1.1 & HTTP/2, live SSE JSONL streaming, and `--transport curl` compatibility.
+- **Neovim Plugin (`nuntio.nvim`)**: Pure Lua editor-native experience powered by `curl` (default) or optional `transport = "native"`, with in-process LSP, `# @assert`, request chaining, OpenAPI integration, and `:Nuntio load`.
 
 ---
 
@@ -42,7 +51,7 @@ Powered by native `curl`, `tree-sitter-http`, and Neovim's async system API.
 - **Multi-Scope Fuzzy Request Picker (`:Nuntio find`)**: Search requests across the current buffer or workspace (`**/*.http`) via Telescope, Snacks.picker, FZF-Lua, `vim.ui.select`, or the built-in dual-pane floating picker.
 - **Request Chaining & Multi-Tier Environments**: Automatic prerequisite resolution (`{{auth.response.body.$.token}}`, `# @env-json-key`) and directory-hierarchy merging of `http-client.env.json`, `http-client.private.env.json`, `.env*`, and OS variables.
 - **cURL Interoperability**: Bidirectional `:Nuntio curl` and `:Nuntio from_curl`.
-- **Optional Standalone CLI & Native Transport (`cli/`)**: Run `.http` / `.rest` files directly from your shell or CI with `nuntio list` / `nuntio run` (native Reqwest/Tokio client, JSON and live SSE JSONL output, `--transport curl` compatibility), and optionally use it as Neovim's HTTP transport via `transport = "native"`.
+- **Standalone TUI, CLI & Native Transport (`cli/`)** *(Beta — in development)*: Cross-platform Rust binary (Linux, macOS, Windows; build from source for now) offering `nuntio tui` (interactive API client), `nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history`, embedded SQLite history with privacy-first defaults, and `nuntio transport --stdio` for Neovim's optional `transport = "native"` backend.
 
 ---
 
@@ -597,34 +606,151 @@ GET {{baseUrl}}/products/{{data.sku}}?store={{data.store}}&i={{$iteration}}
 
 ---
 
-## Standalone CLI (`nuntio`) & Native Transport
+## Standalone TUI & CLI (`nuntio`) — Beta (In Development)
 
-The repository includes an optional standalone Rust CLI under [cli/](cli/) that executes the same `.http` and `.rest` files and environment hierarchy from your terminal or CI, and can also power Neovim's `transport = "native"` backend.
+> [!NOTE]
+> The standalone TUI and CLI are currently in **Beta (active development)**. Core workflows are functional, while UI polish, keybindings, and CLI ergonomics continue to evolve. Prebuilt binaries are not published or hosted yet — build locally from source with Rust/Cargo.
 
-### Build / Install
+The repository includes a standalone Rust binary under [cli/](cli/) tested across **Linux, macOS, and Windows**. It consumes the exact same `.http` / `.rest` files and environment hierarchy as `nuntio.nvim`, and also powers Neovim's optional `transport = "native"` backend.
+
+### Build from Source
 
 ```bash
-# Install `nuntio` to ~/.cargo/bin
+# Install `nuntio` locally to ~/.cargo/bin
 cargo install --path cli
 
-# Or build a release binary at cli/target/release/nuntio
+# Or build locally at cli/target/release/nuntio
 cargo build --manifest-path cli/Cargo.toml --release --locked
 ```
 
-### Usage
+### Launching the Standalone TUI
+
+```bash
+# Launch TUI (restores last safe session if enabled, otherwise opens Project Selector)
+nuntio tui
+
+# Open a directory or single .http/.rest file directly
+nuntio tui ./examples/
+nuntio tui ./examples/demo.http
+nuntio tui ./examples/ --env staging
+
+# Open a registered project by alias
+nuntio tui --project catalog
+```
+
+Execution in the TUI is strictly explicit: browsing requests, switching environments, inspecting history, or restoring a saved session **never** sends HTTP requests.
+
+### TUI Keyboard Navigation
+
+Defaults match Vim-friendly and arrow-key navigation (customizable in `~/.config/nuntio/keybindings.toml`; see [examples/config/keybindings.toml](examples/config/keybindings.toml)):
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` / `↑` / `↓` | Move selection or scroll vertically |
+| `h` / `l` / `←` / `→` | Switch inspector tabs or collapse/expand tree nodes |
+| `Tab` / `Shift-Tab` / `1`–`3` | Switch focused panel (Workspace, Request, Response) |
+| `Enter` | Open/inspect selection, toggle tree node, or edit temporary override |
+| `/` | Contextual search (Projects, Workspace, Response, History, SSE Events) |
+| `Ctrl-p` | Fuzzy-find any request in the workspace |
+| `:` | Open searchable command palette |
+| `r` | Execute selected request explicitly (prompts on chained dependencies, `# @prompt`/`# @secret`, protected environments, or destructive ops) |
+| `c` | Cancel active execution or SSE stream |
+| `A` | Open Active Requests / Streams drawer (`Enter` inspect, `c` cancel selected, `C` cancel all active) |
+| `e` | Open request source at exact line in external editor (`config.general.editor` → `$VISUAL` → `$EDITOR`) |
+| `Ctrl-e` | Open **in-TUI syntax-highlighted multi-line Body Editor** (`Ctrl-s` apply temp override, `Ctrl-f` format JSON, `Ctrl-o` pick file, `Ctrl-z`/`y` undo/redo, `F2`/`Alt-s` cycle syntax; never modifies `.http` files) |
+| `Ctrl-o` / `f` (Body tab) | Open **ergonomic File Upload & Include Picker** (folder browser + `Tab` workspace fuzzy search, file size & MIME auto-detection, relative path formatting; swaps/adds multipart fields or `<`/`<@` includes as temp overrides) |
+| `N` | New in-memory **`[Scratchpad]`** request (Quick Builder or `Ctrl-t` **Paste cURL** import; `d` in Workspace tree removes scratchpad item) |
+| `J` | Open **Cookie Jar Inspector** (`v` reveal/mask values, `/` filter, `d` delete, `D` clear jar, `r` reload) |
+| `L` (or `r` on `# @load`/`# @scenario`) | Launch **embedded Load Benchmark TUI** (`# @load` / `# @data` / `# @scenario` / `# @load-mix`): edit temporary options in the Request **`Load`** tab (`Enter`/`u`), confirm, and inspect live progress, throughput, latency/TTFB percentiles, histogram, `Scenarios` & `Errors` tabs right in the Response panel (`c` cancel, `y` copy, `x` export JSON) |
+| `O` | Open **OpenAPI / Swagger Explorer** (auto-discovers `openapi.yaml`/`.json` or `[openapi] spec` in `nuntio.toml`; `Enter` generates `[Scratchpad]` request with example JSON body, `Ctrl-y` copies `.http` snippet) |
+| `z` / `[` `]` / `{` `}` | Zoom/maximize focused panel (`z`/`Esc` restore) / resize sidebar width / adjust Request–Response split (mouse drag-resize, hover-scroll, and clickable tabs/rows also supported) |
+| `C` | Copy selected request as a POSIX-quoted `curl` command (secrets redacted by default unless `v` revealed) |
+| `E` | Open Environment Manager & variable provenance inspector (`v` temporary secret reveal, `a`/`d`/`X` session overrides; includes `# @env-json-key`/`# @env-header-key` exported vars) |
+| `p` | Open Project Selector (`a` register, `d` remove without deleting files, `.` open CWD; switches use cancellable async workspace indexing) |
+| `H` | Open paginated persistent SQLite Execution History (`Enter` inspect read-only, `D` diff) |
+| `S` | Open Settings & configuration provenance (`T` cycle theme live, `t` switch HTTP transport `Native ↔ Curl` explicitly) |
+| `f` / `X` | Open **inline live `jq>` filter bar** pinned above the response (live debounced filtering, `Tab` JSON key autocomplete, `↑`/`↓` saved & recent filters, `PgUp`/`PgDn` scroll response while typing, `Ctrl-s` save, `Enter` keep, `Esc` cancel) / clear filter |
+| `P` / `t` / `b` / `w` | Toggle pretty JSON vs raw / interactive lazy JSON Tree (`Y` copy JSONPath) / JSON Table view (for arrays of objects) / line wrap |
+| `F` / `Space` | Toggle SSE follow-tail (or favorites filter in Workspace) / toggle selected Param or Header enabled/disabled temporarily (or pause SSE display while keeping stream open) |
+| `y` / `x` / `*` / `R` | Contextual copy / export raw bytes / toggle favorite / async refresh workspace from disk |
+| `a` / `u` / `U` | Add temporary override / reset tab override / reset all temporary overrides |
+| `?` / `Esc` / `q` | Contextual help / close overlay or view / quit (prompts if requests are active) |
+
+Request Inspector tabs: `Params | Headers | Body | Variables | Preview | Source` (`Body` provides structured multipart upload rows, file-include preview, and syntax-highlighted payloads; `Preview` renders non-mutating `<dynamic: $uuid>` / `<chain: ...>` placeholders and masked headers; `Source` renders syntax-highlighted `.http`/`.rest` source; external edits auto-reload automatically without sending requests).
+Response Inspector tabs: `Body | Headers | Stats | Tests | History | Events` (`Tests` displays `# @assert` pass/fail badges persisted in SQLite v2).
+
+### Application Management Commands
+
+Management commands never execute HTTP requests:
+
+```bash
+# Registered projects (stored in projects.toml with stable UUIDs; removing never deletes files)
+nuntio project list [--json]
+nuntio project add catalog ~/projects/catalog-api [--name "Catalog API"] [--env dev]
+nuntio project show catalog [--json]
+nuntio project rename catalog --to cat --name "Catalog Service"
+nuntio project set-path cat ~/moved/catalog-api
+nuntio project remove cat
+
+# Configuration inspection, validation, and editing
+nuntio config path
+nuntio config show [--project catalog] [--json]
+nuntio config check [--project catalog]
+nuntio config edit
+
+# Persistent SQLite execution history (privacy-first metadata by default)
+nuntio history list [--project catalog] [--env dev] [--method GET] [--status 200] [--search text] [--json]
+nuntio history show <execution-id-or-prefix> [--json]
+nuntio history prune [--days 90] [--max-entries 10000] [--json]
+nuntio history clear [--project catalog] --yes
+
+# Load / benchmark testing (`# @load`, `# @data`, `# @scenario`, `# @load-mix`)
+nuntio load examples/demo.http 20 --requests 50 --concurrency 5 [--duration 10s] [--output text|json]
+nuntio load examples/demo.http shopper --output json
+
+# OpenAPI 3.x / Swagger 2.0 inspection and `.http` request scaffolding (zero HTTP traffic)
+nuntio openapi list [openapi.yaml] [--json]
+nuntio openapi generate [openapi.yaml] [--filter pets] [--base-var]
+```
+
+### Application Directories & Configuration
+
+Nuntio respects XDG conventions on Linux and macOS (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`), `APPDATA`/`LOCALAPPDATA` on Windows, and explicit `NUNTIO_{CONFIG,DATA,STATE,CACHE}_DIR` overrides for isolated runs and tests. Directories are created lazily.
+
+- **Global config**: `~/.config/nuntio/config.toml` — see [examples/config/config.toml](examples/config/config.toml)
+- **Project registry**: `~/.config/nuntio/projects.toml`
+- **Global env groups** (explicit project opt-in only): `~/.config/nuntio/environments.toml` — see [examples/config/environments.toml](examples/config/environments.toml)
+- **Custom keybindings & themes**: `~/.config/nuntio/keybindings.toml`, `~/.config/nuntio/themes/<name>.toml` — see [examples/config/themes/custom.toml](examples/config/themes/custom.toml) (built-in themes: `default`, `light`, `terminal`, `high-contrast`)
+- **Portable project config**: `<project-root>/nuntio.toml` — see [examples/nuntio.toml](examples/nuntio.toml)
+- **History database & opted-in payload captures**: `~/.local/share/nuntio/history.db`, `~/.local/share/nuntio/responses/`
+- **Safe session state** (no secrets, no active tasks): `~/.local/state/nuntio/session.json`
+
+**Configuration precedence** (highest to lowest): `CLI arguments > Session overrides > Registered-project prefs > Project nuntio.toml > Global config.toml > Built-in defaults`.
+
+**Security & privacy guarantees**:
+- Global history stores **metadata only** by default (`store_request_body = false`, `store_response_body = false`, `store_headers = false`, `redact_sensitive = true`). Opted-in headers and all URLs are sanitized before persistence, and the UI distinguishes `Payload available`, `Payload truncated`, `Payload not retained`, `Payload removed by retention policy`, and `Payload unavailable`.
+- Untrusted `nuntio.toml` project configs **cannot** enable payload persistence, weaken redaction, disable TLS verification (`verify_tls` remains `true`), disable production confirmations, or configure external editor commands.
+- All untrusted response/header/filename text is sanitized against terminal escape-sequence injection (CSI/OSC/C0/C1/bidi) before rendering, while exact original bytes are preserved for explicit export (`x`) and `jq` filtering (`f`).
+
+### CLI Execution Usage (`nuntio list` / `nuntio run`)
 
 ```bash
 # List runnable requests with 1-based index, line number, method, and name/heading
 nuntio list examples/demo.http
 
-# Run a single-request file directly
+# Run a single-request file directly (or open an interactive TTY picker on multi-request files)
 nuntio run requests.http
+nuntio run examples/demo.http
 
 # Select by positional name/heading, 1-based index, `#N`, or `<file>:<line>`
 nuntio run examples/demo.http create_session
 nuntio run examples/demo.http 4
 nuntio run examples/demo.http '#4'
 nuntio run examples/demo.http:64
+
+# Run chained requests (auto-resolves transitive prerequisites) & supply prompt/secret vars in CI
+nuntio run examples/demo.http chained_request --output json
+nuntio run examples/demo.http 18 --var userName=alice --var userPass=secret
 
 # Explicit selector flags for scripts/CI (--name, --index, --line are mutually exclusive)
 nuntio run examples/demo.http --name create_session --env dev \
@@ -639,17 +765,47 @@ nuntio run examples/demo.http 19 --transport curl --output json
 
 | Flag (`nuntio run`) | Default | Description |
 | --- | --- | --- |
-| `<file> [target]` | — | `.http`/`.rest` file (or `<file>:<line>`) and optional positional name, heading, `N`, or `#N`. |
+| `<file> [target]` | — | `.http`/`.rest` file (or `<file>:<line>`) and optional positional name, heading, `N`, or `#N`. Omit on a multi-request file in an interactive terminal to open a filterable TTY picker on stderr (stdout stays clean for piping); non-TTY still exits `2`. |
 | `--name <name>` | — | Exact, case-sensitive `# @name` or unique `### Heading` alias. |
 | `--index <N>` | — | 1-based runnable request index (as shown by `nuntio list`). |
 | `--line <N>` | — | 1-based line number inside the request block (equivalent to `<file>:<line>`). |
-| `--env <profile>` | `dev` | Environment profile discovered starting from the request file's directory. |
-| `--output body\|json\|jsonl` | `body` | Raw response bytes (no trailing newline), version 1 JSON object, or version 1 JSON Lines stream. |
-| `--transport native\|curl` | `native` | Native Reqwest client (`native`) or external `curl` compatibility mode (`curl`). |
-| `--timeout <duration>` | `60s` | Total request deadline (`500ms`, `10s`, `2m`, `1h`). Default deadline covers SSE establishment only; explicit `--timeout` bounds the full stream. |
+| `--env <profile>` | config / `dev` | Environment profile discovered starting from the request file's directory. |
+| `--output body\|json\|jsonl` | `body` | Raw response bytes (no trailing newline), version 1 JSON object (with optional `"assertions"` summary), or version 1 JSON Lines stream. |
+| `--transport native\|curl` | config / `native` | Native Reqwest client (`native`) or external `curl` compatibility mode (`curl`). |
+| `--timeout <duration>` | config / `60s` | Total request deadline (`500ms`, `10s`, `2m`, `1h`). Default deadline covers SSE establishment only; explicit `--timeout` bounds the full stream. |
+| `--var KEY=VALUE` | — | Repeatable variable override / non-interactive value for `# @prompt` and `# @secret`. |
+| `--no-deps` | off | Refuse to auto-execute chained prerequisites (exits `2` before sending). |
 | `--fail-on-http-error` | off | Exit `4` on HTTP 4xx/5xx after writing the response to stdout. |
+| `--no-history` | off | Skip writing execution metadata to SQLite history for this run. |
 
-**Exit codes**: `0` completed (including 4xx/5xx unless `--fail-on-http-error`), `2` invalid arguments / unreadable inputs / selection error / unresolved variable / unsupported feature (zero outbound requests), `3` transport/TLS/timeout/incomplete transfer, `4` HTTP 4xx/5xx with `--fail-on-http-error`, `5` output write error, `130` cancelled (`Ctrl-C` / `SIGTERM`).
+**Exit codes**: `0` completed (including 4xx/5xx unless `--fail-on-http-error`), `2` invalid arguments / unreadable inputs / config error / selection error / unresolved variable / dependency cycle or ambiguity / unsupported feature / non-TTY `tui` (zero outbound requests), `3` transport/TLS/timeout/incomplete transfer, `4` HTTP 4xx/5xx with `--fail-on-http-error` (or failed chained prerequisite), `5` output write error, `6` `# @assert` failure (response output is still written first), `130` cancelled (`Ctrl-C` / `SIGTERM`).
+
+### Standalone Engine vs Neovim Capabilities
+
+Unsupported directives remain discoverable and inspectable in the TUI with exact `file:line` diagnostics and are blocked before opening any network connection — never silently stripped:
+
+| Capability | `nuntio.nvim` (`curl`) | `nuntio.nvim` (`native`) | Standalone CLI / TUI (`native`) | Standalone CLI / TUI (`--transport curl`) |
+| --- | --- | --- | --- | --- |
+| `.http`/`.rest` parsing, `### Shared`, `.env*`, `http-client*.env.json`, dynamic `$vars` | Yes | Yes | Yes | Yes |
+| `# @assert` assertions (`status`, `header`, JSONPath `body`, `duration`, `### Shared`) | Yes | Yes | Yes (exit `6` in CLI, `Tests` tab in TUI) | Yes |
+| Request chaining (`{{req.response...}}`, `{{req.request...}}`) & `# @env-json-key` / `# @env-header-key` | Yes | Yes | Yes (auto-ordered in CLI; explicit confirm in TUI) | Yes |
+| Body file includes (`<` / `<@`), response exports (`>>` / `>>!`), simplified `multipart/form-data`, `# @prompt` / `# @secret`, `# @jq` | Yes | Yes | Yes | Yes |
+| Live SSE streaming & cancellation | Yes | Yes | Yes (incl. structured SSE viewer) | Yes |
+| `# @cookie-jar` / `# @no-cookie-jar` persistent Netscape cookie jar | Yes | Yes | Yes (incl. TUI Cookie Inspector `J`) | Yes |
+| `# @curl-*`, HTTP/3 | Yes | Rejected pre-send | Rejected pre-send | Yes (reserved output flags blocked) |
+| Load testing (`# @load`, `# @data`, `# @scenario`, `# @steps`, `# @think`, `# @load-mix`) | Yes | Yes (Lua-side) | Yes (`nuntio load` & TUI `L` live metrics) | Yes |
+| OpenAPI 3.x / Swagger 2.0 browsing & `.http` generation | Yes (LSP + picker) | Yes (LSP + picker) | Yes (`nuntio openapi` & TUI `O` Explorer) | Yes |
+
+### Architecture Decision Records
+
+Key design decisions for the standalone application are documented under [docs/adr/](docs/adr/):
+
+- [ADR 0001 — Configuration and State Ownership](docs/adr/0001-configuration-and-state-ownership.md)
+- [ADR 0002 — Persistent History Schema and Privacy Defaults](docs/adr/0002-persistent-history-schema-and-privacy.md)
+- [ADR 0003 — Project and Request Identity](docs/adr/0003-project-and-request-identity.md)
+- [ADR 0004 — TUI Event Model and Terminal Lifecycle](docs/adr/0004-tui-event-and-terminal-lifecycle.md)
+- [ADR 0005 — Execution Lifecycle and Concurrency](docs/adr/0005-execution-lifecycle-and-concurrency.md)
+- [ADR 0006 — Environment Scope, Provenance, and Protection](docs/adr/0006-environment-scope-and-protection.md)
 
 ### Choosing `curl` vs `native` in Neovim
 
@@ -672,7 +828,8 @@ Run `:checkhealth nuntio` to inspect the active transport and available binaries
 Run the automated test suites locally:
 
 ```bash
-# Rust CLI lints, unit/integration tests, and release build
+# Rust CLI & TUI formatting, lints, unit/integration tests, and release build
+cargo fmt --manifest-path cli/Cargo.toml -- --check
 cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --manifest-path cli/Cargo.toml --locked
 cargo build --manifest-path cli/Cargo.toml --release --locked

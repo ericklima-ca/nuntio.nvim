@@ -495,7 +495,10 @@ impl CurlResponseStream {
                     self.total_ms = Some(elapsed_ms(self.started_at).max(self.head.headers_ms));
                     return Err(TransportError::new(
                         TransportErrorKind::IncompleteTransfer,
-                        format!("failed reading response body for {}: {e}", self.redacted_url),
+                        format!(
+                            "failed reading response body for {}: {e}",
+                            self.redacted_url
+                        ),
                     ));
                 }
             }
@@ -670,9 +673,7 @@ fn parse_raw_headers_bytes(raw: &[u8]) -> Option<ParsedHeadersDump> {
     let mut current: Vec<&[u8]> = Vec::new();
 
     for line_with_cr in raw.split(|&b| b == b'\n') {
-        let line = line_with_cr
-            .strip_suffix(b"\r")
-            .unwrap_or(line_with_cr);
+        let line = line_with_cr.strip_suffix(b"\r").unwrap_or(line_with_cr);
         if line.is_empty() {
             if !current.is_empty() {
                 blocks.push((std::mem::take(&mut current), true));

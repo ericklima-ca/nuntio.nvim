@@ -125,9 +125,15 @@ GET https://example.com/five
     let idx = RequestIndex::build(&doc);
 
     // Same block having identical heading and explicit name is unique, not ambiguous.
-    assert!(matches!(idx.resolve("ExactName"), NameResolution::Resolved(_)));
+    assert!(matches!(
+        idx.resolve("ExactName"),
+        NameResolution::Resolved(_)
+    ));
     // Exact case-sensitive match.
-    assert!(matches!(idx.resolve("exactname"), NameResolution::Undefined));
+    assert!(matches!(
+        idx.resolve("exactname"),
+        NameResolution::Undefined
+    ));
     // Shared block is excluded.
     assert!(matches!(idx.resolve("Shared"), NameResolution::Undefined));
 
@@ -175,15 +181,23 @@ GET https://example.com/five
         "### First\n# @name 2\nGET https://example.com/named-two\n\n### Second\nGET https://example.com/second-req\n",
     );
     assert_eq!(
-        select_request(&numeric_doc, &RequestSelector::Positional("2".into()), &path)
-            .unwrap()
-            .url,
+        select_request(
+            &numeric_doc,
+            &RequestSelector::Positional("2".into()),
+            &path
+        )
+        .unwrap()
+        .url,
         "https://example.com/named-two"
     );
     assert_eq!(
-        select_request(&numeric_doc, &RequestSelector::Positional("#2".into()), &path)
-            .unwrap()
-            .url,
+        select_request(
+            &numeric_doc,
+            &RequestSelector::Positional("#2".into()),
+            &path
+        )
+        .unwrap()
+        .url,
         "https://example.com/second-req"
     );
     assert_eq!(
@@ -230,7 +244,11 @@ fn env_layering_and_outer_to_inner_precedence() {
     fs::write(sub.join(".env.dev"), "DOT_ORDER=2_env_dev\n").unwrap();
     fs::write(sub.join(".env.local"), "DOT_ORDER=3_env_local\n").unwrap();
     fs::write(sub.join(".env.dev.local"), "DOT_ORDER=4_env_dev_local\n").unwrap();
-    fs::write(sub.join(".env.private"), "DOT_ORDER=5_env_private\nPRIVATE_DOT=ok\n").unwrap();
+    fs::write(
+        sub.join(".env.private"),
+        "DOT_ORDER=5_env_private\nPRIVATE_DOT=ok\n",
+    )
+    .unwrap();
 
     // Inner dir JSON files (all 3 in exact precedence order)
     fs::write(
@@ -322,7 +340,8 @@ X-{{HDR_KEY}}: val-{{ENV_NUM}}
     let mut env = ResolvedEnv::default();
     env.vars
         .insert("db".into(), serde_json::json!({ "user": "alice" }));
-    env.vars.insert("HDR_KEY".into(), serde_json::json!("Custom"));
+    env.vars
+        .insert("HDR_KEY".into(), serde_json::json!("Custom"));
     env.vars.insert("ENV_NUM".into(), serde_json::json!(42));
     env.vars.insert("FLAG".into(), serde_json::json!(true));
     env.default_headers.push(nuntio::env::EnvHeader {
@@ -380,20 +399,19 @@ fn infers_form_urlencoded_and_respects_explicit_content_type() {
 fn rejects_unsupported_features_and_unresolved_vars_without_leaking_secrets() {
     let path = PathBuf::from("unsupported.http");
     let mut env = ResolvedEnv::default();
-    env.vars
-        .insert("SUPER_SECRET".into(), serde_json::json!("sk_live_never_echo"));
+    env.vars.insert(
+        "SUPER_SECRET".into(),
+        serde_json::json!("sk_live_never_echo"),
+    );
 
     let cases: &[(&str, &str)] = &[
-        (
-            "GET https://example.com/{{missing_var}}",
-            "missing_var",
-        ),
+        ("GET https://example.com/{{missing_var}}", "missing_var"),
         (
             "GET https://example.com/{{auth.response.body.$.token}}",
             "auth.response.body.$.token",
         ),
         (
-            "# @assert status == 200\nGET https://example.com/ok",
+            "# @assert unknown_target == 200\nGET https://example.com/ok",
             "# @assert",
         ),
         (
@@ -404,34 +422,13 @@ fn rejects_unsupported_features_and_unresolved_vars_without_leaking_secrets() {
             "# @secret pass Enter password\nGET https://example.com/ok",
             "# @secret",
         ),
+        ("# @curl-insecure\nGET https://example.com/ok", "--insecure"),
+        ("# @load 10\nGET https://example.com/ok", "# @load"),
         (
-            "# @curl-insecure\nGET https://example.com/ok",
-            "--insecure",
+            "# @future-unsupported 1\nGET https://example.com/ok",
+            "# @future-unsupported",
         ),
-        (
-            "# @env-json-key tok = $.token\nGET https://example.com/ok",
-            "# @env-json-key",
-        ),
-        (
-            "# @jq .items\nGET https://example.com/ok",
-            "# @jq",
-        ),
-        (
-            "POST https://example.com/upload\n\n< ./payload.json",
-            "<",
-        ),
-        (
-            "GET https://example.com/robots.txt\n>>! ./out.txt",
-            ">>!",
-        ),
-        (
-            "POST https://example.com/upload\nContent-Type: multipart/form-data\n\ntitle = Hello\nfile = < ./a.pdf",
-            "multipart/form-data",
-        ),
-        (
-            "GET https://example.com/h3 HTTP/3",
-            "HTTP/3",
-        ),
+        ("GET https://example.com/h3 HTTP/3", "HTTP/3"),
     ];
 
     for (content, expected_substr) in cases {
@@ -468,7 +465,10 @@ fn rejects_unsupported_features_and_unresolved_vars_without_leaking_secrets() {
     let doc_hdr = parse_document(bad_hdr);
     let err_hdr = resolve_request(&doc_hdr, &doc_hdr.blocks[0], &env, &path).unwrap_err();
     let msg_hdr = err_hdr.to_string();
-    assert!(!msg_hdr.contains("sk_live_never_echo"), "leaked secret: {msg_hdr}");
+    assert!(
+        !msg_hdr.contains("sk_live_never_echo"),
+        "leaked secret: {msg_hdr}"
+    );
     assert!(msg_hdr.contains("Authorization"), "msg: {msg_hdr}");
 }
 
@@ -482,8 +482,12 @@ fn runs_supported_request_from_repo_demo_fixture_while_rejecting_unsupported_one
 
     // demo.http has many requests including unsupported features; `create_session` is fully supported.
     let env = resolve_env(&examples_dir, "dev", Some(&BTreeMap::new())).unwrap();
-    let block =
-        select_request(&doc, &RequestSelector::Name("create_session".into()), &demo_path).unwrap();
+    let block = select_request(
+        &doc,
+        &RequestSelector::Name("create_session".into()),
+        &demo_path,
+    )
+    .unwrap();
     let resolved = resolve_request(&doc, block, &env, &demo_path).unwrap();
     assert_eq!(resolved.method, "POST");
     assert_eq!(resolved.url, "https://httpbin.org/post");
@@ -500,7 +504,8 @@ fn runs_supported_request_from_repo_demo_fixture_while_rejecting_unsupported_one
     assert!(body_json["uuid"].as_str().unwrap().len() == 36);
     assert!(body_json["random_id"].as_u64().unwrap() >= 1000);
 
-    // Selecting chained_request from the same file fails cleanly before sending.
+    // Selecting chained_request without an executed ChainStore fails cleanly before sending
+    // indicating the missing prerequisite request.
     let chained = select_request(
         &doc,
         &RequestSelector::Name("chained_request".into()),
@@ -508,7 +513,7 @@ fn runs_supported_request_from_repo_demo_fixture_while_rejecting_unsupported_one
     )
     .unwrap();
     let err = resolve_request(&doc, chained, &env, &demo_path).unwrap_err();
-    assert!(matches!(err, NuntioError::UnsupportedFeature { .. }));
+    assert!(matches!(err, NuntioError::Resolution { .. }));
     assert!(err.to_string().contains("create_session.response"));
 }
 
