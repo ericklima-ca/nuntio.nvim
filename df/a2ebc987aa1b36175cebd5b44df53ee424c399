@@ -1,0 +1,23 @@
+README.md
+  s_1ac330f27ebaf1::t_54660cf21795d0 8,24-25,54,609-612,616,619,622
+cli/src/cli.rs
+  s_1ac330f27ebaf1::t_6b367f220c7d9f 13,22
+cli/src/tui/render.rs
+  s_1ac330f27ebaf1::t_06ac34f128730e 131-137
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "dfa2ebc987aa1b36175cebd5b44df53ee424c399",
+  "prompts": {},
+  "sessions": {
+    "s_1ac330f27ebaf1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "dc01b988-eb48-491a-a235-7768386736fc",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "ericklima-ca <ericklima.ca@yahoo.com>"
+    }
+  }
+}
