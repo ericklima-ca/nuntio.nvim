@@ -688,75 +688,6 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
 
-        Overlay::LoadRunner { latest, scroll, .. } => {
-            let modal = centered_rect(88, 82, area);
-            frame.render_widget(Clear, modal);
-            let state_badge = match latest.state {
-                crate::load::LoadRunState::Running => "RUNNING",
-                crate::load::LoadRunState::Done if latest.report.failed == 0 => "DONE · PASS",
-                crate::load::LoadRunState::Done => "DONE · FAILURES",
-                crate::load::LoadRunState::Cancelled => "CANCELLED",
-            };
-            let title = format!(
-                "LOAD BENCHMARK · {state_badge} · {}",
-                sanitize_terminal_inline(&latest.title)
-            );
-            let block = panel_block(title, true, theme);
-            let inner = block.inner(modal);
-            frame.render_widget(block, modal);
-
-            let split = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
-                .split(inner);
-
-            let report_text = crate::load::format_load_report(latest);
-            let lines: Vec<Line<'_>> = report_text
-                .lines()
-                .skip(*scroll)
-                .map(|l| {
-                    let style = if l.contains("✔") || l.starts_with("  Throughput") {
-                        Style::default()
-                            .fg(theme.success)
-                            .add_modifier(Modifier::BOLD)
-                    } else if l.contains("✘")
-                        || l.contains("Failed Assertions")
-                        || l.contains("Transport Errors")
-                    {
-                        Style::default()
-                            .fg(theme.error)
-                            .add_modifier(Modifier::BOLD)
-                    } else if l.contains("… running") {
-                        Style::default()
-                            .fg(theme.streaming)
-                            .add_modifier(Modifier::BOLD)
-                    } else if l.contains('█') {
-                        Style::default().fg(theme.accent)
-                    } else if l.starts_with("  Latency")
-                        || l.starts_with("  Histogram")
-                        || l.starts_with("  Scenario")
-                        || l.starts_with("  Step ")
-                    {
-                        Style::default()
-                            .fg(theme.syntax_key)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.foreground)
-                    };
-                    Line::from(Span::styled(sanitize_terminal_inline(l), style))
-                })
-                .collect();
-            frame.render_widget(Paragraph::new(lines), split[0]);
-
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    " c Cancel · r Rerun · j/k Scroll · Esc/q Close",
-                    Style::default().fg(theme.muted),
-                ))),
-                split[1],
-            );
-        }
-
         Overlay::OpenApiExplorer {
             spec,
             query,
@@ -1347,7 +1278,9 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                 OverrideEditTarget::Header { .. } => "TEMPORARY HEADER OVERRIDE",
                 OverrideEditTarget::Body => "TEMPORARY BODY OVERRIDE",
                 OverrideEditTarget::SessionVar { .. } => "TEMPORARY SESSION VARIABLE",
+                OverrideEditTarget::LoadOption(_) => "TEMPORARY LOAD TEST OPTION",
             };
+            let is_load_opt = matches!(target, OverrideEditTarget::LoadOption(_));
             let modal = fixed_modal_rect(70, 10, area);
             frame.render_widget(Clear, modal);
             let block = panel_block(title, true, theme);
@@ -1355,7 +1288,17 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
             frame.render_widget(block, modal);
 
             let mut lines = Vec::new();
-            if *target != OverrideEditTarget::Body {
+            if is_load_opt {
+                lines.push(Line::from(vec![
+                    Span::styled("  Option: ", Style::default().fg(theme.syntax_key)),
+                    Span::styled(
+                        sanitize_terminal_inline(key),
+                        Style::default()
+                            .fg(theme.foreground)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            } else if *target != OverrideEditTarget::Body {
                 lines.push(Line::from(vec![
                     Span::styled(
                         if !*editing_value {
@@ -1399,7 +1342,11 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                 Style::default().fg(theme.warning),
             )));
             lines.push(Line::from(Span::styled(
-                "  Tab switch field   Enter apply   Esc cancel",
+                if is_load_opt {
+                    "  e.g. 50 · 10s · 500ms   Empty = use # @load/default   Enter apply   Esc cancel"
+                } else {
+                    "  Tab switch field   Enter apply   Esc cancel"
+                },
                 Style::default().fg(theme.muted),
             )));
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);

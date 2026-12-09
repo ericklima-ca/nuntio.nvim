@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use crate::app::config::WorkspaceDiscoveryConfig;
 use crate::app::execution::PreparedExecution;
 use crate::cookies::CookieJar;
-use crate::load::{LoadProgressUpdate, PreparedLoadTest};
+use crate::load::PreparedLoadTest;
 use crate::openapi::OpenApiSpec;
 use crate::resolver::PromptSpec;
 use crate::transport::TransportMode;
@@ -50,6 +50,7 @@ impl Panel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestTab {
+    Load,
     Params,
     Headers,
     Body,
@@ -68,8 +69,21 @@ impl RequestTab {
         Self::Source,
     ];
 
+    pub const LOAD_HTTP: [Self; 7] = [
+        Self::Load,
+        Self::Params,
+        Self::Headers,
+        Self::Body,
+        Self::Variables,
+        Self::Preview,
+        Self::Source,
+    ];
+
+    pub const LOAD_PLAN: [Self; 3] = [Self::Load, Self::Variables, Self::Source];
+
     pub fn title(self) -> &'static str {
         match self {
+            Self::Load => "Load",
             Self::Params => "Params",
             Self::Headers => "Headers",
             Self::Body => "Body",
@@ -81,6 +95,7 @@ impl RequestTab {
 
     pub fn from_name(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
+            "load" => Some(Self::Load),
             "params" => Some(Self::Params),
             "headers" => Some(Self::Headers),
             "body" => Some(Self::Body),
@@ -91,14 +106,80 @@ impl RequestTab {
         }
     }
 
-    pub fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
+    pub fn next_in(self, tabs: &[Self]) -> Self {
+        let idx = tabs.iter().position(|t| *t == self).unwrap_or(0);
+        tabs[(idx + 1) % tabs.len()]
     }
 
-    pub fn prev(self) -> Self {
-        let idx = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
-        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+    pub fn prev_in(self, tabs: &[Self]) -> Self {
+        let idx = tabs.iter().position(|t| *t == self).unwrap_or(0);
+        tabs[(idx + tabs.len() - 1) % tabs.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadResponseTab {
+    Summary,
+    Scenarios,
+    Errors,
+}
+
+impl LoadResponseTab {
+    pub const BASE: [Self; 2] = [Self::Summary, Self::Errors];
+    pub const WITH_SCENARIOS: [Self; 3] = [Self::Summary, Self::Scenarios, Self::Errors];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Summary => "Summary",
+            Self::Scenarios => "Scenarios",
+            Self::Errors => "Errors",
+        }
+    }
+
+    pub fn next(self, has_scenarios: bool) -> Self {
+        let tabs: &[Self] = if has_scenarios {
+            &Self::WITH_SCENARIOS
+        } else {
+            &Self::BASE
+        };
+        let idx = tabs.iter().position(|t| *t == self).unwrap_or(0);
+        tabs[(idx + 1) % tabs.len()]
+    }
+
+    pub fn prev(self, has_scenarios: bool) -> Self {
+        let tabs: &[Self] = if has_scenarios {
+            &Self::WITH_SCENARIOS
+        } else {
+            &Self::BASE
+        };
+        let idx = tabs.iter().position(|t| *t == self).unwrap_or(0);
+        tabs[(idx + tabs.len() - 1) % tabs.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadOptionField {
+    Requests,
+    Concurrency,
+    Duration,
+    Timeout,
+}
+
+impl LoadOptionField {
+    pub const ALL: [Self; 4] = [
+        Self::Requests,
+        Self::Concurrency,
+        Self::Duration,
+        Self::Timeout,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Requests => "Iterations",
+            Self::Concurrency => "Concurrency",
+            Self::Duration => "Duration",
+            Self::Timeout => "Timeout",
+        }
     }
 }
 
@@ -188,6 +269,7 @@ pub enum OverrideEditTarget {
     Header { original_name: Option<String> },
     Body,
     SessionVar { original_key: Option<String> },
+    LoadOption(LoadOptionField),
 }
 
 /// Interactive contextual overlays (confirmations, forms, command palette, fuzzy finder, diff, help).
@@ -240,6 +322,7 @@ pub enum Overlay {
         filtering: bool,
     },
     ConfirmLoadTest {
+        request_id: String,
         title: String,
         plan_summary: String,
         data_summary: Option<String>,
@@ -247,12 +330,6 @@ pub enum Overlay {
         /// Conservative default: `false` -> Cancel focused!
         execute_focused: bool,
         prepared: Box<PreparedLoadTest>,
-    },
-    LoadRunner {
-        run_id: u64,
-        latest: Box<LoadProgressUpdate>,
-        scroll: usize,
-        last_prepared: Box<PreparedLoadTest>,
     },
     OpenApiExplorer {
         spec: Box<OpenApiSpec>,

@@ -6,7 +6,7 @@ use ratatui::widgets::{Paragraph, Tabs};
 
 use crate::app::sanitize::sanitize_terminal_inline;
 use crate::transport::TransportMode;
-use crate::tui::action::{Panel, ResponseTab, Screen};
+use crate::tui::action::{Panel, RequestTab, ResponseTab, Screen};
 use crate::tui::app::TuiApp;
 use crate::tui::layout::LayoutMode;
 use crate::tui::views::overlays::render_overlay;
@@ -223,8 +223,14 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Panel::Workspace => {
                     "r Run  e Edit  / Find  Ctrl-P Fuzzy  * Fav  F Favs  R Refresh  E Env  H Hist  ? Help  q Quit"
                 }
+                Panel::Request if app.effective_request_tab() == RequestTab::Load => {
+                    "h/l Tab  j/k Select  Enter Edit option  u Reset  U Reset all  r/L Run load test  ? Help"
+                }
                 Panel::Request => {
                     "h/l Tab  Space Toggle  Enter Edit  a Add  C cURL  Ctrl-E Body  u/U Reset  r Run  v Reveal  ? Help"
+                }
+                Panel::Response if app.is_showing_load_response() => {
+                    "h/l Tab  j/k Scroll  r Run/Rerun  c Cancel  y Copy report  x Export JSON  ? Help"
                 }
                 Panel::Response => match app.response_tab {
                     ResponseTab::Events => {

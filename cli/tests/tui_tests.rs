@@ -14,7 +14,9 @@ use nuntio::app::paths::AppPaths;
 use nuntio::error::exit_code;
 use nuntio::executor::Executor;
 use nuntio::native::NativeTransport;
-use nuntio::tui::action::{Effect, Overlay, Panel, RequestTab, ResponseTab, Screen};
+use nuntio::tui::action::{
+    Effect, LoadResponseTab, Overlay, OverrideEditTarget, Panel, RequestTab, ResponseTab, Screen,
+};
 use nuntio::tui::app::{InspectedResponse, TuiApp, TuiLaunchOptions};
 use nuntio::tui::render::render_app;
 use ratatui::Terminal;
@@ -1655,12 +1657,53 @@ GET http://{addr}/bench?sku={{{{data.sku}}}}&vu={{{{$vu}}}}
     app.handle_key(key(KeyCode::Char('d')));
     app.handle_key(key(KeyCode::Esc));
 
-    // 6. TUI Load Runner (`L`) -> ConfirmLoadTest defaults to Cancel -> confirm -> executes live load benchmark!
+    // 6. Embedded load benchmark: Load tab (editable temp options) -> Preview sample iteration
+    //    (no UNSUPPORTED error) -> confirm (Cancel default) -> live metrics inside the Response panel.
     app.handle_key(ctrl('p'));
     for ch in "Load Endpoint".chars() {
         app.handle_key(key(KeyCode::Char(ch)));
     }
     app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.effective_request_tab(), RequestTab::Load);
+    app.focused_panel = Panel::Request;
+    let load_tab_screen = render_to_string(&app, 140, 40);
+    assert!(load_tab_screen.contains("Load Test"), "{load_tab_screen}");
+    assert!(load_tab_screen.contains("[# @load]"));
+    assert!(load_tab_screen.contains("items.csv"));
+    assert!(load_tab_screen.contains("LOAD BENCHMARK"));
+    assert!(load_tab_screen.contains("READY"));
+
+    // Edit iterations temporarily (6 -> 4) via Enter on the first option row.
+    app.handle_key(key(KeyCode::Enter));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::OverrideEditor {
+            target: OverrideEditTarget::LoadOption(_),
+            ..
+        })
+    ));
+    app.handle_key(key(KeyCode::Backspace));
+    app.handle_key(key(KeyCode::Char('4')));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.selected_load_override().requests, Some(4));
+    let overridden = render_to_string(&app, 140, 40);
+    assert!(overridden.contains("[override]"));
+    assert_eq!(fs::read_to_string(&http_path).unwrap(), initial_source);
+
+    // Preview tab resolves a sample iteration instead of rejecting `# @load`.
+    app.request_tab = RequestTab::Preview;
+    let preview_screen = render_to_string(&app, 140, 40);
+    assert!(
+        !preview_screen.contains("unsupported feature"),
+        "{preview_screen}"
+    );
+    assert!(
+        preview_screen.contains("/bench?sku=A-1"),
+        "{preview_screen}"
+    );
+    assert!(preview_screen.contains("LOAD"));
+    app.request_tab = RequestTab::Load;
+
     app.handle_key(key(KeyCode::Char('L')));
     assert!(matches!(
         app.overlay,
@@ -1671,6 +1714,10 @@ GET http://{addr}/bench?sku={{{{data.sku}}}}&vu={{{{$vu}}}}
     ));
     app.handle_key(key(KeyCode::Right));
     let load_effects = app.handle_key(key(KeyCode::Enter));
+    assert!(
+        app.overlay.is_none(),
+        "load runner must not cover the screen"
+    );
     let (run_id, prep_load, load_cancel) = load_effects
         .into_iter()
         .find_map(|e| match e {
@@ -1682,17 +1729,39 @@ GET http://{addr}/bench?sku={{{{data.sku}}}}&vu={{{{$vu}}}}
             _ => None,
         })
         .expect("expected StartLoadTest effect");
+    assert_eq!(prep_load.options.requests, Some(4));
+    let running_screen = render_to_string(&app, 140, 40);
+    assert!(running_screen.contains("RUNNING"));
     let exec = std::sync::Arc::new(nuntio::executor::Executor::with_transport(
         nuntio::native::NativeTransport::without_proxy().unwrap(),
     ));
     let final_load = nuntio::load::run_load_test(*prep_load, exec, load_cancel, None).await;
-    assert_eq!(final_load.report.total, 6);
-    assert_eq!(final_load.report.succeeded, 6);
+    assert_eq!(final_load.report.total, 4);
+    assert_eq!(final_load.report.succeeded, 4);
     app.apply_load_progress(run_id, final_load);
-    let load_screen = render_to_string(&app, 120, 34);
-    assert!(load_screen.contains("DONE · PASS"));
+    assert!(app.active_load_cancel.is_none());
+    let load_screen = render_to_string(&app, 140, 40);
+    assert!(load_screen.contains("DONE · PASS"), "{load_screen}");
     assert!(load_screen.contains("Throughput"));
-    app.handle_key(key(KeyCode::Esc));
+    assert!(load_screen.contains("Histogram"));
+    // Request inspector stays visible next to the results.
+    assert!(load_screen.contains("Load Test"));
+    // Export the load report as JSON from the Response panel.
+    app.focused_panel = Panel::Response;
+    app.handle_key(key(KeyCode::Char('l')));
+    assert_eq!(app.load_response_tab, LoadResponseTab::Errors);
+    let export_target = ws.path().join("bench-load.json");
+    app.handle_key(key(KeyCode::Char('x')));
+    if let Some(Overlay::ExportResponse { path, .. }) = &mut app.overlay {
+        *path = export_target.display().to_string();
+    } else {
+        panic!("expected export overlay");
+    }
+    app.handle_key(key(KeyCode::Enter));
+    let exported = fs::read_to_string(&export_target).unwrap();
+    assert!(exported.contains("\"succeeded\": 4"), "{exported}");
+    fs::remove_file(&export_target).unwrap();
+    app.focused_panel = Panel::Workspace;
 
     // 7. OpenAPI Explorer (`O`) -> generates in-memory `[Scratchpad]` request without touching disk!
     app.handle_key(key(KeyCode::Char('O')));
@@ -1896,4 +1965,135 @@ Accept: text/html
     let after_curl = render_to_string(&app, 120, 34);
     assert!(after_curl.contains("Curl"));
     assert!(!after_curl.contains("! UNSUPPORTED"));
+}
+
+#[tokio::test]
+async fn tui_load_scenario_plan_embedded_dashboard_and_no_preview_error() {
+    let (addr, _hits) = spawn_test_server(|mut stream| async move {
+        let raw = read_http_request(&mut stream).await;
+        let first_line = raw.lines().next().unwrap_or("");
+        let resp = if first_line.starts_with("POST /login") {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"user\":\"shopper-token\"}"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+        };
+        let _ = stream.write_all(resp.as_bytes()).await;
+    })
+    .await;
+
+    let app_home = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let http_path = ws.path().join("scenarios.http");
+    fs::write(
+        &http_path,
+        format!(
+            r#"### 1. Login Step
+# @name demo_login
+POST http://{addr}/login
+Content-Type: application/json
+
+{{ "user": "shopper-{{{{$vu}}}}-{{{{$iteration}}}}" }}
+
+### 2. Profile Step
+# @name demo_profile
+# @assert status == 200
+GET http://{addr}/profile/{{{{demo_login.response.body.$.user}}}}
+
+### 3. Load Scenario: shopper
+# @scenario shopper weight=1
+# @steps demo_login -> demo_profile
+# @think 1..5ms
+# @load iterations=4 concurrency=2
+"#
+        ),
+    )
+    .unwrap();
+
+    let (mut app, _history) = build_test_app(
+        &app_home,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        None,
+    );
+
+    // Start on Preview tab on a normal request, then select the pure `# @scenario` plan block.
+    app.request_tab = RequestTab::Preview;
+    app.handle_key(ctrl('p'));
+    for ch in "Load Scenario".chars() {
+        app.handle_key(key(KeyCode::Char(ch)));
+    }
+    app.handle_key(key(KeyCode::Enter));
+
+    // Must switch to Load tab cleanly with LOAD summary badge and ZERO unsupported errors!
+    assert_eq!(app.effective_request_tab(), RequestTab::Load);
+    assert_eq!(app.request_tabs_for_selected(), &RequestTab::LOAD_PLAN);
+    let plan_screen = render_to_string(&app, 140, 40);
+    assert!(
+        !plan_screen.contains("unsupported feature"),
+        "{plan_screen}"
+    );
+    assert!(
+        !plan_screen.contains("GET  (scenarios.http"),
+        "{plan_screen}"
+    );
+    assert!(
+        plan_screen.contains("LOAD 3. Load Scenario: shopper"),
+        "{plan_screen}"
+    );
+    assert!(plan_screen.contains("Scenario plan"), "{plan_screen}");
+    assert!(plan_screen.contains("shopper"), "{plan_screen}");
+    assert!(
+        plan_screen.contains("demo_login → demo_profile"),
+        "{plan_screen}"
+    );
+    assert!(
+        plan_screen.contains("LOAD BENCHMARK · READY"),
+        "{plan_screen}"
+    );
+
+    // Press `r` directly on the plan block -> ConfirmLoadTest (Cancel default) -> confirm -> runs embedded!
+    app.handle_key(key(KeyCode::Char('r')));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ConfirmLoadTest {
+            execute_focused: false,
+            ..
+        })
+    ));
+    app.handle_key(key(KeyCode::Right));
+    let effects = app.handle_key(key(KeyCode::Enter));
+    assert!(app.overlay.is_none());
+    let (run_id, prep, cancel) = effects
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartLoadTest {
+                run_id,
+                prepared,
+                cancel,
+            } => Some((run_id, prepared, cancel)),
+            _ => None,
+        })
+        .expect("expected StartLoadTest effect");
+
+    let exec = Arc::new(Executor::with_transport(
+        NativeTransport::without_proxy().unwrap(),
+    ));
+    let final_update = nuntio::load::run_load_test(*prep, exec, cancel, None).await;
+    assert_eq!(final_update.report.succeeded, 8); // 4 iterations × 2 steps
+    app.apply_load_progress(run_id, final_update);
+
+    let done_screen = render_to_string(&app, 140, 40);
+    assert!(done_screen.contains("DONE · PASS"), "{done_screen}");
+    assert!(done_screen.contains("Scenarios"), "{done_screen}");
+
+    // Switch to Scenarios breakdown tab inside the embedded Response panel.
+    app.focused_panel = Panel::Response;
+    app.handle_key(key(KeyCode::Char('l')));
+    assert_eq!(app.load_response_tab, LoadResponseTab::Scenarios);
+    let sc_screen = render_to_string(&app, 140, 40);
+    assert!(sc_screen.contains("shopper"), "{sc_screen}");
+    assert!(sc_screen.contains("demo_login"), "{sc_screen}");
+    assert!(sc_screen.contains("demo_profile"), "{sc_screen}");
 }

@@ -6,8 +6,9 @@ use ratatui::widgets::{List, ListItem, Paragraph, Tabs, Wrap};
 
 use crate::app::sanitize::sanitize_terminal_inline;
 use crate::app::workspace::RequestValidationState;
+use crate::load::{LoadTarget, directive_load_overrides, format_duration_short};
 use crate::redact::{is_sensitive_name, redact_header_value};
-use crate::tui::action::{InputPurpose, Panel, RequestTab};
+use crate::tui::action::{InputPurpose, LoadOptionField, Panel, RequestTab};
 use crate::tui::app::{TreeRow, TuiApp};
 use crate::tui::file_picker::{
     MultipartFieldKind, detect_standalone_body_include, guess_mime_type,
@@ -175,7 +176,9 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                         .request_latest_exec
                         .get(stable_id)
                         .and_then(|eid| app.executions.get(eid))
-                        .is_some_and(|e| e.phase.is_active());
+                        .is_some_and(|e| e.phase.is_active())
+                        || (app.active_load_cancel.is_some()
+                            && app.active_load_request_id.as_deref() == Some(stable_id));
                     let validation = app
                         .workspace
                         .as_ref()
@@ -249,14 +252,17 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     let theme = &app.theme;
     let focused = app.focused_panel == Panel::Request;
 
+    let load_ov_count = app.selected_load_override_count();
     let mut title = match app.selected_override() {
         Some(ov) if !ov.is_empty() => {
+            let total = ov.override_count() + load_ov_count;
             if app.selected_override_is_stale() {
-                format!("REQUEST [{} OVERRIDE(S) · STALE]", ov.override_count())
+                format!("REQUEST [{total} OVERRIDE(S) · STALE]")
             } else {
-                format!("REQUEST [{} TEMP OVERRIDE(S)]", ov.override_count())
+                format!("REQUEST [{total} TEMP OVERRIDE(S)]")
             }
         }
+        _ if load_ov_count > 0 => format!("REQUEST [{load_ov_count} TEMP OVERRIDE(S)]"),
         _ => "REQUEST".to_string(),
     };
     if app.zoomed_panel == Some(Panel::Request) {
@@ -289,15 +295,24 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
         .split(inner);
 
     // Request summary line: METHOD URL (template) + source loc
+    let (summary_method, summary_method_color, summary_target) = if req.block.is_plan {
+        ("LOAD".to_string(), theme.streaming, req.label.clone())
+    } else {
+        (
+            eff_block.method.clone(),
+            theme.method_color(&eff_block.method),
+            eff_block.url.clone(),
+        )
+    };
     let summary_line = Line::from(vec![
         Span::styled(
-            format!(" {} ", eff_block.method),
+            format!(" {summary_method} "),
             Style::default()
-                .fg(theme.method_color(&eff_block.method))
+                .fg(summary_method_color)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            sanitize_terminal_inline(&eff_block.url),
+            sanitize_terminal_inline(&summary_target),
             Style::default()
                 .fg(theme.foreground)
                 .add_modifier(Modifier::BOLD),
@@ -314,13 +329,21 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     frame.render_widget(Paragraph::new(summary_line), layout[0]);
 
     // Tabs row
-    let tab_titles: Vec<Line<'_>> = RequestTab::ALL
+    let tabs_slice = app.request_tabs_for_selected();
+    let active_tab = app.effective_request_tab();
+    let tab_titles: Vec<Line<'_>> = tabs_slice
         .iter()
-        .map(|t| Line::from(t.title()))
+        .map(|t| {
+            if *t == RequestTab::Load && app.selected_load_override_count() > 0 {
+                Line::from("Load*")
+            } else {
+                Line::from(t.title())
+            }
+        })
         .collect();
-    let selected_tab_idx = RequestTab::ALL
+    let selected_tab_idx = tabs_slice
         .iter()
-        .position(|t| *t == app.request_tab)
+        .position(|t| *t == active_tab)
         .unwrap_or(0);
     let tabs = Tabs::new(tab_titles)
         .select(selected_tab_idx)
@@ -404,7 +427,8 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
         _ => content_area,
     };
 
-    match app.request_tab {
+    match active_tab {
+        RequestTab::Load => render_load_tab(frame, body_area, app, req),
         RequestTab::Params => render_params_tab(frame, body_area, app),
         RequestTab::Headers => render_headers_tab(frame, body_area, app),
         RequestTab::Body => render_body_tab(frame, body_area, app, doc, &eff_block),
@@ -412,6 +436,287 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
         RequestTab::Preview => render_preview_tab(frame, body_area, app),
         RequestTab::Source => render_source_tab(frame, body_area, app, doc, req),
     }
+}
+
+fn render_load_tab(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    app: &TuiApp,
+    req: &crate::app::workspace::WorkspaceRequest,
+) {
+    let theme = &app.theme;
+    let focused = app.focused_panel == Panel::Request;
+    let overrides = app.selected_load_override();
+    let declared = directive_load_overrides(&req.block);
+    let preview = app.selected_load_plan_preview();
+    let prepared = preview.as_ref().and_then(|p| p.as_ref().ok());
+
+    let kind_label = if req.block.is_plan {
+        "Scenario plan"
+    } else {
+        "Single request"
+    };
+    let mut lines: Vec<Line<'_>> = vec![Line::from(vec![
+        Span::styled(
+            format!(" Load Test · {kind_label} "),
+            Style::default()
+                .fg(theme.streaming)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if overrides.is_empty() {
+                "· Enter edit · u reset · r/L run".to_string()
+            } else {
+                format!(
+                    "· {} temp override(s) · Enter edit · u reset · r/L run",
+                    overrides.count()
+                )
+            },
+            Style::default().fg(theme.muted),
+        ),
+    ])];
+
+    let selected = app
+        .req_row_selected
+        .min(LoadOptionField::ALL.len().saturating_sub(1));
+    for (i, field) in LoadOptionField::ALL.iter().enumerate() {
+        let (value, is_override, is_declared) = match field {
+            LoadOptionField::Requests => (
+                prepared
+                    .and_then(|p| p.options.requests)
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "— (until duration)".to_string()),
+                overrides.requests.is_some(),
+                declared.requests.is_some(),
+            ),
+            LoadOptionField::Concurrency => (
+                prepared
+                    .map(|p| format!("{} VU", p.options.concurrency))
+                    .unwrap_or_else(|| "—".to_string()),
+                overrides.concurrency.is_some(),
+                declared.concurrency.is_some(),
+            ),
+            LoadOptionField::Duration => (
+                prepared
+                    .and_then(|p| p.options.duration_ms)
+                    .map(format_duration_short)
+                    .unwrap_or_else(|| "—".to_string()),
+                overrides.duration_ms.is_some(),
+                declared.duration_ms.is_some(),
+            ),
+            LoadOptionField::Timeout => (
+                prepared
+                    .map(|p| format_duration_short(p.options.timeout_ms))
+                    .unwrap_or_else(|| "—".to_string()),
+                overrides.timeout_ms.is_some(),
+                declared.timeout_ms.is_some(),
+            ),
+        };
+        let is_sel = focused && i == selected;
+        let bg = if is_sel {
+            theme.selection_background
+        } else {
+            theme.background
+        };
+        let (origin, origin_color) = if is_override {
+            ("[override]", theme.warning)
+        } else if is_declared {
+            ("[# @load]", theme.accent)
+        } else {
+            ("[default]", theme.muted)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                if is_sel { "> " } else { "  " },
+                Style::default().fg(theme.accent).bg(bg),
+            ),
+            Span::styled(
+                format!("{:<13}", field.label()),
+                Style::default().fg(theme.syntax_key).bg(bg),
+            ),
+            Span::styled(
+                format!("{value:<20}"),
+                Style::default()
+                    .fg(if is_sel {
+                        theme.selection_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(origin, Style::default().fg(origin_color).bg(bg)),
+        ]));
+    }
+    lines.push(Line::from(""));
+
+    match &preview {
+        Some(Err(err)) => {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    " ! ",
+                    Style::default()
+                        .fg(theme.error)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    sanitize_terminal_inline(err),
+                    Style::default().fg(theme.error),
+                ),
+            ]));
+        }
+        Some(Ok(prep)) => {
+            match &prep.target {
+                LoadTarget::SingleRequest { .. } => {
+                    lines.push(Line::from(vec![
+                        Span::styled(" Target    ", Style::default().fg(theme.syntax_key)),
+                        Span::styled(
+                            format!("{} ", req.block.method),
+                            Style::default()
+                                .fg(theme.method_color(&req.block.method))
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            sanitize_terminal_inline(&req.block.url),
+                            Style::default().fg(theme.foreground),
+                        ),
+                    ]));
+                }
+                LoadTarget::ScenarioPlan {
+                    scenarios,
+                    total_weight,
+                    ..
+                } => {
+                    lines.push(Line::from(Span::styled(
+                        format!(" Scenarios ({})", scenarios.len()),
+                        Style::default()
+                            .fg(theme.syntax_key)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    for sc in scenarios {
+                        let pct = if *total_weight > 0 {
+                            sc.weight as f64 * 100.0 / *total_weight as f64
+                        } else {
+                            100.0
+                        };
+                        let mut spans = vec![
+                            Span::styled(
+                                format!("  ▸ {} ", sanitize_terminal_inline(&sc.name)),
+                                Style::default()
+                                    .fg(theme.foreground)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("weight {} ({pct:.0}%)", sc.weight),
+                                Style::default().fg(theme.muted),
+                            ),
+                        ];
+                        if let Some(think) = sc.think {
+                            spans.push(Span::styled(
+                                if think.min_ms == think.max_ms {
+                                    format!(" · think {}", format_duration_short(think.min_ms))
+                                } else {
+                                    format!(
+                                        " · think {}..{}",
+                                        format_duration_short(think.min_ms),
+                                        format_duration_short(think.max_ms)
+                                    )
+                                },
+                                Style::default().fg(theme.muted),
+                            ));
+                        }
+                        lines.push(Line::from(spans));
+                        let steps = sc
+                            .step_names
+                            .iter()
+                            .map(|n| sanitize_terminal_inline(n))
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        lines.push(Line::from(vec![
+                            Span::styled("    steps: ", Style::default().fg(theme.muted)),
+                            Span::styled(steps, Style::default().fg(theme.accent)),
+                        ]));
+                    }
+                }
+            }
+            if let Some(feeder) = &prep.data_feeder {
+                lines.push(Line::from(vec![
+                    Span::styled(" Data      ", Style::default().fg(theme.syntax_key)),
+                    Span::styled(
+                        sanitize_terminal_inline(&feeder.summary()),
+                        Style::default().fg(theme.syntax_string),
+                    ),
+                ]));
+                let cols = feeder.columns();
+                if !cols.is_empty() {
+                    lines.push(Line::from(vec![
+                        Span::styled("   vars    ", Style::default().fg(theme.muted)),
+                        Span::styled(
+                            sanitize_terminal_inline(
+                                &cols
+                                    .iter()
+                                    .map(|c| format!("{{{{data.{c}}}}}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                            ),
+                            Style::default().fg(theme.accent),
+                        ),
+                    ]));
+                }
+                if let Some(row) = feeder.first_row() {
+                    let sample = row
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(Line::from(vec![
+                        Span::styled("   row #1  ", Style::default().fg(theme.muted)),
+                        Span::styled(
+                            sanitize_terminal_inline(&sample),
+                            Style::default().fg(theme.foreground),
+                        ),
+                    ]));
+                }
+            }
+            let assert_count = req.block.metadata.get("assert").map_or(0, Vec::len);
+            if assert_count > 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(" Checks    ", Style::default().fg(theme.syntax_key)),
+                    Span::styled(
+                        format!("{assert_count} # @assert per iteration"),
+                        Style::default().fg(theme.foreground),
+                    ),
+                ]));
+            }
+            lines.push(Line::from(vec![
+                Span::styled(" Env       ", Style::default().fg(theme.syntax_key)),
+                Span::styled(
+                    format!(
+                        "{} · {} transport",
+                        sanitize_terminal_inline(&app.active_env),
+                        match app.effective_config.transport.value {
+                            crate::transport::TransportMode::Native => "Native",
+                            crate::transport::TransportMode::Curl => "Curl",
+                        }
+                    ),
+                    Style::default().fg(theme.foreground),
+                ),
+            ]));
+        }
+        None => {}
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " Overrides are temporary (in-memory only). Starting a run always asks for confirmation.",
+        Style::default().fg(theme.muted),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((app.req_preview_scroll.min(u16::MAX as usize) as u16, 0))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -623,6 +928,25 @@ fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ),
     ]));
 
+    if let Some(banner) = &preview.load_banner {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " LOAD ",
+                Style::default()
+                    .fg(theme.selection_foreground)
+                    .bg(theme.streaming)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {}", sanitize_terminal_inline(banner)),
+                Style::default().fg(theme.streaming),
+            ),
+        ]));
+        lines.push(Line::from(Span::styled(
+            " Sample iteration #1 shown ({{data.*}} = first data row, {{$vu}}/{{$iteration}} vary per iteration)",
+            Style::default().fg(theme.muted),
+        )));
+    }
     if let Some(err) = &preview.error {
         lines.push(Line::from(vec![
             Span::styled(

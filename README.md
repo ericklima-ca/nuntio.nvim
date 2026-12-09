@@ -658,7 +658,7 @@ Defaults match Vim-friendly and arrow-key navigation (customizable in `~/.config
 | `Ctrl-o` / `f` (Body tab) | Open **ergonomic File Upload & Include Picker** (folder browser + `Tab` workspace fuzzy search, file size & MIME auto-detection, relative path formatting; swaps/adds multipart fields or `<`/`<@` includes as temp overrides) |
 | `N` | New in-memory **`[Scratchpad]`** request (Quick Builder or `Ctrl-t` **Paste cURL** import; `d` in Workspace tree removes scratchpad item) |
 | `J` | Open **Cookie Jar Inspector** (`v` reveal/mask values, `/` filter, `d` delete, `D` clear jar, `r` reload) |
-| `L` | Launch **Load Test Benchmark** (`# @load` / `# @data` / `# @scenario` / `# @load-mix`) with confirmation modal & live latency/percentile/histogram metrics |
+| `L` (or `r` on `# @load`/`# @scenario`) | Launch **embedded Load Benchmark TUI** (`# @load` / `# @data` / `# @scenario` / `# @load-mix`): edit temporary options in the Request **`Load`** tab (`Enter`/`u`), confirm, and inspect live progress, throughput, latency/TTFB percentiles, histogram, `Scenarios` & `Errors` tabs right in the Response panel (`c` cancel, `y` copy, `x` export JSON) |
 | `O` | Open **OpenAPI / Swagger Explorer** (auto-discovers `openapi.yaml`/`.json` or `[openapi] spec` in `nuntio.toml`; `Enter` generates `[Scratchpad]` request with example JSON body, `Ctrl-y` copies `.http` snippet) |
 | `z` / `[` `]` / `{` `}` | Zoom/maximize focused panel (`z`/`Esc` restore) / resize sidebar width / adjust Request–Response split (mouse drag-resize, hover-scroll, and clickable tabs/rows also supported) |
 | `C` | Copy selected request as a POSIX-quoted `curl` command (secrets redacted by default unless `v` revealed) |

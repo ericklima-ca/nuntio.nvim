@@ -14,6 +14,10 @@ use crate::tui::live_jq::LiveJqStatus;
 use crate::tui::views::{format_bytes, format_duration_clock, panel_block};
 
 pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    if app.is_showing_load_response() {
+        crate::tui::views::load::render_load_benchmark_panel(frame, area, app);
+        return;
+    }
     let theme = &app.theme;
     let focused = app.focused_panel == Panel::Response;
 
@@ -77,7 +81,7 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
                 false,
             )
         }
-        None => ("RESPONSE".to_string(), false),
+        Some(InspectedResponse::LoadBenchmark(_)) | None => ("RESPONSE".to_string(), false),
     };
 
     if app.zoomed_panel == Some(Panel::Response) {
@@ -951,7 +955,7 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 ),
             ]
         }
-        None => {
+        Some(InspectedResponse::LoadBenchmark(_)) | None => {
             frame.render_widget(
                 Paragraph::new("No execution statistics to display.")
                     .style(Style::default().fg(theme.muted)),

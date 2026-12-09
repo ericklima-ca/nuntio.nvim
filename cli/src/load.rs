@@ -145,6 +145,17 @@ impl DataFeeder {
         self.rows.is_empty()
     }
 
+    pub fn first_row(&self) -> Option<&BTreeMap<String, String>> {
+        self.rows.first()
+    }
+
+    pub fn columns(&self) -> Vec<String> {
+        self.rows
+            .first()
+            .map(|r| r.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn summary(&self) -> String {
         format!(
             "{} ({}, {} rows)",
@@ -447,12 +458,65 @@ pub fn parse_load_tokens(tokens: &[&str], out: &mut LoadOptionsOverride) -> Resu
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadOptionsOverride {
     pub requests: Option<usize>,
     pub concurrency: Option<usize>,
     pub duration_ms: Option<u64>,
     pub timeout_ms: Option<u64>,
+}
+
+impl LoadOptionsOverride {
+    pub fn is_empty(&self) -> bool {
+        self.requests.is_none()
+            && self.concurrency.is_none()
+            && self.duration_ms.is_none()
+            && self.timeout_ms.is_none()
+    }
+
+    pub fn count(&self) -> usize {
+        usize::from(self.requests.is_some())
+            + usize::from(self.concurrency.is_some())
+            + usize::from(self.duration_ms.is_some())
+            + usize::from(self.timeout_ms.is_some())
+    }
+}
+
+/// Returns true if a parsed block is configured as a load test or load plan
+/// (`# @load`, `# @data`, `# @scenario`, `# @steps`, `# @load-mix`).
+pub fn is_load_block(block: &RequestBlock) -> bool {
+    block.is_plan
+        || block.metadata.contains_key("load")
+        || block.metadata.contains_key("data")
+        || block.metadata.contains_key("scenario")
+        || block.metadata.contains_key("load-mix")
+}
+
+/// Best-effort parse of the `# @load` directive values declared on a block (ignoring invalid
+/// tokens), used by UIs to show where each effective load option comes from.
+pub fn directive_load_overrides(block: &RequestBlock) -> LoadOptionsOverride {
+    let mut out = LoadOptionsOverride::default();
+    if let Some(entries) = block.metadata.get("load") {
+        for entry in entries {
+            for tok in entry.value.split_whitespace() {
+                let _ = parse_load_tokens(&[tok], &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Format milliseconds into a compact human-readable duration (`500ms`, `10s`, `1.5s`, `2m`).
+pub fn format_duration_short(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms}ms")
+    } else if ms.is_multiple_of(60_000) {
+        format!("{}m", ms / 60_000)
+    } else if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
 }
 
 /// Collect and merge `# @load` directives from a block with explicit CLI/UI overrides.

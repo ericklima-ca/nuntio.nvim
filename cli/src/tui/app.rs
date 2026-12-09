@@ -40,8 +40,9 @@ use crate::chain::{ChainStore, resolve_dependency_order};
 use crate::cookies::{CookieJar, default_cookie_jar_path};
 use crate::executor::CancelHandle;
 use crate::load::{
-    LoadOptionsOverride, LoadProgressUpdate, LoadReport, LoadRunState, PreparedLoadTest,
-    prepare_load_test,
+    LoadOptionsOverride, LoadProgressUpdate, LoadReport, LoadRunState, LoadTarget,
+    PreparedLoadTest, format_duration_short, format_load_report, is_load_block,
+    parse_load_duration_ms, prepare_load_test,
 };
 use crate::redact::{redact_header_value, redact_url};
 use crate::resolver::{
@@ -50,7 +51,8 @@ use crate::resolver::{
 };
 use crate::transport::TransportMode;
 use crate::tui::action::{
-    Effect, InputPurpose, Overlay, OverrideEditTarget, Panel, RequestTab, ResponseTab, Screen,
+    Effect, InputPurpose, LoadOptionField, LoadResponseTab, Overlay, OverrideEditTarget, Panel,
+    RequestTab, ResponseTab, Screen,
 };
 use crate::tui::body_editor::{BodyEditorOutcome, BodyEditorState};
 use crate::tui::diff::{ResponseDiffSnapshot, compute_response_diff};
@@ -93,6 +95,15 @@ pub enum TreeRow {
 pub enum InspectedResponse {
     Live(String),
     Historical(Box<ExecutionDetail>),
+    LoadBenchmark(String),
+}
+
+/// Latest load benchmark snapshot & prepared plan stored per request `stable_id`.
+#[derive(Debug, Clone)]
+pub struct LoadRunRecord {
+    pub run_id: u64,
+    pub latest: LoadProgressUpdate,
+    pub last_prepared: PreparedLoadTest,
 }
 
 /// Active jq filter result scoped to a specific execution.
@@ -325,6 +336,7 @@ pub struct ResolvedPreview {
     pub jq_filter: Option<String>,
     pub pending_prereqs: Vec<String>,
     pub prompt_vars: Vec<PromptSpec>,
+    pub load_banner: Option<String>,
     pub error: Option<String>,
 }
 
@@ -484,9 +496,14 @@ pub struct TuiApp {
     pub active_drag: Option<MouseDragKind>,
     pub last_layout: Option<WorkspaceLayout>,
 
-    // Active load test tracking
+    // Embedded load test state (per-request runs + temporary in-memory overrides)
     pub load_run_id: u64,
     pub active_load_cancel: Option<CancelHandle>,
+    pub active_load_request_id: Option<String>,
+    pub load_runs: BTreeMap<String, LoadRunRecord>,
+    pub load_overrides: BTreeMap<String, LoadOptionsOverride>,
+    pub load_response_tab: LoadResponseTab,
+    pub load_resp_scroll: usize,
 
     // Transient status notification
     pub status_message: Option<(String, bool)>,
@@ -647,6 +664,11 @@ impl TuiApp {
             last_layout: None,
             load_run_id: 0,
             active_load_cancel: None,
+            active_load_request_id: None,
+            load_runs: BTreeMap::new(),
+            load_overrides: BTreeMap::new(),
+            load_response_tab: LoadResponseTab::Summary,
+            load_resp_scroll: 0,
             status_message: None,
             should_quit: false,
         };
@@ -684,6 +706,7 @@ impl TuiApp {
             .values()
             .filter(|e| e.phase.is_active())
             .count()
+            + usize::from(self.active_load_cancel.is_some())
     }
 
     pub fn open_registered_project(
@@ -1321,6 +1344,9 @@ impl TuiApp {
     }
 
     pub fn select_request_by_id(&mut self, stable_id: &str) {
+        let prev_was_load = self
+            .selected_request()
+            .is_some_and(|(_, r)| is_load_block(&r.block));
         self.selected_request_id = Some(stable_id.to_string());
         if let Some(pos) = self
             .tree_rows
@@ -1335,13 +1361,140 @@ impl TuiApp {
         self.req_source_scroll = 0;
         self.req_reveal_secrets = false;
 
-        // If this request already has a session execution, focus it in the response inspector
-        // unless the user is explicitly looking at a historical diff/record.
+        // Normalize RequestTab for the selected block (plan blocks don't have Params/Headers/Body/Preview;
+        // regular requests don't show the Load tab unless they carry load directives).
+        if let Some((_, req)) = self.selected_request() {
+            let tabs = if req.block.is_plan {
+                &RequestTab::LOAD_PLAN[..]
+            } else if is_load_block(&req.block) {
+                &RequestTab::LOAD_HTTP[..]
+            } else {
+                &RequestTab::ALL[..]
+            };
+            if !tabs.contains(&self.request_tab) || (!prev_was_load && tabs[0] == RequestTab::Load)
+            {
+                self.request_tab = tabs[0];
+            }
+        }
+
+        let curr_is_load = self
+            .selected_request()
+            .is_some_and(|(_, r)| is_load_block(&r.block));
+
+        // If this request already has a session execution or load run, focus it in the response inspector.
         if let Some(exec_id) = self.request_latest_exec.get(stable_id).cloned() {
             self.inspect_live_execution(&exec_id);
+        } else if curr_is_load || self.load_runs.contains_key(stable_id) {
+            self.inspected_response = Some(InspectedResponse::LoadBenchmark(stable_id.to_string()));
+            self.load_resp_scroll = 0;
+            if self.load_response_tab == LoadResponseTab::Scenarios
+                && !self.current_load_has_scenarios()
+            {
+                self.load_response_tab = LoadResponseTab::Summary;
+            }
+        } else if let Some(InspectedResponse::LoadBenchmark(prev_id)) = &self.inspected_response
+            && !self.load_runs.contains_key(prev_id)
+        {
+            // Leaving an un-run load block for a regular HTTP request restores the standard HTTP panel.
+            self.inspected_response = None;
+            self.load_resp_scroll = 0;
         }
         self.refresh_environment_inspection();
         self.refresh_request_history();
+    }
+
+    pub fn request_tabs_for_selected(&self) -> &'static [RequestTab] {
+        match self.selected_request() {
+            Some((_, req)) if req.block.is_plan => &RequestTab::LOAD_PLAN,
+            Some((_, req)) if is_load_block(&req.block) => &RequestTab::LOAD_HTTP,
+            _ => &RequestTab::ALL,
+        }
+    }
+
+    pub fn effective_request_tab(&self) -> RequestTab {
+        let tabs = self.request_tabs_for_selected();
+        if tabs.contains(&self.request_tab) {
+            self.request_tab
+        } else {
+            tabs[0]
+        }
+    }
+
+    pub fn selected_load_override(&self) -> LoadOptionsOverride {
+        self.selected_request_id
+            .as_deref()
+            .and_then(|id| self.load_overrides.get(id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn selected_load_override_count(&self) -> usize {
+        self.selected_request_id
+            .as_deref()
+            .and_then(|id| self.load_overrides.get(id))
+            .map_or(0, LoadOptionsOverride::count)
+    }
+
+    /// Build a non-mutating preview of the selected block's load test plan (respecting temporary overrides).
+    pub fn selected_load_plan_preview(&self) -> Option<Result<PreparedLoadTest, String>> {
+        let (doc, req) = self.selected_request()?;
+        let target_block = if req.block.is_plan {
+            req.block.clone()
+        } else {
+            apply_overrides_to_block(&req.block, self.selected_override())
+        };
+        let target_idx = if req.block.is_plan {
+            None
+        } else {
+            Some(req.block_index)
+        };
+        let mut parsed_doc = doc.parsed.clone();
+        if let Some(idx) = target_idx
+            && let Some(slot) = parsed_doc.blocks.get_mut(idx)
+        {
+            *slot = target_block.clone();
+        }
+        let overrides = self.selected_load_override();
+        Some(
+            prepare_load_test(
+                &doc.abs_path,
+                parsed_doc,
+                self.inspected_env.to_core_env(),
+                &target_block,
+                target_idx,
+                &overrides,
+                self.effective_config.transport.value,
+                BTreeMap::new(),
+            )
+            .map_err(|e| e.to_string()),
+        )
+    }
+
+    pub fn is_showing_load_response(&self) -> bool {
+        matches!(
+            self.inspected_response,
+            Some(InspectedResponse::LoadBenchmark(_))
+        ) || (self.inspected_response.is_none()
+            && self
+                .selected_request()
+                .is_some_and(|(_, r)| is_load_block(&r.block)))
+    }
+
+    pub fn current_load_run(&self) -> Option<&LoadRunRecord> {
+        match &self.inspected_response {
+            Some(InspectedResponse::LoadBenchmark(req_id)) => self.load_runs.get(req_id),
+            _ => None,
+        }
+    }
+
+    pub fn current_load_has_scenarios(&self) -> bool {
+        if let Some(rec) = self.current_load_run() {
+            rec.latest.report.breakdown.is_some()
+                || matches!(rec.last_prepared.target, LoadTarget::ScenarioPlan { .. })
+        } else {
+            self.selected_request()
+                .is_some_and(|(_, r)| r.block.is_plan)
+        }
     }
 
     pub fn selected_request(&self) -> Option<(&WorkspaceDocument, &WorkspaceRequest)> {
@@ -1438,10 +1591,51 @@ impl TuiApp {
     /// and credentials/sensitive headers are masked unless `req_reveal_secrets` is enabled.
     pub fn resolved_preview_for_selected(&self) -> Option<ResolvedPreview> {
         let (doc, req) = self.selected_request()?;
+        if req.block.is_plan {
+            return None;
+        }
         let eff_block = apply_overrides_to_block(&req.block, self.selected_override());
         let mode = self.effective_config.transport.value;
-        let core_env = self.inspected_env.to_core_env();
+        let mut core_env = self.inspected_env.to_core_env();
         let prompt_vars = collect_prompt_specs(&doc.parsed, &eff_block);
+
+        // If this HTTP request carries `# @load` / `# @data` directives, preview one sample
+        // iteration (using row #1 of `# @data` when present) instead of rejecting it as
+        // unsupported for single-request execution.
+        let mut load_banner: Option<String> = None;
+        let mut load_error: Option<String> = None;
+        let mut final_block = eff_block.clone();
+        if is_load_block(&eff_block) {
+            match self.selected_load_plan_preview() {
+                Some(Ok(prep)) => {
+                    let mut banner = format!("Load Request · {}", prep.options.plan_summary());
+                    if let Some(feeder) = &prep.data_feeder {
+                        banner.push_str(&format!(" · Data: {}", feeder.summary()));
+                        if let Some(row) = feeder.first_row() {
+                            let mut data_obj = serde_json::Map::new();
+                            for (k, v) in row {
+                                data_obj.insert(k.clone(), serde_json::Value::String(v.clone()));
+                                core_env.vars.insert(
+                                    format!("data.{k}"),
+                                    serde_json::Value::String(v.clone()),
+                                );
+                            }
+                            core_env
+                                .vars
+                                .insert("data".to_string(), serde_json::Value::Object(data_obj));
+                        }
+                    }
+                    banner.push_str(" · Press r or L to benchmark");
+                    load_banner = Some(banner);
+                }
+                Some(Err(err)) => {
+                    load_error = Some(err);
+                }
+                None => {}
+            }
+            final_block.metadata.remove("load");
+            final_block.metadata.remove("data");
+        }
 
         let mut dep_env_vars = core_env.vars.clone();
         if let Some(proj) = &self.active_project
@@ -1475,8 +1669,8 @@ impl TuiApp {
             }
             Err(err) => (Vec::new(), Some(err.to_string())),
         };
+        let combined_pre_error = load_error.or(dep_error);
 
-        let mut final_block = eff_block.clone();
         if let Some(proj) = &self.active_project
             && let Some(sv) = self
                 .session_var_overrides
@@ -1581,7 +1775,8 @@ impl TuiApp {
                     jq_filter: plan.jq_filter,
                     pending_prereqs,
                     prompt_vars,
-                    error: dep_error,
+                    load_banner,
+                    error: combined_pre_error,
                 })
             }
             Err(err) => Some(ResolvedPreview {
@@ -1595,14 +1790,15 @@ impl TuiApp {
                 jq_filter: None,
                 pending_prereqs,
                 prompt_vars,
+                load_banner,
                 error: if matches!(
                     req.validation,
                     crate::app::workspace::RequestValidationState::Unsupported { .. }
                 ) && matches!(err, crate::error::NuntioError::UnsupportedFeature { .. })
                 {
-                    dep_error
+                    combined_pre_error
                 } else {
-                    Some(dep_error.unwrap_or_else(|| err.to_string()))
+                    Some(combined_pre_error.unwrap_or_else(|| err.to_string()))
                 },
             }),
         }
@@ -1626,7 +1822,7 @@ impl TuiApp {
                 self.executions.get(id).and_then(|e| e.assertions.as_ref())
             }
             Some(InspectedResponse::Historical(detail)) => detail.record.assertions.as_ref(),
-            None => None,
+            Some(InspectedResponse::LoadBenchmark(_)) | None => None,
         }
     }
 
@@ -1851,7 +2047,7 @@ impl TuiApp {
                 self.executions.get(id).map(|e| e.retained_body.as_slice())
             }
             Some(InspectedResponse::Historical(detail)) => detail.response_payload.as_deref(),
-            None => None,
+            Some(InspectedResponse::LoadBenchmark(_)) | None => None,
         }
     }
 
@@ -1859,7 +2055,7 @@ impl TuiApp {
         match &self.inspected_response {
             Some(InspectedResponse::Live(id)) => Some(id.as_str()),
             Some(InspectedResponse::Historical(detail)) => Some(detail.record.id.as_str()),
-            None => None,
+            Some(InspectedResponse::LoadBenchmark(_)) | None => None,
         }
     }
 
@@ -2587,14 +2783,19 @@ impl TuiApp {
     fn handle_request_mouse_click(&mut self, rect: ratatui::layout::Rect, col: u16, row: u16) {
         // Request inspector layout inside border:
         // inner.y + 0: summary line
-        // inner.y + 1: Tabs row ("Params | Headers | Body | Variables | Preview | Source")
+        // inner.y + 1: Tabs row
         // inner.y + 2..: tab content
         let tabs_y = rect.y + 2;
+        let tabs_slice = self.request_tabs_for_selected();
         if row == tabs_y && col > rect.x && col < rect.x + rect.width.saturating_sub(1) {
             let rel_x = (col - (rect.x + 1)) as usize;
             let mut cursor = 0usize;
-            for tab in RequestTab::ALL {
-                let w = tab.title().len();
+            for &tab in tabs_slice {
+                let w = if tab == RequestTab::Load && self.selected_load_override_count() > 0 {
+                    5
+                } else {
+                    tab.title().len()
+                };
                 if rel_x >= cursor && rel_x < cursor + w + 2 {
                     self.request_tab = tab;
                     self.req_row_selected = 0;
@@ -2608,7 +2809,13 @@ impl TuiApp {
         let content_top = rect.y + 3;
         if row >= content_top && row < rect.y + rect.height.saturating_sub(1) {
             let clicked_row = (row - content_top) as usize;
-            match self.request_tab {
+            match self.effective_request_tab() {
+                RequestTab::Load => {
+                    // Header bar occupies line 0; 4 editable LoadOptionField rows occupy lines 1..=4.
+                    if clicked_row >= 1 && clicked_row - 1 < LoadOptionField::ALL.len() {
+                        self.req_row_selected = clicked_row - 1;
+                    }
+                }
                 RequestTab::Params => {
                     let len = self.display_query_params().len();
                     if clicked_row < len {
@@ -2650,6 +2857,35 @@ impl TuiApp {
         // inner.y + 0: Tabs row
         // inner.y + 1..: content
         let tabs_y = rect.y + 1;
+        if self.is_showing_load_response() {
+            let has_scenarios = self.current_load_has_scenarios();
+            let tabs_slice: &[LoadResponseTab] = if has_scenarios {
+                &LoadResponseTab::WITH_SCENARIOS
+            } else {
+                &LoadResponseTab::BASE
+            };
+            if row == tabs_y && col > rect.x && col < rect.x + rect.width.saturating_sub(1) {
+                let rel_x = (col - (rect.x + 1)) as usize;
+                let mut cursor = 0usize;
+                for &tab in tabs_slice {
+                    let label_len = if tab == LoadResponseTab::Errors
+                        && let Some(rec) = self.current_load_run()
+                        && rec.latest.report.failed > 0
+                    {
+                        format!("Errors ({})", rec.latest.report.failed).len()
+                    } else {
+                        tab.title().len()
+                    };
+                    if rel_x >= cursor && rel_x < cursor + label_len + 2 {
+                        self.load_response_tab = tab;
+                        self.load_resp_scroll = 0;
+                        return;
+                    }
+                    cursor += label_len + 3;
+                }
+            }
+            return;
+        }
         let has_events = self.current_inspected_live().is_some_and(|e| e.is_sse);
         let tabs_slice: &[ResponseTab] = if has_events {
             &ResponseTab::WITH_SSE
@@ -3030,7 +3266,10 @@ impl TuiApp {
         if self.selected_request().is_none() {
             return;
         }
-        match self.request_tab {
+        match self.effective_request_tab() {
+            RequestTab::Load => {
+                self.open_edit_selected_request_item();
+            }
             RequestTab::Params => {
                 self.overlay = Some(Overlay::OverrideEditor {
                     target: OverrideEditTarget::QueryParam { index: None },
@@ -3509,7 +3748,27 @@ impl TuiApp {
                 Vec::new()
             }
             BindableAction::ExportResponse => {
-                if self.current_inspected_bytes().is_some() {
+                if self.is_showing_load_response() && self.current_load_run().is_some() {
+                    let default_name = self
+                        .selected_request()
+                        .and_then(|(_, r)| r.block.name.as_deref().or(Some(r.label.as_str())))
+                        .unwrap_or("load_report");
+                    let clean: String = default_name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .take(36)
+                        .collect();
+                    self.overlay = Some(Overlay::ExportResponse {
+                        path: format!("{clean}-load.json"),
+                        error: None,
+                    });
+                } else if self.current_inspected_bytes().is_some() {
                     let default_name = self
                         .selected_request()
                         .and_then(|(_, r)| r.block.name.as_deref())
@@ -3529,7 +3788,10 @@ impl TuiApp {
                         error: None,
                     });
                 } else {
-                    self.set_status("No response payload available to export", true);
+                    self.set_status(
+                        "No response payload or load report available to export",
+                        true,
+                    );
                 }
                 Vec::new()
             }
@@ -3545,10 +3807,11 @@ impl TuiApp {
                 if let (Some(proj), Some(req_id)) =
                     (&self.active_project, &self.selected_request_id)
                 {
-                    if self
-                        .overrides
-                        .reset_request(&proj.id, &self.active_env, req_id)
-                    {
+                    let reset_req =
+                        self.overrides
+                            .reset_request(&proj.id, &self.active_env, req_id);
+                    let reset_load = self.load_overrides.remove(req_id).is_some();
+                    if reset_req || reset_load {
                         self.set_status("Reset all temporary overrides for this request", false);
                     } else {
                         self.set_status("No temporary overrides active for this request", false);
@@ -3606,7 +3869,15 @@ impl TuiApp {
                         }
                     }
                 }
-                Panel::Request => match self.request_tab {
+                Panel::Request => match self.effective_request_tab() {
+                    RequestTab::Load => {
+                        let max_idx = LoadOptionField::ALL.len().saturating_sub(1);
+                        if down {
+                            self.req_row_selected = (self.req_row_selected + 1).min(max_idx);
+                        } else {
+                            self.req_row_selected = self.req_row_selected.saturating_sub(1);
+                        }
+                    }
                     RequestTab::Params | RequestTab::Headers | RequestTab::Variables => {
                         if down {
                             self.req_row_selected = self.req_row_selected.saturating_add(1);
@@ -3648,6 +3919,13 @@ impl TuiApp {
                         }
                     }
                 },
+                Panel::Response if self.is_showing_load_response() => {
+                    if down {
+                        self.load_resp_scroll = self.load_resp_scroll.saturating_add(1);
+                    } else {
+                        self.load_resp_scroll = self.load_resp_scroll.saturating_sub(1);
+                    }
+                }
                 Panel::Response => match self.response_tab {
                     ResponseTab::Body => {
                         if self.response_tree_mode {
@@ -3796,15 +4074,25 @@ impl TuiApp {
                     }
                 }
                 Panel::Request => {
+                    let tabs = self.request_tabs_for_selected();
+                    let curr = self.effective_request_tab();
                     self.request_tab = if right {
-                        self.request_tab.next()
+                        curr.next_in(tabs)
                     } else {
-                        self.request_tab.prev()
+                        curr.prev_in(tabs)
                     };
                     self.req_row_selected = 0;
                 }
                 Panel::Response => {
-                    if self.response_tab == ResponseTab::Body && self.response_tree_mode {
+                    if self.is_showing_load_response() {
+                        let has_scenarios = self.current_load_has_scenarios();
+                        self.load_response_tab = if right {
+                            self.load_response_tab.next(has_scenarios)
+                        } else {
+                            self.load_response_tab.prev(has_scenarios)
+                        };
+                        self.load_resp_scroll = 0;
+                    } else if self.response_tab == ResponseTab::Body && self.response_tree_mode {
                         if let Some(tree) = &mut self.json_tree {
                             if right {
                                 tree.expand_selected();
@@ -3951,7 +4239,36 @@ impl TuiApp {
         let Some(eff_block) = self.effective_selected_block() else {
             return;
         };
-        match self.request_tab {
+        match self.effective_request_tab() {
+            RequestTab::Load => {
+                let idx = self
+                    .req_row_selected
+                    .min(LoadOptionField::ALL.len().saturating_sub(1));
+                let field = LoadOptionField::ALL[idx];
+                let current_val = match self.selected_load_plan_preview() {
+                    Some(Ok(prep)) => match field {
+                        LoadOptionField::Requests => prep
+                            .options
+                            .requests
+                            .map(|n| n.to_string())
+                            .unwrap_or_default(),
+                        LoadOptionField::Concurrency => prep.options.concurrency.to_string(),
+                        LoadOptionField::Duration => prep
+                            .options
+                            .duration_ms
+                            .map(format_duration_short)
+                            .unwrap_or_default(),
+                        LoadOptionField::Timeout => format_duration_short(prep.options.timeout_ms),
+                    },
+                    _ => String::new(),
+                };
+                self.overlay = Some(Overlay::OverrideEditor {
+                    target: OverrideEditTarget::LoadOption(field),
+                    key: field.label().to_string(),
+                    value: current_val,
+                    editing_value: true,
+                });
+            }
             RequestTab::Params => {
                 let params = self.display_query_params();
                 if let Some(row) = params.get(self.req_row_selected) {
@@ -4171,24 +4488,52 @@ impl TuiApp {
         let orig_headers = req.block.headers.clone();
         let display_headers = self.display_headers();
 
+        if self.effective_request_tab() == RequestTab::Load {
+            let idx = self
+                .req_row_selected
+                .min(LoadOptionField::ALL.len().saturating_sub(1));
+            let field = LoadOptionField::ALL[idx];
+            if let Some(ov) = self.load_overrides.get_mut(&req_id) {
+                match field {
+                    LoadOptionField::Requests => ov.requests = None,
+                    LoadOptionField::Concurrency => ov.concurrency = None,
+                    LoadOptionField::Duration => ov.duration_ms = None,
+                    LoadOptionField::Timeout => ov.timeout_ms = None,
+                }
+                if ov.is_empty() {
+                    self.load_overrides.remove(&req_id);
+                }
+                self.set_status(
+                    format!("Reset temporary load override for {}", field.label()),
+                    false,
+                );
+            } else {
+                self.set_status("No temporary load override active for this field", false);
+            }
+            return;
+        }
+
+        let current_tab = self.effective_request_tab();
+        let req_row_selected = self.req_row_selected;
         if let Some(ov) = self
             .overrides
             .get_or_create_mut(&proj.id, &self.active_env, &req_id, "")
             .into()
         {
-            match self.request_tab {
+            match current_tab {
+                RequestTab::Load => {}
                 RequestTab::Params => {
                     ov.query_params = None;
                     ov.url_override = None;
                 }
                 RequestTab::Headers => {
-                    if let Some((name, _, _, _)) = display_headers.get(self.req_row_selected) {
+                    if let Some((name, _, _, _)) = display_headers.get(req_row_selected) {
                         let lower = name.to_ascii_lowercase();
                         ov.header_overrides.remove(&lower);
                         ov.disabled_headers.remove(&lower);
                         ov.added_headers
                             .retain(|(k, _)| !k.eq_ignore_ascii_case(name));
-                    } else if let Some(hdr) = orig_headers.get(self.req_row_selected) {
+                    } else if let Some(hdr) = orig_headers.get(req_row_selected) {
                         let lower = hdr.name.to_ascii_lowercase();
                         ov.header_overrides.remove(&lower);
                         ov.disabled_headers.remove(&lower);
@@ -4246,7 +4591,7 @@ impl TuiApp {
             self.set_status("Select a request before executing", true);
             return Vec::new();
         };
-        if req.block.is_plan || req.block.metadata.contains_key("load") {
+        if is_load_block(&req.block) {
             self.open_confirm_load_test();
             return Vec::new();
         }
@@ -4538,6 +4883,13 @@ impl TuiApp {
     }
 
     fn cancel_selected_execution(&mut self) {
+        if self.is_showing_load_response()
+            && let Some(cancel) = self.active_load_cancel.take()
+        {
+            cancel.cancel();
+            self.set_status("Cancelling load benchmark…", false);
+            return;
+        }
         let target_id = match &self.inspected_response {
             Some(InspectedResponse::Live(id)) if self.cancel_handles.contains_key(id) => {
                 Some(id.clone())
@@ -4555,6 +4907,9 @@ impl TuiApp {
                 handle.cancel();
                 self.set_status("Cancellation requested…", false);
             }
+        } else if let Some(cancel) = self.active_load_cancel.take() {
+            cancel.cancel();
+            self.set_status("Cancelling load benchmark…", false);
         } else {
             self.set_status("No active execution to cancel", false);
         }
@@ -4563,6 +4918,9 @@ impl TuiApp {
     pub fn cancel_all_active(&mut self) {
         for handle in self.cancel_handles.values() {
             handle.cancel();
+        }
+        if let Some(cancel) = self.active_load_cancel.take() {
+            cancel.cancel();
         }
     }
 
@@ -4619,6 +4977,15 @@ impl TuiApp {
 
     fn handle_contextual_copy(&mut self) -> Vec<Effect> {
         if self.screen == Screen::Workspace && self.focused_panel == Panel::Response {
+            if self.is_showing_load_response() {
+                if let Some(rec) = self.current_load_run() {
+                    return vec![Effect::CopyToClipboard {
+                        label: "load benchmark report".to_string(),
+                        text: format_load_report(&rec.latest),
+                    }];
+                }
+                return Vec::new();
+            }
             match self.response_tab {
                 ResponseTab::Body => {
                     if self.response_tree_mode
@@ -4700,7 +5067,7 @@ impl TuiApp {
                 .iter()
                 .map(|h| (h.name.clone(), h.value.clone()))
                 .collect(),
-            None => Vec::new(),
+            Some(InspectedResponse::LoadBenchmark(_)) | None => Vec::new(),
         }
     }
 
@@ -4811,8 +5178,8 @@ impl TuiApp {
                     .collect(),
                 body: curr.response_payload.clone(),
             },
-            None => {
-                self.set_status("No active response to compare against", true);
+            Some(InspectedResponse::LoadBenchmark(_)) | None => {
+                self.set_status("No active HTTP response to compare against", true);
                 return;
             }
         };
@@ -5356,6 +5723,7 @@ impl TuiApp {
                 }
             }
             Overlay::ConfirmLoadTest {
+                request_id,
                 title,
                 plan_summary,
                 data_summary,
@@ -5375,6 +5743,7 @@ impl TuiApp {
                 | KeyCode::Char('l') => {
                     execute_focused = !execute_focused;
                     self.overlay = Some(Overlay::ConfirmLoadTest {
+                        request_id,
                         title,
                         plan_summary,
                         data_summary,
@@ -5384,92 +5753,24 @@ impl TuiApp {
                     });
                     Vec::new()
                 }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y')
+                    if execute_focused || ev.code != KeyCode::Enter =>
+                {
+                    self.start_load_test_run(request_id, *prepared)
+                }
                 KeyCode::Enter => {
-                    if execute_focused {
-                        self.start_load_test_run(*prepared)
-                    } else {
-                        self.set_status("Load test cancelled before starting", false);
-                        Vec::new()
-                    }
+                    self.set_status("Load test cancelled before starting", false);
+                    Vec::new()
                 }
                 _ => {
                     self.overlay = Some(Overlay::ConfirmLoadTest {
+                        request_id,
                         title,
                         plan_summary,
                         data_summary,
                         environment,
                         execute_focused,
                         prepared,
-                    });
-                    Vec::new()
-                }
-            },
-            Overlay::LoadRunner {
-                run_id,
-                latest,
-                mut scroll,
-                last_prepared,
-            } => match ev.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    if latest.state == LoadRunState::Running
-                        && let Some(cancel) = self.active_load_cancel.take()
-                    {
-                        cancel.cancel();
-                    }
-                    Vec::new()
-                }
-                KeyCode::Char('c') => {
-                    if let Some(cancel) = &self.active_load_cancel {
-                        cancel.cancel();
-                        self.set_status("Cancelling load test…", false);
-                    }
-                    self.overlay = Some(Overlay::LoadRunner {
-                        run_id,
-                        latest,
-                        scroll,
-                        last_prepared,
-                    });
-                    Vec::new()
-                }
-                KeyCode::Char('r') => {
-                    if latest.state == LoadRunState::Running {
-                        self.overlay = Some(Overlay::LoadRunner {
-                            run_id,
-                            latest,
-                            scroll,
-                            last_prepared,
-                        });
-                        Vec::new()
-                    } else {
-                        self.start_load_test_run(*last_prepared)
-                    }
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    scroll = scroll.saturating_add(1);
-                    self.overlay = Some(Overlay::LoadRunner {
-                        run_id,
-                        latest,
-                        scroll,
-                        last_prepared,
-                    });
-                    Vec::new()
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    scroll = scroll.saturating_sub(1);
-                    self.overlay = Some(Overlay::LoadRunner {
-                        run_id,
-                        latest,
-                        scroll,
-                        last_prepared,
-                    });
-                    Vec::new()
-                }
-                _ => {
-                    self.overlay = Some(Overlay::LoadRunner {
-                        run_id,
-                        latest,
-                        scroll,
-                        last_prepared,
                     });
                     Vec::new()
                 }
@@ -6044,7 +6345,10 @@ impl TuiApp {
                 mut editing_value,
             } => match ev.code {
                 KeyCode::Esc => Vec::new(),
-                KeyCode::Tab if target != OverrideEditTarget::Body => {
+                KeyCode::Tab
+                    if target != OverrideEditTarget::Body
+                        && !matches!(target, OverrideEditTarget::LoadOption(_)) =>
+                {
                     editing_value = !editing_value;
                     self.overlay = Some(Overlay::OverrideEditor {
                         target,
@@ -6361,7 +6665,22 @@ impl TuiApp {
                 KeyCode::Esc => Vec::new(),
                 KeyCode::Enter => {
                     let target = expand_tilde(path.trim());
-                    if let Some(bytes) = self.current_inspected_bytes() {
+                    if self.is_showing_load_response()
+                        && let Some(json) = self.current_load_report_json()
+                    {
+                        match export_bytes_to_file(&target, json.as_bytes()) {
+                            Ok(()) => {
+                                self.set_status(
+                                    format!("Exported load report to {}", target.display()),
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                error = Some(e.to_string());
+                                self.overlay = Some(Overlay::ExportResponse { path, error });
+                            }
+                        }
+                    } else if let Some(bytes) = self.current_inspected_bytes() {
                         match export_bytes_to_file(&target, bytes) {
                             Ok(()) => {
                                 self.set_status(
@@ -6433,10 +6752,74 @@ impl TuiApp {
         }
     }
 
+    /// Apply a temporary in-memory load option override (`requests`, `concurrency`,
+    /// `duration`, `timeout`) for the selected request. Empty input clears the override.
+    fn commit_load_option_edit(&mut self, field: LoadOptionField, value: String) {
+        let Some(req_id) = self.selected_request_id.clone() else {
+            return;
+        };
+        let raw = value.trim();
+        let mut ov = self
+            .load_overrides
+            .get(&req_id)
+            .cloned()
+            .unwrap_or_default();
+        if raw.is_empty() {
+            match field {
+                LoadOptionField::Requests => ov.requests = None,
+                LoadOptionField::Concurrency => ov.concurrency = None,
+                LoadOptionField::Duration => ov.duration_ms = None,
+                LoadOptionField::Timeout => ov.timeout_ms = None,
+            }
+        } else {
+            let parsed: Result<(), String> = match field {
+                LoadOptionField::Requests => raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .map(|n| ov.requests = Some(n))
+                    .ok_or_else(|| format!("Invalid iterations '{raw}' (positive integer)")),
+                LoadOptionField::Concurrency => raw
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .map(|n| ov.concurrency = Some(n))
+                    .ok_or_else(|| format!("Invalid concurrency '{raw}' (positive integer)")),
+                LoadOptionField::Duration => parse_load_duration_ms(raw, 1000.0)
+                    .map(|ms| ov.duration_ms = Some(ms))
+                    .ok_or_else(|| format!("Invalid duration '{raw}' (e.g. 10s, 1m, 500ms)")),
+                LoadOptionField::Timeout => parse_load_duration_ms(raw, 1.0)
+                    .map(|ms| ov.timeout_ms = Some(ms))
+                    .ok_or_else(|| format!("Invalid timeout '{raw}' (e.g. 5s, 2000ms)")),
+            };
+            if let Err(msg) = parsed {
+                self.set_status(msg, true);
+                return;
+            }
+        }
+        if ov.is_empty() {
+            self.load_overrides.remove(&req_id);
+        } else {
+            self.load_overrides.insert(req_id, ov);
+        }
+        self.set_status(
+            format!(
+                "Set temporary load override for {} (in-memory only)",
+                field.label()
+            ),
+            false,
+        );
+    }
+
     fn commit_override_edit(&mut self, target: OverrideEditTarget, key: String, value: String) {
         let Some(proj) = self.active_project.clone() else {
             return;
         };
+
+        if let OverrideEditTarget::LoadOption(field) = target {
+            self.commit_load_option_edit(field, value);
+            return;
+        }
 
         if let OverrideEditTarget::SessionVar { .. } = target {
             let clean_key = key.trim().to_string();
@@ -6516,7 +6899,7 @@ impl TuiApp {
                 ov.body_override = Some(value);
                 self.set_status("Updated temporary body override", false);
             }
-            OverrideEditTarget::SessionVar { .. } => {}
+            OverrideEditTarget::SessionVar { .. } | OverrideEditTarget::LoadOption(_) => {}
         }
     }
 
@@ -6852,7 +7235,7 @@ impl TuiApp {
             inspected.to_core_env(),
             &target_block,
             target_idx,
-            &LoadOptionsOverride::default(),
+            &self.selected_load_override(),
             self.effective_config.transport.value,
             BTreeMap::new(),
         ) {
@@ -6864,6 +7247,7 @@ impl TuiApp {
         };
 
         self.overlay = Some(Overlay::ConfirmLoadTest {
+            request_id: req.identity.stable_id.clone(),
             title: prepared.target.title().to_string(),
             plan_summary: prepared.options.plan_summary(),
             data_summary: prepared.data_feeder.as_ref().map(|d| d.summary()),
@@ -6873,7 +7257,11 @@ impl TuiApp {
         });
     }
 
-    fn start_load_test_run(&mut self, prepared: PreparedLoadTest) -> Vec<Effect> {
+    fn start_load_test_run(
+        &mut self,
+        request_id: String,
+        prepared: PreparedLoadTest,
+    ) -> Vec<Effect> {
         if let Some(prev) = self.active_load_cancel.take() {
             prev.cancel();
         }
@@ -6881,6 +7269,7 @@ impl TuiApp {
         let run_id = self.load_run_id;
         let (cancel, _cancel_rx) = CancelHandle::new();
         self.active_load_cancel = Some(cancel.clone());
+        self.active_load_request_id = Some(request_id.clone());
         let initial = LoadProgressUpdate {
             state: LoadRunState::Running,
             title: prepared.target.title().to_string(),
@@ -6891,12 +7280,22 @@ impl TuiApp {
             duration_ms: prepared.options.duration_ms,
             report: LoadReport::default(),
         };
-        self.overlay = Some(Overlay::LoadRunner {
-            run_id,
-            latest: Box::new(initial),
-            scroll: 0,
-            last_prepared: Box::new(prepared.clone()),
-        });
+        self.load_runs.insert(
+            request_id.clone(),
+            LoadRunRecord {
+                run_id,
+                latest: initial,
+                last_prepared: prepared.clone(),
+            },
+        );
+        // Embed the live benchmark into the Response panel (no covering modal).
+        if self.selected_request_id.as_deref() == Some(request_id.as_str()) {
+            self.inspected_response = Some(InspectedResponse::LoadBenchmark(request_id));
+            self.load_response_tab = LoadResponseTab::Summary;
+            self.load_resp_scroll = 0;
+            self.focused_panel = Panel::Response;
+        }
+        self.set_status("Load benchmark started (c cancel)", false);
         vec![Effect::StartLoadTest {
             run_id,
             prepared: Box::new(prepared),
@@ -6905,21 +7304,40 @@ impl TuiApp {
     }
 
     pub fn apply_load_progress(&mut self, run_id: u64, update: LoadProgressUpdate) {
-        if run_id != self.load_run_id {
+        let Some(req_id) = self
+            .load_runs
+            .iter()
+            .find(|(_, rec)| rec.run_id == run_id)
+            .map(|(id, _)| id.clone())
+        else {
             return;
-        }
-        if update.state != LoadRunState::Running {
+        };
+        let finished = update.state != LoadRunState::Running;
+        if finished && run_id == self.load_run_id {
             self.active_load_cancel = None;
+            self.active_load_request_id = None;
+            let msg = match update.state {
+                LoadRunState::Cancelled => "Load benchmark cancelled".to_string(),
+                _ if update.report.failed == 0 => format!(
+                    "Load benchmark done · {} OK · {:.1} req/s",
+                    update.report.total, update.report.rps
+                ),
+                _ => format!(
+                    "Load benchmark done · {} failed of {}",
+                    update.report.failed, update.report.total
+                ),
+            };
+            self.set_status(msg, update.report.failed > 0);
         }
-        if let Some(Overlay::LoadRunner {
-            run_id: ov_id,
-            latest,
-            ..
-        }) = &mut self.overlay
-            && *ov_id == run_id
-        {
-            **latest = update;
+        if let Some(rec) = self.load_runs.get_mut(&req_id) {
+            rec.latest = update;
         }
+    }
+
+    /// Serialize the currently inspected load benchmark as pretty JSON (for `x` export).
+    pub fn current_load_report_json(&self) -> Option<String> {
+        self.current_load_run()
+            .and_then(|rec| serde_json::to_string_pretty(&rec.latest).ok())
     }
 
     fn open_openapi_explorer(&mut self) {
@@ -7372,7 +7790,7 @@ impl TuiApp {
             Some(InspectedResponse::Historical(detail)) => {
                 Some(detail.record.response_body_state.display_label())
             }
-            None => None,
+            Some(InspectedResponse::LoadBenchmark(_)) | None => None,
         }
     }
 
