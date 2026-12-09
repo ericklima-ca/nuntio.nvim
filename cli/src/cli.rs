@@ -10,7 +10,7 @@ use crate::transport::TransportMode;
 #[command(
     name = "nuntio",
     version,
-    about = "Standalone terminal API client for .http and .rest files"
+    about = "Standalone terminal API client for .http and .rest files (beta — in development)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -19,7 +19,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Launch the interactive standalone terminal UI
+    /// Launch the interactive standalone terminal UI (beta — in development)
     Tui(TuiArgs),
     /// List executable requests in a file in order
     List(ListArgs),

@@ -5,7 +5,7 @@
 <h1 align="center">Nuntio</h1>
 
 <p align="center">
-  A local-first, file-first, keyboard-first API development environment for <code>.http</code> and <code>.rest</code> files — featuring a standalone <strong>Terminal UI (TUI)</strong>, a scriptable <strong>CLI</strong>, and a native <strong>Neovim plugin</strong> (<code>nuntio.nvim</code>).
+  A local-first, file-first, keyboard-first API development environment for <code>.http</code> and <code>.rest</code> files — featuring a native <strong>Neovim plugin</strong> (<code>nuntio.nvim</code>), plus a standalone <strong>Terminal UI (TUI)</strong> and scriptable <strong>CLI</strong> <em>(Beta — in development)</em>.
 </p>
 
 <p align="center">
@@ -21,8 +21,8 @@
 
 ## Three Complementary Interfaces
 
-- **Nuntio TUI (`nuntio tui`)**: Standalone Ratatui terminal application with registered projects, gitignore-aware workspace discovery, environment provenance inspection, temporary request overrides, interactive JSON tree & syntax highlighting, `jq` filtering, response diffs, live SSE event viewer, SQLite execution history, themes, and external editor handoff.
-- **Nuntio CLI (`nuntio run` / `list` / `project` / `config` / `history`)**: Fast, reproducible terminal execution for scripting and CI with native Reqwest/Tokio HTTP/1.1 & HTTP/2, live SSE JSONL streaming, and `--transport curl` compatibility.
+- **Nuntio TUI (`nuntio tui`)** *(Beta — in development)*: Standalone Ratatui terminal application with registered projects, gitignore-aware workspace discovery, environment provenance inspection, temporary request overrides, in-TUI syntax-highlighted body editor, file picker, live `jq` filtering with key completion, JSON tree & table views, response diffs, live SSE event viewer, cookie jar inspector, embedded load benchmarking, OpenAPI explorer, and SQLite execution history.
+- **Nuntio CLI (`nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history`)** *(Beta — in development)*: Fast, reproducible terminal execution for scripting and CI with native Reqwest/Tokio HTTP/1.1 & HTTP/2, live SSE JSONL streaming, and `--transport curl` compatibility.
 - **Neovim Plugin (`nuntio.nvim`)**: Pure Lua editor-native experience powered by `curl` (default) or optional `transport = "native"`, with in-process LSP, `# @assert`, request chaining, OpenAPI integration, and `:Nuntio load`.
 
 ---
@@ -51,7 +51,7 @@
 - **Multi-Scope Fuzzy Request Picker (`:Nuntio find`)**: Search requests across the current buffer or workspace (`**/*.http`) via Telescope, Snacks.picker, FZF-Lua, `vim.ui.select`, or the built-in dual-pane floating picker.
 - **Request Chaining & Multi-Tier Environments**: Automatic prerequisite resolution (`{{auth.response.body.$.token}}`, `# @env-json-key`) and directory-hierarchy merging of `http-client.env.json`, `http-client.private.env.json`, `.env*`, and OS variables.
 - **cURL Interoperability**: Bidirectional `:Nuntio curl` and `:Nuntio from_curl`.
-- **Standalone TUI, CLI & Native Transport (`cli/`)**: Cross-platform Rust binary (Linux, macOS, Windows) offering `nuntio tui` (interactive API client), `nuntio run` / `list` / `project` / `config` / `history`, embedded SQLite history with privacy-first defaults, and `nuntio transport --stdio` for Neovim's optional `transport = "native"` backend.
+- **Standalone TUI, CLI & Native Transport (`cli/`)** *(Beta — in development)*: Cross-platform Rust binary (Linux, macOS, Windows; build from source for now) offering `nuntio tui` (interactive API client), `nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history`, embedded SQLite history with privacy-first defaults, and `nuntio transport --stdio` for Neovim's optional `transport = "native"` backend.
 
 ---
 
@@ -606,17 +606,20 @@ GET {{baseUrl}}/products/{{data.sku}}?store={{data.store}}&i={{$iteration}}
 
 ---
 
-## Standalone TUI & CLI (`nuntio`)
+## Standalone TUI & CLI (`nuntio`) — Beta (In Development)
+
+> [!NOTE]
+> The standalone TUI and CLI are currently in **Beta (active development)**. Core workflows are functional, while UI polish, keybindings, and CLI ergonomics continue to evolve. Prebuilt binaries are not published or hosted yet — build locally from source with Rust/Cargo.
 
 The repository includes a standalone Rust binary under [cli/](cli/) tested across **Linux, macOS, and Windows**. It consumes the exact same `.http` / `.rest` files and environment hierarchy as `nuntio.nvim`, and also powers Neovim's optional `transport = "native"` backend.
 
-### Build / Install
+### Build from Source
 
 ```bash
-# Install `nuntio` to ~/.cargo/bin
+# Install `nuntio` locally to ~/.cargo/bin
 cargo install --path cli
 
-# Or build a release binary at cli/target/release/nuntio
+# Or build locally at cli/target/release/nuntio
 cargo build --manifest-path cli/Cargo.toml --release --locked
 ```
 

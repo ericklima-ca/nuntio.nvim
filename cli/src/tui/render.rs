@@ -128,7 +128,13 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  {project_label}  "),
+            " BETA ",
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {project_label}  "),
             Style::default()
                 .fg(theme.foreground)
                 .add_modifier(Modifier::BOLD),
