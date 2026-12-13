@@ -29,6 +29,8 @@ pub enum Command {
     Load(LoadArgs),
     /// Machine transport entry point reading a resolved request and streaming JSONL
     Transport(TransportArgs),
+    /// Report compile-time protocols, stdio versions, and feature capabilities
+    Capabilities(CapabilitiesArgs),
     /// Manage registered HTTP projects
     #[command(subcommand)]
     Project(ProjectCommand),
@@ -143,6 +145,13 @@ pub struct TransportArgs {
     /// Read one resolved JSON request from stdin and emit JSONL on stdout
     #[arg(long, required = true)]
     pub stdio: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CapabilitiesArgs {
+    /// Emit machine-readable JSON on stdout
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]

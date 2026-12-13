@@ -1,0 +1,87 @@
+# ADR 0007: First-Class Unary gRPC Requests (Beta)
+
+## Status
+Accepted
+
+## Context
+Nuntio was originally built around HTTP requests (`Method URL HTTP/x.y`), HTTP numeric status codes (`100..=599`), and `curl`/Reqwest transports. Adding gRPC by disguising calls as HTTP requests, delegating to an external `grpcurl` binary, or building an isolated sidecar engine would fragment `.http` workflows, break cross-protocol chaining, fabricate misleading HTTP status codes, and add external runtime dependencies.
+
+At the same time, introducing full streaming RPCs, local `.proto` import graphs, mutual TLS, and custom TUI views in a single iteration would add substantial surface area before validating the protocol-aware core architecture.
+
+## Decision
+
+### 1. First-Class Protocol Architecture
+- Introduce explicit protocol discriminators (`Protocol::{Http, Grpc}`), structured resolved gRPC targets (`GrpcTarget` with normalized authority, `GrpcSecurity::{Plaintext, Tls}`, protobuf service, and method), and protocol-aware `ResponseStatus::{Http(u16), Grpc(GrpcCode)}`.
+- Keep core protocol and status types independent of optional Tonic dependencies so HTTP-only builds compile cleanly.
+- Enforce distinct protocol semantics without synthetic status codes:
+  - HTTP preserves its existing `400..=599` status-error and dependency policies.
+  - gRPC treats `OK (0)` as success and any non-OK canonical code (`1..=16`) as a completed RPC response (failing dependency gates when unasserted, and exiting with code `4` under `--fail-on-http-error`).
+  - Underlying HTTP transport status and HTTP/2 version are stored separately when available rather than replacing application-level gRPC status.
+
+### 2. Initial Beta Scope: Unary, Reflection-Based RPCs
+- Support unary plaintext (`host:port/Service/Method`, `grpc://...`) and TLS (`grpcs://...`) RPCs over HTTP/2.
+- Require server reflection (`grpc.reflection.v1`, falling back to `grpc.reflection.v1alpha` strictly on `UNIMPLEMENTED`, never on authentication, TLS, connection, or timeout failures).
+- Inspect the reflected `MethodDescriptor` before invoking the RPC and reject client-streaming, server-streaming, and bidirectional-streaming methods with exit code `2` (`"Streaming gRPC methods are not supported yet."`).
+- Defer local `.proto` / protoset loading and streaming RPCs to later iterations.
+
+### 3. Dynamic Protobuf Serialization (`prost-reflect`)
+- Use `prost_reflect::DescriptorPool` and `prost_reflect::DynamicMessage` to serialize request JSON and deserialize protobuf responses dynamically without code generation or system `protoc`.
+- Enforce strict canonical protobuf JSON mapping (`deny_unknown_fields(true)` on deserialization) supporting 64-bit integer strings, enums, bytes, nested messages, repeated fields, maps, oneofs, and well-known types.
+- For `google.protobuf.Any`, resolve embedded `@type` descriptors on demand via reflection when absent from the pool, and return a clear descriptor-resolution error when unavailable.
+
+### 4. Trailer-Preserving Direct `Channel` Execution
+- Rather than calling Tonic's high-level `Grpc::unary()` (which merges trailers into initial metadata, collapses transport errors into `tonic::Status`, discards underlying HTTP status/version, and does not enforce unary cardinality > 1), execute unary RPCs directly over `tonic::transport::Channel` using `tower_service::Service` and `http_body_util::BodyExt::frame()`.
+- This preserves initial metadata and trailing metadata as separate ordered lists (including repeated keys and `-bin` binary entries), captures actual HTTP status/version when present, enforces strict unary response cardinality (exactly one message on `OK`, rejecting `0` or `>1` messages as protocol errors while accepting valid empty 0-byte protobuf messages `{}`), and returns empty bodies for non-OK responses.
+
+### 5. Transport Error vs. Completed RPC Classification
+- Classify outcomes using execution phase, locally controlled deadlines/cancellation, transport error sources, and the presence of a server-emitted `grpc-status` trailer/header:
+  - Valid server-provided non-OK statuses (including server-returned `CANCELLED`, `DEADLINE_EXCEEDED`, and `UNAVAILABLE`) are completed RPC responses (`exit 0`, or `exit 4` with `--fail-on-http-error`).
+  - Connection errors, TLS verification errors, reflection failures, HTTP/2 protocol failures, incomplete transfers, and locally expired deadlines are transport failures (`exit 3`).
+  - Local user cancellation produces `TransportErrorKind::Cancelled` (`exit 130`).
+- **Documented boundary trade-offs**:
+  - Intermediary proxies/load balancers that synthesize a valid `grpc-status: 14 (UNAVAILABLE)` trailer cannot be distinguished on the wire from an origin server returning `UNAVAILABLE`; both are treated as completed server responses.
+  - Because Tonic servers also enforce incoming `grpc-timeout`, Nuntio rounds the propagated `grpc-timeout` wire header slightly above the remaining local budget so locally expired deadlines fire deterministically as `TransportErrorKind::Timeout` rather than racing with server-emitted `DEADLINE_EXCEEDED`, while an origin server explicitly returning `DEADLINE_EXCEEDED` before Nuntio's deadline still surfaces as a completed RPC response.
+
+### 6. In-Memory Reflection Caching
+- Cache discovered `DescriptorPool` state in memory per `GrpcTransport` instance, keyed by `(normalized_authority, GrpcSecurity, AuthContextId)`.
+- Compute `AuthContextId` using a 32-byte random process-local salt hashed over auth-relevant metadata (`authorization`, `cookie`, `*token*`, `*key*`, `*secret*`, `*auth*`) so raw credentials are never stored in cache keys or printed in debug output.
+- Use per-key async mutexes so the global cache map lock is never held across network I/O, enabling incremental multi-service discovery on the same endpoint without duplicating reflection calls.
+- Never persist descriptors or auth context identifiers to disk. Under Neovim's one-request-per-process stdio model, caching naturally scopes to a single subprocess invocation rather than introducing a background daemon.
+
+### 7. Unified Deadlines and Cancellation
+- Compute a single absolute deadline from the resolved request timeout covering channel connection, TLS handshake, server reflection, recursive dependency resolution, dynamic codec work, RPC execution, and response serialization.
+- Propagate remaining budget via `grpc-timeout` and share `CancelHandle` / `watch::Receiver<bool>` across all phases.
+
+### 8. Stdio Protocol v1/v2 Compatibility & Capability Discovery
+- Freeze HTTP stdio protocol v1 byte-for-byte.
+- Introduce strict stdio protocol v2 (`"version": 2, "protocol": "grpc"`) with `headers` (initial metadata, no speculative terminal status), `chunk` (canonical JSON bytes), and `end` (terminal `grpc_status`, `grpc_status_name`, sanitized `grpc_message`, `trailers`, timing, or error state).
+- Teach Neovim's native transport to narrowly recognize a legacy v1 `end` error with `code = "unsupported_protocol_version"` when sending a v2 request and report `"Update the nuntio binary to use gRPC."`, while rejecting all other version mismatches strictly.
+- Add `nuntio capabilities --json` (zero network, config, or history initialization) reporting compile-time protocols, stdio versions, and gRPC feature flags, consumed by `:checkhealth nuntio`.
+
+### 9. SQLite History Schema Migration v3
+- Add transactional migration v3 to `executions`:
+  - `protocol TEXT NOT NULL DEFAULT 'http'`
+  - `grpc_status INTEGER`
+- Existing rows migrate to `protocol = 'http'` and `grpc_status = NULL`.
+- Never store gRPC status codes inside the HTTP `status` column; scope HTTP `--status` queries strictly to `protocol = 'http'`.
+- Never persist arbitrary server `grpc-message` values by default, and redact sensitive request/response metadata even when `store_headers = true`.
+
+### 10. Security, Redaction, and Raw-vs-Display Separation
+- Reuse and extend `cli/src/redact.rs` and `lua/nuntio/sensitive.lua` with request-scoped `SecretScrubber` tracking known secrets (including non-JWT values and both encoded and decoded forms of `-bin` metadata).
+- Sanitize `grpc-message` against terminal escape sequences and tracked secrets before human-readable output.
+- Keep raw in-memory metadata/body intact for request chaining and explicitly requested raw `--output body`, while redacting sensitive metadata in public structured outputs (`--output json`, `--output jsonl`), assertion failure diagnostics, UI metadata views, and persisted history.
+- Never disable TLS certificate verification in production or downgrade `grpcs://` to plaintext.
+
+### 11. Feature Flags and TUI Boundary
+- Gate runtime gRPC dependencies behind Cargo feature `grpc` (enabled by default). `--no-default-features` compiles an HTTP-only binary with zero Tonic/Prost/Prost-Reflect runtime dependencies that recognizes GRPC syntax and v2 envelopes cleanly and reports `feature_unavailable` (exit `2`).
+- Explicitly reject GRPC execution in the TUI (`"gRPC is currently available through nuntio run and the Neovim native transport."`) while rendering persisted gRPC history rows safely without misleading HTTP statuses.
+
+## Consequences
+- Unary gRPC requests share Nuntio's `.http` document model, environment layering, assertions, cross-protocol chaining, history, and Neovim UX with zero external `grpcurl` or `protoc` dependencies.
+- Existing HTTP workflows, HTTP v1 stdio contracts, and HTTP-only builds remain backward-compatible.
+- Known limitations in this Beta iteration:
+  - Server reflection is required (no local `.proto` or protoset loading yet).
+  - Unary RPCs only (streaming RPCs are rejected before RPC invocation).
+  - Neovim requires `transport = "native"` and an up-to-date `nuntio` binary; `curl` transport, copy-as-curl, load testing, and TUI execution are not supported for gRPC.
+  - Reflection descriptor cache lifetime in Neovim is bounded to each one-shot `nuntio transport --stdio` invocation.
+- Deferred capabilities for future iterations: local `.proto` / protoset files, server/client/bidirectional streaming, gRPC load testing, reflection-driven LSP completion, dedicated TUI gRPC views, mutual TLS / client certificates, custom compression, and gRPC-Web.

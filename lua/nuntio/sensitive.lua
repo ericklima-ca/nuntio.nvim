@@ -133,4 +133,126 @@ function M.is_safe_usage_value(name, value)
   return not M.looks_like_credential(value)
 end
 
+--- Expand a list of secret values with base64-encoded and decoded variants for binary metadata.
+---@param secret_values? string[]
+---@return string[]
+local function expand_secrets(secret_values)
+  local list = {}
+  local seen = {}
+  local function add(s)
+    if type(s) == "string" and #s >= 3 and not seen[s] then
+      seen[s] = true
+      list[#list + 1] = s
+    end
+  end
+  for _, raw in ipairs(secret_values or {}) do
+    if type(raw) == "string" and #raw >= 3 then
+      add(raw)
+      local ok_enc, encoded = pcall(vim.base64.encode, raw)
+      if ok_enc and type(encoded) == "string" then
+        add(encoded)
+        local unpadded = encoded:gsub("=+$", "")
+        add(unpadded)
+      end
+      if raw:match("^[A-Za-z0-9+/]+=*$") and #raw >= 4 then
+        local padded = raw
+        local rem = #padded % 4
+        if rem == 2 then padded = padded .. "=="
+        elseif rem == 3 then padded = padded .. "=" end
+        if #padded % 4 == 0 then
+          local ok_dec, decoded = pcall(vim.base64.decode, padded)
+          if ok_dec and type(decoded) == "string" and #decoded >= 3 then
+            add(decoded)
+          end
+        end
+      end
+    end
+  end
+  table.sort(list, function(a, b) return #a > #b end)
+  return list
+end
+
+--- Scrub known secret values and credential-like literals from text for safe display/diagnostics.
+---@param text? string
+---@param secret_values? string[]
+---@return string
+function M.redact_text(text, secret_values)
+  local out = tostring(text or "")
+  if out == "" then return out end
+  for _, secret in ipairs(expand_secrets(secret_values)) do
+    if out:find(secret, 1, true) then
+      out = out:gsub(vim.pesc(secret), "<redacted>")
+    end
+  end
+  -- Scrub heuristic JWTs
+  out = out:gsub("eyJ[%w_%-]+%.[%w_%-]+%.[%w_%-]+", "<redacted>")
+  -- Scrub Bearer/Basic/Token/ApiKey credentials
+  out = out:gsub("([Bb]earer)%s+(%S+)", "%1 <redacted>")
+  out = out:gsub("([Bb]asic)%s+(%S+)", "%1 <redacted>")
+  return out
+end
+
+--- Redact a single response/request metadata value for safe presentation or persistence.
+--- Preserves non-sensitive values while redacting sensitive names, credentials, and tracked secrets
+--- (checking both encoded and decoded forms for `-bin` metadata).
+---@param name string
+---@param value? string
+---@param secret_values? string[]
+---@return string
+function M.redact_metadata_value(name, value, secret_values)
+  local v = tostring(value or "")
+  if M.is_sensitive_name(name) or M.looks_like_credential(v) then
+    return "<redacted>"
+  end
+  if secret_values and #secret_values > 0 then
+    local expanded = expand_secrets(secret_values)
+    for _, secret in ipairs(expanded) do
+      if v:find(secret, 1, true) then
+        return "<redacted>"
+      end
+    end
+    if type(name) == "string" and name:lower():sub(-4) == "-bin" and v ~= "" then
+      local padded = v
+      local rem = #padded % 4
+      if rem == 2 then padded = padded .. "=="
+      elseif rem == 3 then padded = padded .. "=" end
+      if #padded % 4 == 0 then
+        local ok_dec, decoded = pcall(vim.base64.decode, padded)
+        if ok_dec and type(decoded) == "string" then
+          for _, secret in ipairs(expanded) do
+            if decoded:find(secret, 1, true) then
+              return "<redacted>"
+            end
+          end
+        end
+      end
+    end
+  end
+  return M.redact_text(v, nil)
+end
+
+--- Sanitize a server-provided gRPC status message for safe human-readable display.
+--- Strips ANSI escape sequences and control characters, scrubs known secrets, and caps length.
+---@param message? string
+---@param secret_values? string[]
+---@return string
+function M.sanitize_grpc_message(message, secret_values)
+  if type(message) ~= "string" or message == "" then
+    return ""
+  end
+  -- Strip ANSI CSI sequences and OSC sequences
+  local cleaned = message
+    :gsub("\27%[[0-9;?]*[ -/]*[@-~]", "")
+    :gsub("\27%][^\7\27]*[\7]", "")
+    :gsub("[\r\n\t]", " ")
+    :gsub("[%z\1-\31\127]", "")
+    :gsub("%s+", " ")
+  cleaned = vim.trim(cleaned)
+  cleaned = M.redact_text(cleaned, secret_values)
+  if #cleaned > 512 then
+    cleaned = cleaned:sub(1, 509) .. "..."
+  end
+  return cleaned
+end
+
 return M

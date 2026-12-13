@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::executor::ExecuteOptions;
 use crate::native::{elapsed_ms, sleep_until_opt, wait_cancelled};
 use crate::redact::redact_url;
-use crate::resolver::ResolvedRequest;
+use crate::resolver::{ResolvedRequest, ResolvedTarget};
 use crate::sse::is_active_sse;
 use crate::transport::{
     CompletionState, ResponseHead, ResponseHeader, ResponseTiming, TransportError,
@@ -106,6 +106,16 @@ impl CurlTransport {
         headers_file: &std::path::Path,
         body_file: Option<&std::path::Path>,
     ) -> Vec<OsString> {
+        let ResolvedTarget::Http {
+            method,
+            url,
+            http_version,
+            curl_flags,
+            cookie_jar,
+        } = &request.target
+        else {
+            return Vec::new();
+        };
         let mut args: Vec<OsString> = vec![
             OsString::from("-s"),
             OsString::from("-S"),
@@ -115,10 +125,10 @@ impl CurlTransport {
             OsString::from("-o"),
             OsString::from("-"),
             OsString::from("-X"),
-            OsString::from(&request.method),
+            OsString::from(method),
         ];
 
-        if let Some(ver) = request.http_version {
+        if let Some(ver) = *http_version {
             match ver {
                 Version::HTTP_10 => args.push(OsString::from("--http1.0")),
                 Version::HTTP_11 => args.push(OsString::from("--http1.1")),
@@ -137,14 +147,14 @@ impl CurlTransport {
             }
         }
 
-        if let Some(jar) = &request.cookie_jar {
+        if let Some(jar) = cookie_jar {
             args.push(OsString::from("-b"));
             args.push(jar.as_os_str().to_os_string());
             args.push(OsString::from("-c"));
             args.push(jar.as_os_str().to_os_string());
         }
 
-        for cf in &request.curl_flags {
+        for cf in curl_flags {
             args.push(OsString::from(&cf.flag));
             if let Some(val) = &cf.value {
                 args.push(OsString::from(val));
@@ -159,7 +169,7 @@ impl CurlTransport {
         }
 
         args.push(OsString::from("--"));
-        args.push(OsString::from(&request.url));
+        args.push(OsString::from(url));
         args
     }
 
@@ -176,7 +186,17 @@ impl CurlTransport {
             ));
         }
 
-        let redacted_url = redact_url(&request.url);
+        let ResolvedTarget::Http {
+            url, curl_flags, ..
+        } = &request.target
+        else {
+            return Err(TransportError::new(
+                TransportErrorKind::UnsupportedFeature,
+                "gRPC requests are not supported with --transport curl; use native transport",
+            ));
+        };
+
+        let redacted_url = redact_url(url);
         let temp_dir = std::env::temp_dir().join(format!("nuntio-curl-{}", Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).map_err(|e| {
             TransportError::new(
@@ -201,8 +221,7 @@ impl CurlTransport {
         };
 
         let argv = Self::build_argv(request, &headers_file, body_file.as_deref());
-        let follow_redirects = request
-            .curl_flags
+        let follow_redirects = curl_flags
             .iter()
             .any(|cf| cf.flag == "-L" || cf.flag == "--location");
 
@@ -361,13 +380,13 @@ impl CurlTransport {
             Some(establishment_deadline)
         };
 
-        let head = ResponseHead {
-            status: parsed_head.status,
-            http_version: parsed_head.http_version,
-            headers: parsed_head.headers,
+        let head = ResponseHead::http(
+            parsed_head.status,
+            parsed_head.http_version,
+            parsed_head.headers,
             headers_ms,
             is_sse,
-        };
+        );
 
         Ok(CurlResponseStream {
             child,
@@ -724,10 +743,7 @@ fn parse_raw_headers_bytes(raw: &[u8]) -> Option<ParsedHeadersDump> {
                         break;
                     }
                 }
-                headers.push(ResponseHeader {
-                    name,
-                    value: val.to_vec(),
-                });
+                headers.push(ResponseHeader::text(name, val.to_vec()));
             }
         }
     }

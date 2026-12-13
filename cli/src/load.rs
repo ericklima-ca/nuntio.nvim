@@ -774,6 +774,25 @@ pub fn prepare_load_test(
             ));
         }
 
+        // Preflight check: reject any scenario step targeting a GRPC request before starting load execution.
+        for sc in &scenarios {
+            for &step_idx in &sc.step_block_indices {
+                if let Some(step_block) = document.blocks.get(step_idx)
+                    && step_block.protocol == crate::protocol::Protocol::Grpc
+                {
+                    return Err(NuntioError::UnsupportedFeature {
+                        path: source_path.to_path_buf(),
+                        line: step_block.icon_line,
+                        feature: "nuntio load".to_string(),
+                        detail: format!(
+                            "gRPC load testing is not supported yet (scenario '{}' references GRPC request at line {})",
+                            sc.name, step_block.icon_line
+                        ),
+                    });
+                }
+            }
+        }
+
         let total_weight: usize = scenarios.iter().map(|s| s.weight).sum();
         let title = target_block
             .name
@@ -786,6 +805,14 @@ pub fn prepare_load_test(
             total_weight: total_weight.max(1),
         }
     } else {
+        if target_block.protocol == crate::protocol::Protocol::Grpc {
+            return Err(NuntioError::UnsupportedFeature {
+                path: source_path.to_path_buf(),
+                line: target_block.icon_line,
+                feature: "nuntio load".to_string(),
+                detail: "gRPC load testing is not supported yet.".to_string(),
+            });
+        }
         let idx = target_block_index.ok_or_else(|| {
             NuntioError::InvalidArgument("missing target request block index".to_string())
         })?;
@@ -1165,7 +1192,8 @@ async fn execute_load_step(
     let no_jar = step_block.metadata.contains_key("no-cookie-jar");
     if !no_jar
         && let Some(jar) = vu_cookies.as_deref()
-        && let Some(cookie_hdr) = jar.matching_cookie_header(&plan.request.url)
+        && let Some(url) = plan.request.http_url()
+        && let Some(cookie_hdr) = jar.matching_cookie_header(url)
     {
         plan.request.headers.push(crate::resolver::ResolvedHeader {
             name: "Cookie".to_string(),
@@ -1213,7 +1241,7 @@ async fn execute_load_step(
             Err(err) => {
                 return LoadSample {
                     ok: false,
-                    status: Some(head.status),
+                    status: head.http_status(),
                     error: Some(err.message),
                     total_ms: wall_start.elapsed().as_secs_f64() * 1000.0,
                     ttfb_ms: Some(head.headers_ms as f64),
@@ -1229,8 +1257,11 @@ async fn execute_load_step(
     let total_ms = timing.total_ms.max(1) as f64;
     let ttfb_ms = Some(head.headers_ms as f64);
 
-    if !no_jar && let Some(jar) = vu_cookies {
-        jar.apply_response_headers(&plan.request.url, &head.headers);
+    if !no_jar
+        && let Some(jar) = vu_cookies
+        && let Some(url) = plan.request.http_url()
+    {
+        jar.apply_response_headers(url, &head.headers);
     }
 
     // Record into per-VU chain store for multi-step scenarios
@@ -1242,13 +1273,14 @@ async fn execute_load_step(
             .iter()
             .map(|h| (h.name.clone(), h.value.clone()))
             .collect();
-        let record = ChainRecord::from_completed(
-            plan.request.method.clone(),
-            plan.request.url.clone(),
+        let record = ChainRecord::from_completed_with_trailers(
+            plan.request.method_label().to_string(),
+            plan.request.target_display(),
             req_headers,
             plan.request.body.clone(),
             head.status,
             head.headers.clone(),
+            head.trailers.clone(),
             body_bytes.clone(),
         );
         let exports = extract_exported_variables(&prep.document, &step_block, &record);
@@ -1264,6 +1296,7 @@ async fn execute_load_step(
         let target = AssertionTarget {
             status: head.status,
             headers: &head.headers,
+            trailers: &head.trailers,
             body: &body_bytes,
             duration_ms: timing.total_ms,
         };
@@ -1280,12 +1313,12 @@ async fn execute_load_step(
             true
         }
     } else {
-        (200..400).contains(&head.status)
+        head.http_status().is_some_and(|c| (200..400).contains(&c))
     };
 
     LoadSample {
         ok,
-        status: Some(head.status),
+        status: head.http_status(),
         error: None,
         total_ms,
         ttfb_ms,

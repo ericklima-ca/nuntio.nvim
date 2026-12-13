@@ -18,6 +18,7 @@ local M = {}
 ---@field heading_line? integer 1-based heading line
 ---@field heading_col? integer 0-based byte column of heading
 ---@field method string
+---@field protocol "http"|"grpc"
 ---@field url string
 ---@field http_version? string
 ---@field headers table<string, string>
@@ -69,6 +70,7 @@ local function new_block(start_line)
     heading_line = nil,
     heading_col = nil,
     method = "GET",
+    protocol = "http",
     url = "",
     http_version = nil,
     headers = make_case_insensitive({}),
@@ -83,29 +85,65 @@ local function new_block(start_line)
   }
 end
 
---- Parse a single request line e.g. "GET https://api.com HTTP/1.1" or "https://api.com"
+--- Parse a single request line e.g. "GET https://api.com HTTP/1.1", "https://api.com",
+--- or "GRPC localhost:50051/pkg.Service/Method"
 ---@param line string
----@return string method, string url, string|nil version
+---@return string method, string url, string|nil version, "http"|"grpc" protocol
 local function parse_request_line(line)
   line = Utils.trim(line)
   local first_word, rest = line:match("^([%a]+)%s+(.*)$")
-  if first_word and HTTP_METHODS[first_word:upper()] then
+  if first_word and first_word:upper() == "GRPC" then
+    local target, ver = rest:match("^(.-)%s+HTTP/([%d%.]+)%s*$")
+    if target and ver then
+      return "GRPC", Utils.trim(target), "HTTP/" .. ver, "grpc"
+    else
+      return "GRPC", Utils.trim(rest), nil, "grpc"
+    end
+  elseif first_word and HTTP_METHODS[first_word:upper()] then
     local method = first_word:upper()
     local url, ver = rest:match("^(.-)%s+HTTP/([%d%.]+)%s*$")
     if url and ver then
-      return method, Utils.trim(url), "HTTP/" .. ver
+      return method, Utils.trim(url), "HTTP/" .. ver, "http"
     else
-      return method, Utils.trim(rest), nil
+      return method, Utils.trim(rest), nil, "http"
     end
   else
     -- Method omitted: defaults to GET
     local url, ver = line:match("^(.-)%s+HTTP/([%d%.]+)%s*$")
     if url and ver then
-      return "GET", Utils.trim(url), "HTTP/" .. ver
+      return "GET", Utils.trim(url), "HTTP/" .. ver, "http"
     else
-      return "GET", line, nil
+      return "GET", line, nil, "http"
     end
   end
+end
+
+--- Parse a metadata line in a gRPC request block, preserving dotted keys, malformed keys,
+--- and reserved `:pseudo-headers` for downstream validation.
+---@param trimmed string
+---@return string|nil key, string|nil value
+local function parse_grpc_metadata_line(trimmed)
+  if trimmed == ""
+    or trimmed:match("^#")
+    or trimmed:match("^//")
+    or trimmed:sub(1, 1) == "{"
+    or trimmed:sub(1, 1) == "["
+    or trimmed:sub(1, 1) == "<"
+    or trimmed:sub(1, 2) == ">>"
+  then
+    return nil, nil
+  end
+  local colon
+  if trimmed:sub(1, 1) == ":" then
+    colon = trimmed:find(":", 2, true)
+  else
+    colon = trimmed:find(":", 1, true)
+  end
+  if not colon then return nil, nil end
+  local key = Utils.trim(trimmed:sub(1, colon - 1))
+  if key == "" then return nil, nil end
+  local val = Utils.trim(trimmed:sub(colon + 1))
+  return key, val
 end
 
 --- Check if line looks like a request URL line
@@ -116,9 +154,12 @@ local function is_request_line(line)
   if line == "" or line:match("^#") or line:match("^//") or line:match("^@") then
     return false
   end
-  local first_word = line:match("^([%a]+)%s+")
-  if first_word and HTTP_METHODS[first_word:upper()] then
-    return true
+  local first_word, rest = line:match("^([%a]+)%s+(.*)$")
+  if first_word and Utils.trim(rest or "") ~= "" then
+    local upper = first_word:upper()
+    if HTTP_METHODS[upper] or upper == "GRPC" then
+      return true
+    end
   end
   if line:match("^https?://") then
     return true
@@ -216,32 +257,43 @@ function M.parse_document(lines)
 
     -- 4. Request line
     elseif section == "pre_request" and is_request_line(trimmed) then
-      local method, url, ver = parse_request_line(trimmed)
+      local method, url, ver, protocol = parse_request_line(trimmed)
       current.method = method
+      current.protocol = protocol
       current.url = url
       current.http_version = ver
       current.icon_line = lnum
       section = "headers"
 
-    -- 5. Multi-line URL parts or query params before headers
-    elseif section == "headers" and (trimmed:match("^/") or trimmed:match("^[?&]")) and #current.headers_list == 0 then
+    -- 5. Multi-line URL parts or query params before headers (HTTP only)
+    elseif section == "headers" and current.protocol == "http" and (trimmed:match("^/") or trimmed:match("^[?&]")) and #current.headers_list == 0 then
       current.url = current.url .. trimmed
 
-    -- 6. Headers (Key: Value)
-    elseif (section == "headers" or current.is_shared) and trimmed:match("^[%w_%-]+%s*:%s*") then
-      local hkey, hval = trimmed:match("^([%w_%-]+)%s*:%s*(.*)$")
+    -- 6a. gRPC metadata lines (preserve repeated keys, dotted keys, and invalid/reserved keys for validation)
+    elseif section == "headers" and current.protocol == "grpc" and parse_grpc_metadata_line(trimmed) ~= nil then
+      local hkey, hval = parse_grpc_metadata_line(trimmed)
       if hkey then
-        hval = Utils.trim(hval or "")
-        -- Handle Cookie merging
-        if hkey:lower() == "cookie" then
-          local existing = current.headers["cookie"]
-          if existing and existing ~= "" then
-            hval = existing .. "; " .. hval
-          end
-        end
         current.headers[hkey] = hval
         local hcol = line:find(hkey, 1, true)
         table.insert(current.headers_list, { name = hkey, value = hval, line = lnum, col = hcol and hcol - 1 or 0 })
+      end
+
+    -- 6b. HTTP / Shared Headers (Key: Value)
+    elseif (section == "headers" or current.is_shared) and trimmed:match("^[%w_%-%.]+%s*:%s*") then
+      local hkey, hval = trimmed:match("^([%w_%-%.]+)%s*:%s*(.*)$")
+      if hkey then
+        local raw_hval = Utils.trim(hval or "")
+        local merged_hval = raw_hval
+        -- Handle Cookie merging for HTTP headers map
+        if hkey:lower() == "cookie" then
+          local existing = current.headers["cookie"]
+          if existing and existing ~= "" then
+            merged_hval = existing .. "; " .. raw_hval
+          end
+        end
+        current.headers[hkey] = merged_hval
+        local hcol = line:find(hkey, 1, true)
+        table.insert(current.headers_list, { name = hkey, value = raw_hval, line = lnum, col = hcol and hcol - 1 or 0 })
       end
 
     -- 7. Blank line after headers transitions to body

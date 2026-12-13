@@ -12,9 +12,10 @@ use uuid::Uuid;
 use crate::app::paths::{AppPaths, ensure_private_dir, tighten_file_permissions};
 use crate::assertions::AssertionSummary;
 use crate::error::NuntioError;
-use crate::redact::redact_header_value;
+use crate::protocol::{GrpcCode, Protocol, ResponseStatus};
+use crate::redact::redact_metadata_value;
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +130,8 @@ pub struct ExecutionRecord {
     pub request_id: String,
     pub request_fingerprint: String,
     pub request_name: Option<String>,
+    #[serde(default)]
+    pub protocol: Protocol,
     pub method: String,
     pub sanitized_url: String,
     pub environment: String,
@@ -136,6 +139,8 @@ pub struct ExecutionRecord {
     pub started_at: String,
     pub completed_at: Option<String>,
     pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_status: Option<u16>,
     pub http_version: Option<String>,
     pub headers_ms: Option<u64>,
     pub total_ms: Option<u64>,
@@ -159,6 +164,23 @@ impl ExecutionRecord {
     pub fn eligible_for_dependency(&self) -> bool {
         false
     }
+
+    /// Protocol-aware status string for human-readable history listings and detail views.
+    pub fn display_status(&self) -> String {
+        match self.protocol {
+            Protocol::Http => self
+                .status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            Protocol::Grpc => self
+                .grpc_status
+                .map(|c| {
+                    let code = GrpcCode::from_u16(c).unwrap_or(GrpcCode::Unknown);
+                    ResponseStatus::Grpc(code).display_name()
+                })
+                .unwrap_or_else(|| "-".to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +192,7 @@ pub struct ExecutionStartInput {
     pub request_id: String,
     pub request_fingerprint: String,
     pub request_name: Option<String>,
+    pub protocol: Protocol,
     pub method: String,
     pub sanitized_url: String,
     pub environment: String,
@@ -182,6 +205,7 @@ pub struct ExecutionFinishInput {
     pub id: String,
     pub completed_at: String,
     pub status: Option<u16>,
+    pub grpc_status: Option<u16>,
     pub http_version: Option<String>,
     pub headers_ms: Option<u64>,
     pub total_ms: Option<u64>,
@@ -219,8 +243,10 @@ pub struct HistoryQuery {
     pub project_id: Option<String>,
     pub request_id: Option<String>,
     pub environment: Option<String>,
+    pub protocol: Option<Protocol>,
     pub method: Option<String>,
     pub status: Option<u16>,
+    pub grpc_status: Option<u16>,
     pub completion_state: Option<ExecutionCompletion>,
     pub since: Option<String>,
     pub until: Option<String>,
@@ -481,6 +507,29 @@ impl HistoryStore {
             })?;
         }
 
+        if current < 3 {
+            let tx = self.conn.transaction().map_err(|e| {
+                NuntioError::Persistence(format!("failed to start migration v3 transaction: {e}"))
+            })?;
+            tx.execute_batch(
+                "ALTER TABLE executions ADD COLUMN protocol TEXT NOT NULL DEFAULT 'http';
+                 ALTER TABLE executions ADD COLUMN grpc_status INTEGER;
+                 CREATE INDEX IF NOT EXISTS idx_executions_protocol
+                     ON executions (protocol);
+                 CREATE INDEX IF NOT EXISTS idx_executions_grpc_status
+                     ON executions (grpc_status);",
+            )
+            .map_err(|e| NuntioError::Persistence(format!("migration v3 failed: {e}")))?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![3i64, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| NuntioError::Persistence(format!("failed to record migration v3: {e}")))?;
+            tx.commit().map_err(|e| {
+                NuntioError::Persistence(format!("failed to commit migration v3: {e}"))
+            })?;
+        }
+
         Ok(())
     }
 
@@ -521,9 +570,9 @@ impl HistoryStore {
             .execute(
                 "INSERT INTO executions (
                     id, project_id, project_name, source_path, request_id, request_fingerprint,
-                    request_name, method, sanitized_url, environment, transport, started_at,
+                    request_name, protocol, method, sanitized_url, environment, transport, started_at,
                     completion_state, request_body_state, response_body_state, headers_retained
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'running', 'not_retained', 'not_retained', 0)",
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'running', 'not_retained', 'not_retained', 0)",
                 params![
                     input.id,
                     input.project_id,
@@ -532,6 +581,7 @@ impl HistoryStore {
                     input.request_id,
                     input.request_fingerprint,
                     input.request_name,
+                    input.protocol.as_str(),
                     input.method,
                     input.sanitized_url,
                     input.environment,
@@ -608,25 +658,27 @@ impl HistoryStore {
                 "UPDATE executions SET
                     completed_at = ?2,
                     status = ?3,
-                    http_version = ?4,
-                    headers_ms = ?5,
-                    total_ms = ?6,
-                    received_bytes = ?7,
-                    completion_state = ?8,
-                    error_category = ?9,
-                    error_message = ?10,
-                    is_sse = ?11,
-                    request_body_state = ?12,
-                    response_body_state = ?13,
-                    headers_retained = ?14,
-                    assertions_passed = ?15,
-                    assertions_failed = ?16,
-                    assertions_json = ?17
+                    grpc_status = ?4,
+                    http_version = ?5,
+                    headers_ms = ?6,
+                    total_ms = ?7,
+                    received_bytes = ?8,
+                    completion_state = ?9,
+                    error_category = ?10,
+                    error_message = ?11,
+                    is_sse = ?12,
+                    request_body_state = ?13,
+                    response_body_state = ?14,
+                    headers_retained = ?15,
+                    assertions_passed = ?16,
+                    assertions_failed = ?17,
+                    assertions_json = ?18
                  WHERE id = ?1",
                 params![
                     input.id,
                     input.completed_at,
                     input.status.map(i64::from),
+                    input.grpc_status.map(i64::from),
                     input.http_version,
                     input.headers_ms.map(|v| v as i64),
                     input.total_ms.map(|v| v as i64),
@@ -650,7 +702,7 @@ impl HistoryStore {
                      VALUES (?1, 'request', ?2, ?3, ?4)",
                 )?;
                 for (ord, (name, val)) in req_headers.iter().enumerate() {
-                    let sanitized = redact_header_value(name, val);
+                    let sanitized = redact_metadata_value(name, val, None);
                     stmt.execute(params![input.id, ord as i64, name, sanitized])?;
                 }
             }
@@ -661,7 +713,7 @@ impl HistoryStore {
                      VALUES (?1, 'response', ?2, ?3, ?4)",
                 )?;
                 for (ord, (name, val)) in resp_headers.iter().enumerate() {
-                    let sanitized = redact_header_value(name, val);
+                    let sanitized = redact_metadata_value(name, val, None);
                     stmt.execute(params![input.id, ord as i64, name, sanitized])?;
                 }
             }
@@ -764,7 +816,7 @@ impl HistoryStore {
                     completed_at, status, http_version, headers_ms, total_ms, received_bytes,
                     completion_state, error_category, error_message, is_sse,
                     request_body_state, response_body_state, headers_retained, annotations, tags,
-                    assertions_json
+                    assertions_json, protocol, grpc_status
              FROM executions WHERE 1 = 1",
         );
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -781,13 +833,22 @@ impl HistoryStore {
             sql.push_str(" AND environment = ?");
             values.push(rusqlite::types::Value::Text(env.clone()));
         }
+        if let Some(proto) = query.protocol {
+            sql.push_str(" AND protocol = ?");
+            values.push(rusqlite::types::Value::Text(proto.as_str().to_string()));
+        }
         if let Some(method) = &query.method {
             sql.push_str(" AND UPPER(method) = UPPER(?)");
             values.push(rusqlite::types::Value::Text(method.clone()));
         }
         if let Some(status) = query.status {
-            sql.push_str(" AND status = ?");
+            // HTTP status filters apply strictly to HTTP rows so they never match gRPC transport statuses.
+            sql.push_str(" AND protocol = 'http' AND status = ?");
             values.push(rusqlite::types::Value::Integer(i64::from(status)));
+        }
+        if let Some(grpc_status) = query.grpc_status {
+            sql.push_str(" AND protocol = 'grpc' AND grpc_status = ?");
+            values.push(rusqlite::types::Value::Integer(i64::from(grpc_status)));
         }
         if let Some(state) = query.completion_state {
             sql.push_str(" AND completion_state = ?");
@@ -873,7 +934,7 @@ impl HistoryStore {
                         completed_at, status, http_version, headers_ms, total_ms, received_bytes,
                         completion_state, error_category, error_message, is_sse,
                         request_body_state, response_body_state, headers_retained, annotations, tags,
-                        assertions_json
+                        assertions_json, protocol, grpc_status
                  FROM executions WHERE id = ?1",
                 params![id_or_prefix],
                 row_to_execution,
@@ -896,7 +957,7 @@ impl HistoryStore {
                                 completed_at, status, http_version, headers_ms, total_ms, received_bytes,
                                 completion_state, error_category, error_message, is_sse,
                                 request_body_state, response_body_state, headers_retained, annotations, tags,
-                                assertions_json
+                                assertions_json, protocol, grpc_status
                          FROM executions WHERE id LIKE ?1 ORDER BY started_at DESC LIMIT 2",
                     )
                     .map_err(|e| NuntioError::Persistence(format!("failed prefix lookup: {e}")))?;
@@ -1464,6 +1525,12 @@ fn row_to_execution(row: &rusqlite::Row<'_>) -> Result<ExecutionRecord, rusqlite
     let assertions: Option<AssertionSummary> = assertions_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
+    let proto_raw: String = row.get(28)?;
+    let protocol = match proto_raw.as_str() {
+        "grpc" => Protocol::Grpc,
+        _ => Protocol::Http,
+    };
+    let grpc_status: Option<i64> = row.get(29)?;
 
     Ok(ExecutionRecord {
         id: row.get(0)?,
@@ -1473,6 +1540,7 @@ fn row_to_execution(row: &rusqlite::Row<'_>) -> Result<ExecutionRecord, rusqlite
         request_id: row.get(4)?,
         request_fingerprint: row.get(5)?,
         request_name: row.get(6)?,
+        protocol,
         method: row.get(7)?,
         sanitized_url: row.get(8)?,
         environment: row.get(9)?,
@@ -1480,6 +1548,7 @@ fn row_to_execution(row: &rusqlite::Row<'_>) -> Result<ExecutionRecord, rusqlite
         started_at: row.get(11)?,
         completed_at: row.get(12)?,
         status: status.and_then(|s| u16::try_from(s).ok()),
+        grpc_status: grpc_status.and_then(|s| u16::try_from(s).ok()),
         http_version: row.get(14)?,
         headers_ms: headers_ms.map(|v| v.max(0) as u64),
         total_ms: total_ms.map(|v| v.max(0) as u64),
@@ -1593,6 +1662,7 @@ mod tests {
             request_id: "proj-1::api/users.http::name::list".to_string(),
             request_fingerprint: "fp-1".to_string(),
             request_name: Some("list".to_string()),
+            protocol: Protocol::Http,
             method: "GET".to_string(),
             sanitized_url: "https://api.example.com/users?api_key=<redacted>".to_string(),
             environment: "dev".to_string(),
@@ -1631,6 +1701,7 @@ mod tests {
                     id: "exec-ok".to_string(),
                     completed_at: "2026-01-02T00:00:01Z".to_string(),
                     status: Some(200),
+                    grpc_status: None,
                     http_version: Some("HTTP/2".to_string()),
                     headers_ms: Some(15),
                     total_ms: Some(42),
@@ -1704,6 +1775,7 @@ mod tests {
                         id: id.to_string(),
                         completed_at: ts.to_string(),
                         status: Some(200),
+                        grpc_status: None,
                         http_version: Some("HTTP/1.1".into()),
                         headers_ms: Some(10),
                         total_ms: Some(20),
@@ -1777,5 +1849,177 @@ mod tests {
 
         assert_eq!(s1.count_executions(None).unwrap(), 2);
         assert_eq!(s2.count_executions(None).unwrap(), 2);
+    }
+
+    #[test]
+    fn migrates_v2_to_v3_and_isolates_grpc_status_from_http_status_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        ensure_private_dir(&paths.data_dir).unwrap();
+
+        // Seed a realistic v2 SQLite DB (before protocol / grpc_status columns existed)
+        {
+            let conn = Connection::open(paths.history_db()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');
+                 INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-01-01T00:00:00Z');
+                 CREATE TABLE executions (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT NOT NULL,
+                    project_name TEXT,
+                    source_path TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    request_fingerprint TEXT NOT NULL,
+                    request_name TEXT,
+                    method TEXT NOT NULL,
+                    sanitized_url TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    transport TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    status INTEGER,
+                    http_version TEXT,
+                    headers_ms INTEGER,
+                    total_ms INTEGER,
+                    received_bytes INTEGER NOT NULL DEFAULT 0,
+                    completion_state TEXT NOT NULL,
+                    error_category TEXT,
+                    error_message TEXT,
+                    is_sse INTEGER NOT NULL DEFAULT 0,
+                    request_body_state TEXT NOT NULL,
+                    response_body_state TEXT NOT NULL,
+                    headers_retained INTEGER NOT NULL DEFAULT 0,
+                    annotations TEXT,
+                    tags TEXT NOT NULL DEFAULT '[]',
+                    assertions_passed INTEGER,
+                    assertions_failed INTEGER,
+                    assertions_json TEXT
+                 );
+                 CREATE TABLE execution_headers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    execution_id TEXT NOT NULL REFERENCES executions(id) ON DELETE CASCADE,
+                    direction TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    value TEXT NOT NULL
+                 );
+                 CREATE TABLE execution_payloads (
+                    execution_id TEXT NOT NULL REFERENCES executions(id) ON DELETE CASCADE,
+                    direction TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    retained_bytes INTEGER NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    truncated INTEGER NOT NULL DEFAULT 0,
+                    content_encoding TEXT NOT NULL,
+                    PRIMARY KEY (execution_id, direction)
+                 );
+                 INSERT INTO executions (
+                    id, project_id, source_path, request_id, request_fingerprint, method,
+                    sanitized_url, environment, transport, started_at, completed_at, status,
+                    http_version, completion_state, request_body_state, response_body_state
+                 ) VALUES (
+                    'legacy-http-200', 'p1', 'api.http', 'r1', 'fp1', 'GET',
+                    'https://example.com/v1', 'dev', 'native', '2026-01-01T00:00:00Z',
+                    '2026-01-01T00:00:01Z', 200, 'HTTP/1.1', 'closed', 'not_retained', 'not_retained'
+                 );",
+            )
+            .unwrap();
+        }
+
+        let mut store = HistoryStore::open(&paths).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 3);
+
+        // Migrated HTTP row preserves protocol='http', status=200, grpc_status=None
+        let legacy = store
+            .get_execution_detail("legacy-http-200")
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.record.protocol, Protocol::Http);
+        assert_eq!(legacy.record.status, Some(200));
+        assert_eq!(legacy.record.grpc_status, None);
+        assert_eq!(legacy.record.display_status(), "200");
+
+        // Record a gRPC NOT_FOUND (5) execution with underlying HTTP/2 200 transport status
+        store
+            .record_start(&ExecutionStartInput {
+                id: "grpc-not-found".into(),
+                project_id: "p1".into(),
+                project_name: None,
+                source_path: "grpc.http".into(),
+                request_id: "r2".into(),
+                request_fingerprint: "fp2".into(),
+                request_name: Some("missing".into()),
+                protocol: Protocol::Grpc,
+                method: "GRPC".into(),
+                sanitized_url: "grpc://localhost:50051/pkg.Svc/Fail".into(),
+                environment: "dev".into(),
+                transport: "native".into(),
+                started_at: "2026-01-02T00:00:00Z".into(),
+            })
+            .unwrap();
+        store
+            .record_finish(
+                &ExecutionFinishInput {
+                    id: "grpc-not-found".into(),
+                    completed_at: "2026-01-02T00:00:01Z".into(),
+                    status: Some(200),
+                    grpc_status: Some(5),
+                    http_version: Some("HTTP/2".into()),
+                    headers_ms: Some(3),
+                    total_ms: Some(5),
+                    received_bytes: 0,
+                    completion_state: ExecutionCompletion::Closed,
+                    error_category: None,
+                    error_message: None,
+                    is_sse: false,
+                    request_headers: None,
+                    response_headers: None,
+                    request_body: None,
+                    response_body: None,
+                    assertions: None,
+                },
+                1024,
+            )
+            .unwrap();
+
+        let grpc_detail = store
+            .get_execution_detail("grpc-not-found")
+            .unwrap()
+            .unwrap();
+        assert_eq!(grpc_detail.record.protocol, Protocol::Grpc);
+        assert_eq!(grpc_detail.record.status, Some(200));
+        assert_eq!(grpc_detail.record.grpc_status, Some(5));
+        assert_eq!(grpc_detail.record.display_status(), "gRPC NOT_FOUND (5)");
+        assert!(grpc_detail.record.error_message.is_none());
+
+        // HTTP status filter `--status 200` MUST NOT match the gRPC row (even though HTTP transport status was 200)
+        let http_200_rows = store
+            .query_executions(&HistoryQuery {
+                status: Some(200),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(http_200_rows.len(), 1);
+        assert_eq!(http_200_rows[0].id, "legacy-http-200");
+
+        // HTTP status filter `--status 5` MUST NOT match the gRPC NOT_FOUND (5) row
+        let http_5_rows = store
+            .query_executions(&HistoryQuery {
+                status: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(http_5_rows.is_empty());
+
+        // Explicit gRPC status filter matches the gRPC row
+        let grpc_5_rows = store
+            .query_executions(&HistoryQuery {
+                grpc_status: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(grpc_5_rows.len(), 1);
+        assert_eq!(grpc_5_rows[0].id, "grpc-not-found");
     }
 }

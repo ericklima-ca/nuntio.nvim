@@ -1,4 +1,5 @@
 local Config = require("nuntio.config")
+local Grpc = require("nuntio.grpc")
 
 local M = {}
 
@@ -123,15 +124,26 @@ function M.metric_prefix(kind)
   return ""
 end
 
---- Optional semantic HTTP status icon prefix (empty in minimal/none modes).
----@param status? number
+--- Optional semantic status icon prefix (empty in minimal/none modes).
+--- Accepts either an HTTP status number or a response table (protocol-aware).
+---@param status_or_resp? number|table
 ---@return string
-function M.status_icon(status)
+function M.status_icon(status_or_resp)
   local style = M.icon_style()
   if style == "none" or style == "minimal" then
     return ""
   end
-  local cls = M.status_class(status)
+  local cls
+  if type(status_or_resp) == "table" then
+    if Grpc.is_grpc(status_or_resp) then
+      local code = status_or_resp.grpc_status ~= nil and status_or_resp.grpc_status or status_or_resp.status
+      cls = tonumber(code) == 0 and "2xx" or "error"
+    else
+      cls = M.status_class(status_or_resp.status)
+    end
+  else
+    cls = M.status_class(status_or_resp)
+  end
   if style == "emoji" then
     if cls == "2xx" then return "✅ "
     elseif cls == "3xx" then return "↪ "
@@ -293,11 +305,20 @@ local STATUS_PHRASES = {
   [504] = "Gateway Timeout",
 }
 
---- Format status text (e.g., "200 OK" or "200" when compact).
+--- Format status text (e.g., "200 OK" / "200" for HTTP, "gRPC OK (0)" / "gRPC NOT_FOUND (5)" for gRPC).
 ---@param resp table
 ---@param compact? boolean
 ---@return string
 function M.format_status(resp, compact)
+  if Grpc.is_grpc(resp) then
+    local code = resp.grpc_status ~= nil and resp.grpc_status or resp.status
+    local name = (type(resp.grpc_status_name) == "string" and resp.grpc_status_name ~= "" and resp.grpc_status_name)
+      or (code ~= nil and Grpc.code_name(code))
+      or resp.status_text
+      or "UNKNOWN"
+    return Grpc.format_status(code, name)
+  end
+
   local status = tonumber(resp and resp.status) or 0
   if status == 0 then
     return "ERR"
@@ -322,7 +343,7 @@ function M.sanitize_url(url)
   if not url or url == "" then return "" end
 
   -- Redact userinfo credentials: scheme://user:pass@host -> scheme://***@host
-  local sanitized = url:gsub("^(https?://)([^/@%s]+)@", "%1***@")
+  local sanitized = url:gsub("^([a-zA-Z][a-zA-Z0-9%+%.%-]*://)([^/@%s]+)@", "%1***@")
 
   -- Redact sensitive query parameter values
   local base, query = sanitized:match("^([^%?]+)%?(.*)$")

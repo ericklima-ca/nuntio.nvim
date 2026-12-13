@@ -1,3 +1,7 @@
+use std::fmt;
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use url::Url;
 
 const SENSITIVE_SUBSTRINGS: &[&str] = &[
@@ -327,11 +331,249 @@ pub fn redact_url(raw: &str) -> String {
 
 /// Redact a header value if either its header name or its value looks sensitive.
 pub fn redact_header_value(name: &str, value: &str) -> String {
+    redact_metadata_value(name, value, None)
+}
+
+/// Whether any path segment in a JSONPath or dot-delimited expression looks sensitive.
+pub fn is_sensitive_path(path: &str) -> bool {
+    path.split(['.', '[', ']', '$', '\'', '"', '/'])
+        .any(|seg| !seg.is_empty() && is_sensitive_name(seg))
+}
+
+/// Request-scoped scrubber for known sensitive values (prompted secrets, sensitive
+/// variable values, sensitive request headers/metadata, and encoded/decoded binary
+/// metadata representations).
+///
+/// `Debug` intentionally omits stored secret values.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretScrubber {
+    needles: Vec<String>,
+}
+
+impl fmt::Debug for SecretScrubber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretScrubber")
+            .field("count", &self.needles.len())
+            .finish()
+    }
+}
+
+impl SecretScrubber {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_secrets<I, S>(secrets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut scrubber = Self::new();
+        for secret in secrets {
+            scrubber.add_secret(secret.as_ref());
+        }
+        scrubber
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.needles.is_empty()
+    }
+
+    /// Register a known sensitive value and its common wire encodings (trimmed form,
+    /// scheme-stripped token, and base64 encodings).
+    pub fn add_secret(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.len() < 3 {
+            return;
+        }
+        self.insert_needle(trimmed.to_string());
+
+        if let Some((scheme, rest)) = split_scheme_and_rest(trimmed)
+            && AUTH_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str())
+            && rest.len() >= 3
+        {
+            self.insert_needle(rest.to_string());
+            self.add_base64_variants(rest.as_bytes());
+        }
+
+        self.add_base64_variants(trimmed.as_bytes());
+    }
+
+    /// Register a sensitive binary metadata value (represented as base64 text or raw bytes),
+    /// ensuring both encoded and decoded UTF-8 representations are scrubbed.
+    pub fn add_binary_secret(&mut self, base64_or_text: &str) {
+        let trimmed = base64_or_text.trim();
+        if trimmed.len() >= 3 {
+            self.insert_needle(trimmed.to_string());
+        }
+        if let Some(decoded) = decode_base64_loose(trimmed) {
+            self.add_base64_variants(&decoded);
+            if let Ok(utf8) = std::str::from_utf8(&decoded) {
+                let decoded_trimmed = utf8.trim();
+                if decoded_trimmed.len() >= 3 {
+                    self.insert_needle(decoded_trimmed.to_string());
+                    if let Some((scheme, rest)) = split_scheme_and_rest(decoded_trimmed)
+                        && AUTH_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str())
+                        && rest.len() >= 3
+                    {
+                        self.insert_needle(rest.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_base64_variants(&mut self, raw_bytes: &[u8]) {
+        if raw_bytes.len() < 3 {
+            return;
+        }
+        let std_b64 = STANDARD.encode(raw_bytes);
+        let no_pad = STANDARD_NO_PAD.encode(raw_bytes);
+        self.insert_needle(std_b64);
+        self.insert_needle(no_pad);
+    }
+
+    fn insert_needle(&mut self, needle: String) {
+        if needle.len() < 3 || self.needles.contains(&needle) {
+            return;
+        }
+        self.needles.push(needle);
+        // Longest first so shorter substrings do not leave fragments behind.
+        self.needles
+            .sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    }
+
+    /// Whether `text` contains any registered secret value.
+    pub fn contains_secret(&self, text: &str) -> bool {
+        if text.is_empty() || self.needles.is_empty() {
+            return false;
+        }
+        self.needles.iter().any(|needle| text.contains(needle))
+    }
+
+    /// Scrub JWTs and every registered sensitive value from `text`.
+    pub fn scrub(&self, text: &str) -> String {
+        let mut out = redact_jwts_in_str(text);
+        for needle in &self.needles {
+            if out.contains(needle) {
+                out = out.replace(needle, "<redacted>");
+            }
+        }
+        out
+    }
+}
+
+fn decode_base64_loose(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .ok()
+}
+
+/// Redact a header or gRPC metadata value using name sensitivity, credential heuristics,
+/// binary `-bin` decoded inspection, and an optional request-scoped `SecretScrubber`.
+pub fn redact_metadata_value(name: &str, value: &str, scrubber: Option<&SecretScrubber>) -> String {
     if is_sensitive_name(name) || looks_like_credential(value) {
+        return "<redacted>".to_string();
+    }
+    if let Some(s) = scrubber
+        && s.contains_secret(value)
+    {
+        return "<redacted>".to_string();
+    }
+    if name.to_ascii_lowercase().ends_with("-bin")
+        && let Some(decoded) = decode_base64_loose(value)
+        && let Ok(text) = std::str::from_utf8(&decoded)
+        && (looks_like_credential(text) || scrubber.is_some_and(|s| s.contains_secret(text)))
+    {
+        return "<redacted>".to_string();
+    }
+    match scrubber {
+        Some(s) => s.scrub(value),
+        None => redact_jwts_in_str(value),
+    }
+}
+
+/// Sanitize a server-provided gRPC status message for human-readable output and diagnostics.
+/// Strips ANSI escape sequences and control characters, redacts JWTs, and scrubs
+/// any known request-scoped secrets.
+pub fn sanitize_grpc_message(raw: &str, scrubber: Option<&SecretScrubber>) -> String {
+    const MAX_LEN: usize = 4096;
+    let scrubbed = match scrubber {
+        Some(s) => s.scrub(raw),
+        None => redact_jwts_in_str(raw),
+    };
+    let mut cleaned = String::with_capacity(scrubbed.len().min(MAX_LEN));
+    let mut chars_written = 0usize;
+    let mut last_was_space = false;
+    let mut iter = scrubbed.chars().peekable();
+
+    while let Some(ch) = iter.next() {
+        if ch == '\x1b' {
+            if iter.peek() == Some(&'[') {
+                iter.next();
+                while let Some(&c) = iter.peek() {
+                    iter.next();
+                    if ('\x40'..='\x7e').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let mapped = match ch {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        };
+        let Some(c) = mapped else {
+            continue;
+        };
+        if c == ' ' {
+            if last_was_space || chars_written == 0 {
+                continue;
+            }
+            last_was_space = true;
+        } else {
+            last_was_space = false;
+        }
+        if chars_written >= MAX_LEN {
+            cleaned.push_str("...");
+            break;
+        }
+        cleaned.push(c);
+        chars_written += 1;
+    }
+
+    let trimmed = cleaned.trim_end();
+    if looks_like_credential(trimmed) {
         "<redacted>".to_string()
     } else {
-        redact_jwts_in_str(value)
+        trimmed.to_string()
     }
+}
+
+/// Redact a URL or gRPC target string, handling scheme-less `user:pass@host:port/Service/Method`
+/// targets as well as standard URLs.
+pub fn redact_target(raw: &str, scrubber: Option<&SecretScrubber>) -> String {
+    let mut out = if raw.contains("://") {
+        redact_url(raw)
+    } else {
+        let authority_end = raw.find(['/', '?', '#']).unwrap_or(raw.len());
+        let mut sanitized = raw.to_string();
+        if let Some(at_rel) = raw[..authority_end].rfind('@') {
+            sanitized = format!("<redacted>{}", &raw[at_rel..]);
+        }
+        redact_url(&sanitized)
+    };
+    if let Some(s) = scrubber {
+        out = s.scrub(&out);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -383,5 +625,69 @@ mod tests {
         assert!(!is_sensitive_name("shipping"));
         assert!(is_sensitive_name("api%5Fkey"));
         assert!(is_sensitive_name("apiKey"));
+    }
+
+    #[test]
+    fn scrubber_redacts_non_jwt_sentinels_and_binary_encodings() {
+        let sentinel = "nuntio-sentinel-9f41c8";
+        let b64 = STANDARD.encode(sentinel);
+        let mut scrubber = SecretScrubber::new();
+        scrubber.add_secret(&format!("Bearer {sentinel}"));
+
+        let diag = format!("auth failed for token {sentinel} (b64={b64})");
+        let scrubbed = scrubber.scrub(&diag);
+        assert!(!scrubbed.contains(sentinel));
+        assert!(!scrubbed.contains(&b64));
+        assert!(scrubbed.contains("<redacted>"));
+
+        // Binary metadata carrying a base64-encoded sentinel must be redacted even under a neutral key.
+        assert_eq!(
+            redact_metadata_value("x-custom-bin", &b64, Some(&scrubber)),
+            "<redacted>"
+        );
+
+        // Debug representation must never leak registered secrets.
+        let dbg = format!("{scrubber:?}");
+        assert!(!dbg.contains(sentinel));
+        assert!(!dbg.contains(&b64));
+    }
+
+    #[test]
+    fn scrubber_redacts_decoded_binary_metadata_secrets() {
+        let raw_secret = "opaque-bin-secret-7731";
+        let encoded = STANDARD.encode(raw_secret);
+        let mut scrubber = SecretScrubber::new();
+        scrubber.add_binary_secret(&encoded);
+
+        let msg = format!("upstream rejected {raw_secret} / {encoded}");
+        let scrubbed = sanitize_grpc_message(&msg, Some(&scrubber));
+        assert!(!scrubbed.contains(raw_secret));
+        assert!(!scrubbed.contains(&encoded));
+    }
+
+    #[test]
+    fn sanitize_grpc_message_strips_control_chars_and_preserves_safe_text() {
+        let raw = "user\x1b[31m not\nfound\tfor id 42\x07";
+        let cleaned = sanitize_grpc_message(raw, None);
+        assert_eq!(cleaned, "user not found for id 42");
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains('\x07'));
+    }
+
+    #[test]
+    fn redact_target_strips_schemeless_userinfo() {
+        let target = "alice:sentinel-pass@localhost:50051/pkg.Svc/Call";
+        let redacted = redact_target(target, None);
+        assert!(!redacted.contains("alice"));
+        assert!(!redacted.contains("sentinel-pass"));
+        assert!(redacted.contains("localhost:50051/pkg.Svc/Call"));
+    }
+
+    #[test]
+    fn sensitive_path_detection() {
+        assert!(is_sensitive_path("$.auth.access_token"));
+        assert!(is_sensitive_path("$.users[0].password"));
+        assert!(!is_sensitive_path("$.user.name"));
     }
 }

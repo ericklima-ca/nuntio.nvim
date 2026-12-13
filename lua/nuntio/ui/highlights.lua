@@ -1,3 +1,5 @@
+local Grpc = require("nuntio.grpc")
+
 local M = {}
 
 local ns_id = nil
@@ -28,6 +30,7 @@ local function apply_highlights()
   set_hl("NuntioMethodDelete", { link = "DiagnosticError" })
   set_hl("NuntioMethodHead", { link = "DiagnosticInfo" })
   set_hl("NuntioMethodOptions", { link = "Type" })
+  set_hl("NuntioMethodGrpc", { link = "Special" })
 
   -- HTTP Status Classes (distinct from assertion outcomes)
   set_hl("NuntioStatus1xx", { link = "DiagnosticInfo" })
@@ -207,8 +210,23 @@ function M.get_method_hl(method)
   elseif m == "DELETE" then return "NuntioMethodDelete"
   elseif m == "HEAD" then return "NuntioMethodHead"
   elseif m == "OPTIONS" then return "NuntioMethodOptions"
+  elseif m == "GRPC" then return "NuntioMethodGrpc"
   end
   return "NuntioMethodPost"
+end
+
+--- Get protocol-aware status highlight group for a stored response.
+---@param resp? table
+---@return string
+function M.get_response_status_hl(resp)
+  if Grpc.is_grpc(resp) then
+    local code = resp.grpc_status ~= nil and resp.grpc_status or resp.status
+    if tonumber(code) == 0 then
+      return "NuntioStatus2xx"
+    end
+    return "NuntioStatusError"
+  end
+  return M.get_status_hl(resp and resp.status or 0)
 end
 
 --- Get HTTP status highlight group (separate from assertion outcomes)

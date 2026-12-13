@@ -1,4 +1,5 @@
 local Document = require("nuntio.parser.document")
+local Grpc = require("nuntio.grpc")
 local HeaderChecks = require("nuntio.lsp.header_checks")
 local RequestIndex = require("nuntio.parser.request_index")
 
@@ -106,14 +107,16 @@ function M.get_code_actions(bufnr, lnum)
         command = "nuntio.run",
       },
     })
-    table.insert(actions, {
-      title = "Nuntio: Copy as cURL",
-      kind = "refactor",
-      command = {
-        title = "Copy cURL",
-        command = "nuntio.copy_curl",
-      },
-    })
+    if not Grpc.is_grpc(block) then
+      table.insert(actions, {
+        title = "Nuntio: Copy as cURL",
+        kind = "refactor",
+        command = {
+          title = "Copy cURL",
+          command = "nuntio.copy_curl",
+        },
+      })
+    end
     table.insert(actions, {
       title = "Nuntio: View request response",
       kind = "quickfix",

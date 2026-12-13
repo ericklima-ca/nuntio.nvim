@@ -1,4 +1,6 @@
+local Grpc = require("nuntio.grpc")
 local JsonPath = require("nuntio.parser.jsonpath")
+local Sensitive = require("nuntio.sensitive")
 
 local M = {}
 
@@ -177,6 +179,25 @@ function M.parse(expr)
   return assertion
 end
 
+--- Parse and validate an assertion expression using protocol-aware rules.
+--- Preserves HTTP parsing unchanged while validating gRPC status assertions.
+---@param expr string
+---@param protocol? "http"|"grpc"
+---@return NuntioAssertion|nil assertion, string|nil err
+function M.parse_for_protocol(expr, protocol)
+  local a, err = M.parse(expr)
+  if not a then
+    return nil, err
+  end
+  if protocol == "grpc" and a.subject == "status" then
+    local ok, grpc_err = Grpc.validate_status_assertion(a.op, a.expected)
+    if not ok then
+      return nil, grpc_err
+    end
+  end
+  return a, nil
+end
+
 --- Render any value for display in results
 ---@param v any
 ---@return string
@@ -229,11 +250,28 @@ end
 ---@param response NuntioStoredResponse
 ---@return any
 local function resolve_actual(a, response)
+  local is_grpc = Grpc.is_grpc(response)
   if a.subject == "status" then
+    if is_grpc then
+      local code = response.grpc_status ~= nil and response.grpc_status or response.status
+      local name = (type(response.grpc_status_name) == "string" and response.grpc_status_name ~= "" and response.grpc_status_name)
+        or (code ~= nil and Grpc.code_name(code))
+        or response.status_text
+        or "UNKNOWN"
+      if ((a.op == "==" or a.op == "!=") and type(a.expected) == "string")
+        or a.op == "contains" or a.op == "!contains" or a.op == "matches"
+      then
+        return name
+      end
+      return code
+    end
     return response.status
   elseif a.subject == "duration" then
     return response.time
   elseif a.subject == "header" then
+    if is_grpc then
+      return Grpc.lookup_metadata(response, a.arg)
+    end
     local want = a.arg:lower()
     for k, v in pairs(response.headers or {}) do
       if k:lower() == want then
@@ -260,6 +298,13 @@ end
 ---@param response NuntioStoredResponse
 ---@return boolean ok, any actual, string|nil message
 function M.evaluate(a, response)
+  if Grpc.is_grpc(response) and a.subject == "status" then
+    local valid, grpc_err = Grpc.validate_status_assertion(a.op, a.expected)
+    if not valid then
+      return false, resolve_actual(a, response), grpc_err
+    end
+  end
+
   local actual = resolve_actual(a, response)
   local op = a.op
 
@@ -312,26 +357,70 @@ function M.evaluate(a, response)
   return false, actual, "unsupported operator " .. op
 end
 
+local function subject_is_sensitive(a)
+  if not a then return false end
+  if a.subject == "header" and a.arg then
+    return Sensitive.is_sensitive_name(a.arg)
+  end
+  if a.subject == "body" and a.arg then
+    return Sensitive.is_sensitive_path(a.arg)
+  end
+  return false
+end
+
+local function sanitize_display_value(disp, a, secret_values)
+  if disp == nil or disp == "<missing>" then
+    return disp
+  end
+  if subject_is_sensitive(a) then
+    return "<redacted>"
+  end
+  local unquoted = disp:match('^"(.*)"$') or disp
+  if a and a.subject == "header" and a.arg then
+    if Sensitive.redact_metadata_value(a.arg, unquoted, secret_values) == "<redacted>" then
+      return "<redacted>"
+    end
+  end
+  if Sensitive.looks_like_credential(unquoted) then
+    return "<redacted>"
+  end
+  return Sensitive.redact_text(disp, secret_values)
+end
+
+local function sanitize_expr(raw_expr, a, secret_values)
+  local safe = Sensitive.redact_text(raw_expr, secret_values)
+  if subject_is_sensitive(a) and a.expected_raw and a.expected_raw ~= "" and a.expected_raw ~= "<redacted>" then
+    safe = safe:gsub(vim.pesc(a.expected_raw), "<redacted>")
+  end
+  return safe
+end
+
 --- Parse and evaluate a list of assertion expressions
 ---@param exprs string[]
 ---@param response NuntioStoredResponse
 ---@return NuntioAssertionSummary
 function M.run(exprs, response)
   local summary = { total = 0, passed = 0, failed = 0, results = {} }
+  local protocol = Grpc.is_grpc(response) and "grpc" or "http"
+  local secrets = response and response.secret_values or nil
 
   for _, expr in ipairs(exprs or {}) do
     local result
-    local a, err = M.parse(expr)
+    local a, err = M.parse_for_protocol(expr, protocol)
     if not a then
-      result = { expr = vim.trim(expr or ""), ok = false, message = "syntax error: " .. err }
+      result = {
+        expr = Sensitive.redact_text(vim.trim(expr or ""), secrets),
+        ok = false,
+        message = Sensitive.redact_text("syntax error: " .. err, secrets),
+      }
     else
       local ok, actual, message = M.evaluate(a, response)
       result = {
-        expr = a.raw,
+        expr = sanitize_expr(a.raw, a, secrets),
         ok = ok,
-        actual = display(actual),
-        expected = a.expected ~= nil and display(a.expected) or nil,
-        message = message,
+        actual = sanitize_display_value(display(actual), a, secrets),
+        expected = a.expected ~= nil and sanitize_display_value(display(a.expected), a, secrets) or nil,
+        message = message and Sensitive.redact_text(message, secrets) or nil,
       }
     end
 

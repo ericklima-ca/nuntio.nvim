@@ -1,6 +1,9 @@
 local Config = require("nuntio.config")
+local Grpc = require("nuntio.grpc")
 
 local M = {}
+
+M.GRPC_REQUIRES_NATIVE_ERR = 'gRPC requires transport = "native" and the nuntio binary.'
 
 ---@return "curl"|"native"
 function M.get_name()
@@ -28,6 +31,12 @@ end
 ---@param on_stream? fun(res: NuntioRawResponse)
 ---@return integer job_id
 function M.execute(request, on_complete, on_stream)
+  if Grpc.is_grpc(request) and M.get_name() ~= "native" then
+    vim.schedule(function()
+      on_complete(nil, M.GRPC_REQUIRES_NATIVE_ERR)
+    end)
+    return 0
+  end
   local backend = M.get_backend()
   return backend.execute(request, on_complete, on_stream)
 end

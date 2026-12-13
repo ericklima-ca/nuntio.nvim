@@ -1,6 +1,7 @@
 --- Request header checks shared by diagnostics and code actions:
 --- repeated singleton headers and JSON bodies without a `Content-Type`.
 
+local Grpc = require("nuntio.grpc")
 local Sources = require("nuntio.lsp.sources")
 
 local M = {}
@@ -9,6 +10,9 @@ local M = {}
 ---@param block NuntioBlock
 ---@return { header: table, first: table, conflicting: boolean }[]
 function M.duplicate_singletons(block)
+  if Grpc.is_grpc(block) then
+    return {}
+  end
   local first_seen, issues = {}, {}
   for _, h in ipairs(block.headers_list or {}) do
     local key = (h.name or ""):lower()
@@ -37,7 +41,7 @@ end
 ---@param blocks NuntioBlock[]
 ---@return boolean
 function M.missing_json_content_type(block, blocks)
-  if not block or block.is_shared or block.is_plan then return false end
+  if not block or block.is_shared or block.is_plan or Grpc.is_grpc(block) then return false end
   if block.body_file and block.body_file ~= "" then return false end
   local body = vim.trim(block.body or "")
   local first, last = body:sub(1, 1), body:sub(-1)

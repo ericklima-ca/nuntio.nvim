@@ -357,10 +357,10 @@ X-{{HDR_KEY}}: val-{{ENV_NUM}}
 
     let resolved = resolve_request(&doc, block, &env, &path).unwrap();
     assert_eq!(resolved.name.as_deref(), Some("create_user"));
-    assert_eq!(resolved.method, "POST");
+    assert_eq!(resolved.http_method(), Some("POST"));
     assert_eq!(
-        resolved.url,
-        "http://example.com/search?q=hello%20world&v=from_block&db=alice"
+        resolved.http_url(),
+        Some("http://example.com/search?q=hello%20world&v=from_block&db=alice")
     );
     assert_eq!(resolved.header("X-From-Env"), Some("env-val"));
     assert_eq!(resolved.header("User-Agent"), Some("shared-agent"));
@@ -489,8 +489,8 @@ fn runs_supported_request_from_repo_demo_fixture_while_rejecting_unsupported_one
     )
     .unwrap();
     let resolved = resolve_request(&doc, block, &env, &demo_path).unwrap();
-    assert_eq!(resolved.method, "POST");
-    assert_eq!(resolved.url, "https://httpbin.org/post");
+    assert_eq!(resolved.http_method(), Some("POST"));
+    assert_eq!(resolved.http_url(), Some("https://httpbin.org/post"));
     assert_eq!(resolved.header("User-Agent"), Some("nuntio.nvim/1.0"));
     assert_eq!(resolved.header("X-Demo-Suite"), Some("active"));
     assert_eq!(resolved.header("X-Environment"), Some("dev"));
@@ -554,7 +554,10 @@ GET https://example.com/{{scope}}
     let resolved = resolve_request(&doc, block, &env, &path).unwrap();
 
     // Matches Lua Document.find_shared_block: the last ### Shared block wins.
-    assert_eq!(resolved.url, "https://example.com/from_second_shared");
+    assert_eq!(
+        resolved.http_url(),
+        Some("https://example.com/from_second_shared")
+    );
     assert_eq!(resolved.header("X-Shared"), Some("second"));
     assert_eq!(resolved.header("X-Only-First"), None);
 

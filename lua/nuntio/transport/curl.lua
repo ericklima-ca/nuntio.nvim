@@ -1,5 +1,6 @@
 local Config = require("nuntio.config")
 local EventStream = require("nuntio.transport.event_stream")
+local Grpc = require("nuntio.grpc")
 local Utils = require("nuntio.utils")
 
 local M = {}
@@ -304,6 +305,12 @@ end
 ---@param on_stream? fun(res: NuntioRawResponse) Receives updates for an SSE response
 ---@return integer job_id
 function M.execute(request, on_complete, on_stream)
+  if Grpc.is_grpc(request) then
+    vim.schedule(function()
+      on_complete(nil, 'gRPC requires transport = "native" and the nuntio binary.')
+    end)
+    return 0
+  end
   local cfg = Config.get()
   local stream_output = on_stream ~= nil and EventStream.requested(request.headers)
   local timeout = request.timeout or cfg.timeout or 60000

@@ -880,6 +880,7 @@ fn environment_inspector_temporary_reveal_live_themes_and_scale_responsiveness()
                     request_id: "req-bench".into(),
                     request_fingerprint: "fp".into(),
                     request_name: Some(format!("svc_{i}")),
+                    protocol: nuntio::protocol::Protocol::Http,
                     method: "GET".into(),
                     sanitized_url: format!("https://dev.example.com/svc/{i}"),
                     environment: "dev".into(),

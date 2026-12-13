@@ -5,7 +5,7 @@ use crate::app::sanitize::sanitize_terminal_inline;
 use crate::tui::theme::Theme;
 
 const HTTP_METHODS: &[&str] = &[
-    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
+    "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT", "GRPC",
 ];
 
 /// Detected body syntax for highlighting both read-only views and the inline Body Editor.

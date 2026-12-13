@@ -1,5 +1,6 @@
 local Document = require("nuntio.parser.document")
 local Format = require("nuntio.ui.format")
+local Grpc = require("nuntio.grpc")
 local RequestId = require("nuntio.request_id")
 local Session = require("nuntio.ui.session")
 local Store = require("nuntio.store")
@@ -15,9 +16,15 @@ local diff_counter = 0
 ---@param is_current boolean
 ---@return string
 function M.format_item(resp, idx, is_current)
-  local status = tonumber(resp.status) or 0
-  local s_icon = Format.status_icon(status)
-  local status_str = s_icon .. (status > 0 and string.format("%3d", status) or "ERR")
+  local status_str
+  if Grpc.is_grpc(resp) then
+    local s_icon = Format.status_icon(resp)
+    status_str = s_icon .. Format.format_status(resp, false)
+  else
+    local status = tonumber(resp.status) or 0
+    local s_icon = Format.status_icon(status)
+    status_str = s_icon .. (status > 0 and string.format("%3d", status) or "ERR")
+  end
   local method = (resp.method or "GET"):upper()
   local time_str = os.date("%H:%M:%S", resp.timestamp or os.time())
   local dur_str = Format.metric_prefix("duration") .. Format.format_duration(resp.time or 0)

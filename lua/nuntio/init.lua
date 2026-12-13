@@ -2,9 +2,11 @@ local Config = require("nuntio.config")
 local CurlImport = require("nuntio.parser.curl_import")
 local Document = require("nuntio.parser.document")
 local Env = require("nuntio.env")
+local Grpc = require("nuntio.grpc")
 local Pickers = require("nuntio.ui.pickers")
 local Request = require("nuntio.request")
 local Runner = require("nuntio.runner")
+local Sensitive = require("nuntio.sensitive")
 local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
 local View = require("nuntio.ui.view")
@@ -237,25 +239,46 @@ function M.inspect()
   end
 
   local resolved = Request.resolve(block, doc_vars, buffer_dir, bufnr, shared_block)
-  local curl_str = CurlImport.to_curl_string(resolved)
 
   local lines = {}
   table.insert(lines, "Resolved Request Preview")
   table.insert(lines, "")
-  table.insert(lines, string.format("%s %s %s", resolved.method, resolved.url, resolved.http_version or "HTTP/1.1"))
-  for k, v in pairs(resolved.headers) do
-    table.insert(lines, string.format("%s: %s", k, v))
-  end
-  if resolved.body and resolved.body ~= "" then
-    table.insert(lines, "")
-    for _, l in ipairs(Utils.split_lines(resolved.body)) do
-      table.insert(lines, l)
+  if Grpc.is_grpc(resolved) then
+    table.insert(lines, string.format("GRPC %s", resolved.url))
+    if resolved.grpc_target then
+      table.insert(lines, string.format("# Authority: %s (%s)", resolved.grpc_target.authority, resolved.grpc_target.security))
+      table.insert(lines, string.format("# Service:   %s", resolved.grpc_target.service))
+      table.insert(lines, string.format("# Method:    %s", resolved.grpc_target.method))
     end
+    for _, entry in ipairs(resolved.metadata_entries or {}) do
+      local safe_val = Sensitive.redact_metadata_value(entry.name, entry.value, resolved.secret_values)
+      table.insert(lines, string.format("%s: %s", entry.name, safe_val))
+    end
+    if resolved.body and resolved.body ~= "" then
+      table.insert(lines, "")
+      for _, l in ipairs(Utils.split_lines(resolved.body)) do
+        table.insert(lines, l)
+      end
+    end
+    table.insert(lines, "")
+    table.insert(lines, "# Copy as curl is not available for gRPC requests.")
+  else
+    local curl_str = CurlImport.to_curl_string(resolved)
+    table.insert(lines, string.format("%s %s %s", resolved.method, resolved.url, resolved.http_version or "HTTP/1.1"))
+    for k, v in pairs(resolved.headers) do
+      table.insert(lines, string.format("%s: %s", k, v))
+    end
+    if resolved.body and resolved.body ~= "" then
+      table.insert(lines, "")
+      for _, l in ipairs(Utils.split_lines(resolved.body)) do
+        table.insert(lines, l)
+      end
+    end
+    table.insert(lines, "")
+    table.insert(lines, "Equivalent cURL Command")
+    table.insert(lines, "")
+    table.insert(lines, curl_str)
   end
-  table.insert(lines, "")
-  table.insert(lines, "Equivalent cURL Command")
-  table.insert(lines, "")
-  table.insert(lines, curl_str)
 
   local float_buf = vim.api.nvim_create_buf(false, true)
   vim.b[float_buf].nuntio_buffer_kind = "inspect"
@@ -290,6 +313,11 @@ function M.copy_as_curl()
   local block = Document.get_block_at_line(blocks, lnum)
   if not block then
     vim.notify("Nuntio: no request found at cursor.", vim.log.levels.WARN)
+    return
+  end
+
+  if Grpc.is_grpc(block) then
+    vim.notify("Copy as curl is not available for gRPC requests.", vim.log.levels.WARN)
     return
   end
 

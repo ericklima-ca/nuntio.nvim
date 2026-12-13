@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package nuntio.test.admin;
+
+import "common.proto";
+
+service AdminService {
+  rpc GetInfo (InfoRequest) returns (InfoReply);
+}
+
+message InfoRequest {
+  string component = 1;
+}
+
+message InfoReply {
+  string component = 1;
+  nuntio.test.common.StatusLevel status = 2;
+  nuntio.test.common.NestedDetail detail = 3;
+}

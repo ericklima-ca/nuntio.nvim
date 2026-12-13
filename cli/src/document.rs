@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::protocol::Protocol;
+
 const HTTP_METHODS: &[&str] = &[
     "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
 ];
@@ -54,11 +56,15 @@ pub struct RequestBlock {
     pub heading_line: Option<usize>,
     pub explicit_name: Option<String>,
     pub explicit_name_line: Option<usize>,
+    pub protocol: Protocol,
     pub method: String,
     pub url: String,
     pub url_lines: Vec<usize>,
     pub http_version: Option<String>,
     pub headers: Vec<HeaderEntry>,
+    /// Unmerged, non-deduplicated header/metadata entries preserving repeated keys
+    /// (used for gRPC metadata inheritance from `### Shared` and gRPC blocks).
+    pub raw_headers: Vec<HeaderEntry>,
     pub body: String,
     pub body_lines: Vec<BodyLine>,
     pub body_file: Option<BodyFileSpec>,
@@ -81,11 +87,13 @@ impl RequestBlock {
             heading_line: None,
             explicit_name: None,
             explicit_name_line: None,
+            protocol: Protocol::Http,
             method: "GET".to_string(),
             url: String::new(),
             url_lines: Vec::new(),
             http_version: None,
             headers: Vec::new(),
+            raw_headers: Vec::new(),
             body: String::new(),
             body_lines: Vec::new(),
             body_file: None,
@@ -165,8 +173,16 @@ fn is_http_method(word: &str) -> bool {
     HTTP_METHODS.iter().any(|m| m.eq_ignore_ascii_case(word))
 }
 
+fn is_grpc_method(word: &str) -> bool {
+    word.eq_ignore_ascii_case("GRPC")
+}
+
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn is_header_key_char(b: u8) -> bool {
+    is_ident_char(b) || b == b'.'
 }
 
 fn parse_metadata_line(trimmed: &str) -> Option<(String, String)> {
@@ -205,7 +221,7 @@ fn parse_header_line(trimmed: &str) -> Option<(String, String)> {
     let mut i = 0;
     let mut has_token = false;
     while i < bytes.len() {
-        if is_ident_char(bytes[i]) {
+        if is_header_key_char(bytes[i]) {
             has_token = true;
             i += 1;
         } else if bytes[i..].starts_with(b"{{") {
@@ -222,6 +238,34 @@ fn parse_header_line(trimmed: &str) -> Option<(String, String)> {
     let key = &trimmed[..i];
     let after_key = trimmed[i..].trim_start();
     let val = after_key.strip_prefix(':')?.trim();
+    Some((key.to_string(), val.to_string()))
+}
+
+/// Parse a metadata line in a gRPC request's headers section, capturing standard keys,
+/// dotted keys, template keys, malformed keys, and reserved `:pseudo-header` lines so
+/// the validator can report explicit errors instead of silently ignoring them.
+fn parse_grpc_metadata_line(trimmed: &str) -> Option<(String, String)> {
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('<')
+        || trimmed.starts_with(">>")
+    {
+        return None;
+    }
+    let colon = if let Some(rest) = trimmed.strip_prefix(':') {
+        let rel = rest.find(':')?;
+        1 + rel
+    } else {
+        trimmed.find(':')?
+    };
+    let key = trimmed[..colon].trim();
+    if key.is_empty() {
+        return None;
+    }
+    let val = trimmed[colon + 1..].trim();
     Some((key.to_string(), val.to_string()))
 }
 
@@ -266,7 +310,7 @@ fn is_request_line(trimmed: &str) -> bool {
     if let Some((first_word, rest)) = split_first_word(trimmed)
         && !rest.is_empty()
         && first_word.bytes().all(|b| b.is_ascii_alphabetic())
-        && is_http_method(first_word)
+        && (is_http_method(first_word) || is_grpc_method(first_word))
     {
         return true;
     }
@@ -311,17 +355,22 @@ fn split_trailing_http_version(s: &str) -> (String, Option<String>) {
     (trimmed.to_string(), None)
 }
 
-fn parse_request_line(trimmed: &str) -> (String, String, Option<String>) {
+fn parse_request_line(trimmed: &str) -> (Protocol, String, String, Option<String>) {
     if let Some((first_word, rest)) = split_first_word(trimmed)
         && !rest.is_empty()
         && first_word.bytes().all(|b| b.is_ascii_alphabetic())
-        && is_http_method(first_word)
     {
-        let (url, ver) = split_trailing_http_version(rest);
-        return (first_word.to_ascii_uppercase(), url, ver);
+        if is_grpc_method(first_word) {
+            let (target, ver) = split_trailing_http_version(rest);
+            return (Protocol::Grpc, "GRPC".to_string(), target, ver);
+        }
+        if is_http_method(first_word) {
+            let (url, ver) = split_trailing_http_version(rest);
+            return (Protocol::Http, first_word.to_ascii_uppercase(), url, ver);
+        }
     }
     let (url, ver) = split_trailing_http_version(trimmed);
-    ("GET".to_string(), url, ver)
+    (Protocol::Http, "GET".to_string(), url, ver)
 }
 
 fn parse_redirect_line(trimmed: &str) -> Option<(String, bool)> {
@@ -447,7 +496,8 @@ pub fn parse_document(content: &str) -> ParsedDocument {
 
         // 4. Request line
         if section == Section::PreRequest && is_request_line(trimmed) {
-            let (method, url, ver) = parse_request_line(trimmed);
+            let (protocol, method, url, ver) = parse_request_line(trimmed);
+            current.protocol = protocol;
             current.method = method;
             current.url = url;
             current.url_lines.push(lnum);
@@ -457,8 +507,9 @@ pub fn parse_document(content: &str) -> ParsedDocument {
             continue;
         }
 
-        // 5. Multi-line URL parts or query params before headers
+        // 5. Multi-line URL parts or query params before headers (HTTP only)
         if section == Section::Headers
+            && current.protocol == Protocol::Http
             && current.headers.is_empty()
             && (trimmed.starts_with('/') || trimmed.starts_with('?') || trimmed.starts_with('&'))
         {
@@ -467,10 +518,26 @@ pub fn parse_document(content: &str) -> ParsedDocument {
             continue;
         }
 
-        // 6. Headers (Key: Value)
-        if (section == Section::Headers || current.is_shared)
+        // 6. Headers / gRPC metadata (Key: Value)
+        if section == Section::Headers && current.protocol == Protocol::Grpc {
+            if let Some((hkey, hval)) = parse_grpc_metadata_line(trimmed) {
+                let entry = HeaderEntry {
+                    name: hkey,
+                    value: hval,
+                    line: lnum,
+                };
+                current.raw_headers.push(entry.clone());
+                current.headers.push(entry);
+                continue;
+            }
+        } else if (section == Section::Headers || current.is_shared)
             && let Some((hkey, mut hval)) = parse_header_line(trimmed)
         {
+            current.raw_headers.push(HeaderEntry {
+                name: hkey.clone(),
+                value: hval.clone(),
+                line: lnum,
+            });
             if hkey.eq_ignore_ascii_case("cookie") {
                 if let Some(existing) = current
                     .headers

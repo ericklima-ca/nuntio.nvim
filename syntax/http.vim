@@ -57,12 +57,13 @@ syn keyword httpMethodHead HEAD containedin=httpUrl
 syn keyword httpMethodOptions OPTIONS containedin=httpUrl
 syn keyword httpMethodConnect CONNECT containedin=httpUrl
 syn keyword httpMethodTrace TRACE containedin=httpUrl
+syn keyword httpMethodGrpc GRPC containedin=httpUrl
 
 " HTTP Version
 syn match httpVersion "HTTP\/[0-9]\+\(\.[0-9]\+\)\?"
 
 " URLs and Query Parameters
-syn match httpUrl "\(https\?:\/\/\|\/\|}}\zs\/\)[^ \t\r\n]*" contains=httpVariable,httpQueryKey,httpQueryDelimiter
+syn match httpUrl "\(\(https\?\|grpcs\?\):\/\/\|\/\|}}\zs\/\)[^ \t\r\n]*" contains=httpVariable,httpQueryKey,httpQueryDelimiter
 syn match httpQueryDelimiter "[?&=]" contained
 syn match httpQueryKey "[?&]\zs[a-zA-Z0-9_\-]\+" contained
 
@@ -105,6 +106,7 @@ hi def link httpMethodHead NuntioMethodHead
 hi def link httpMethodOptions NuntioMethodOptions
 hi def link httpMethodConnect Keyword
 hi def link httpMethodTrace Keyword
+hi def link httpMethodGrpc NuntioMethodGrpc
 
 hi def link httpDocVarName NuntioDocVar
 hi def link httpOperator Operator

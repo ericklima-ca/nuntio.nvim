@@ -1,0 +1,95 @@
+# Unary gRPC Example Document (Beta)
+#
+# Start the local deterministic test server in another terminal:
+#   cargo run --manifest-path cli/Cargo.toml --example grpc_test_server -- --port 50051
+#
+# Run requests with the Nuntio CLI:
+#   nuntio list examples/grpc.http
+#   nuntio run examples/grpc.http hello
+#   nuntio run examples/grpc.http echo_metadata --output json
+#   nuntio run examples/grpc.http expected_not_found
+#   nuntio run examples/grpc.http chained_echo
+#   nuntio run examples/grpc.http admin_info
+#
+# In Neovim, enable the native transport first:
+#   require("nuntio").setup({ transport = "native" })
+
+@grpc_host = localhost:50051
+@request_id = demo-req-001
+
+### 1. SayHello (unary plaintext gRPC with status and JSON body assertions)
+# @name hello
+# @assert status == OK
+# @assert status == 0
+# @assert header x-shared-meta == from-trailer
+# @assert header x-trace-bin == AQID
+# @assert body $.message == "Hello, Ada!"
+GRPC {{grpc_host}}/nuntio.test.v1.EchoService/SayHello
+x-request-id: {{request_id}}
+
+{
+  "name": "Ada"
+}
+
+### 2. Echo with repeated metadata, binary (-bin) metadata, and canonical protobuf JSON
+# @name echo_metadata
+# @assert status == OK
+# @assert header x-echo-trailer == complete
+# @assert body $.level == "ACTIVE"
+# @assert body $.bigSigned == "-9007199254740993"
+GRPC {{grpc_host}}/nuntio.test.v1.EchoService/Echo
+x-tag: alpha
+x-tag: beta
+x-payload-bin: aGVsbG8=
+
+{
+  "text": "Canonical protobuf JSON",
+  "bigSigned": "-9007199254740993",
+  "level": "ACTIVE",
+  "rawBytes": "AQID",
+  "detail": {
+    "label": "example",
+    "counter": "42"
+  },
+  "tags": ["unary", "reflection"],
+  "scores": {
+    "nuntio": 100
+  }
+}
+
+### 3. Expected non-OK status (completed RPC returning NOT_FOUND with empty body)
+# @name expected_not_found
+# @assert status == NOT_FOUND
+# @assert status == 5
+# @assert status >= 5
+# @assert header x-fail-trailer == errored
+# @assert body $.message !exists
+GRPC {{grpc_host}}/nuntio.test.v1.EchoService/Fail
+
+{
+  "code": 5,
+  "message": "entity 42 was not found"
+}
+
+### 4. Chained gRPC -> gRPC request (consumes body and trailer metadata from `hello`)
+# @name chained_echo
+# @assert status == OK
+# @assert body $.text == "Hello, Ada!"
+GRPC {{grpc_host}}/nuntio.test.v1.EchoService/Echo
+x-from-hello: {{hello.response.headers.x-shared-meta}}
+
+{
+  "text": "{{hello.response.body.$.message}}",
+  "level": "ACTIVE"
+}
+
+### 5. Second service on the same authority (incremental reflection discovery)
+# @name admin_info
+# @assert status == OK
+# @assert body $.status == "ACTIVE"
+# @assert body $.detail.label == "admin:greeter"
+GRPC {{grpc_host}}/nuntio.test.admin.AdminService/GetInfo
+
+{
+  "component": "greeter"
+}

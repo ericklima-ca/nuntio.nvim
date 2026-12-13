@@ -60,10 +60,19 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         }
         Some(InspectedResponse::Historical(detail)) => {
             let rec = &detail.record;
-            let status_part = rec
-                .status
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| rec.completion_state.as_str().to_uppercase());
+            let status_part = match rec.protocol {
+                crate::protocol::Protocol::Grpc => {
+                    if rec.grpc_status.is_some() {
+                        rec.display_status()
+                    } else {
+                        rec.completion_state.as_str().to_uppercase()
+                    }
+                }
+                crate::protocol::Protocol::Http => rec
+                    .status
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| rec.completion_state.as_str().to_uppercase()),
+            };
             let dur = rec
                 .total_ms
                 .map(|m| format!("{m}ms"))
@@ -916,10 +925,12 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 ),
                 ("State", rec.completion_state.as_str().to_string()),
                 (
-                    "HTTP Status",
-                    rec.status
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "-".into()),
+                    if rec.protocol == crate::protocol::Protocol::Grpc {
+                        "gRPC Status"
+                    } else {
+                        "HTTP Status"
+                    },
+                    rec.display_status(),
                 ),
                 (
                     "HTTP Version",
@@ -1120,14 +1131,21 @@ fn render_response_history_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
             } else {
                 theme.background
             };
-            let status_str = rec
-                .status
-                .map(|s| format!("{s:<3}"))
-                .unwrap_or_else(|| "---".into());
-            let status_color = rec
-                .status
-                .map(|s| theme.status_color(s))
-                .unwrap_or(theme.error);
+            let (status_str, status_color) = match rec.protocol {
+                crate::protocol::Protocol::Grpc => match rec.grpc_status {
+                    Some(0) => ("OK ".to_string(), theme.success),
+                    Some(c) => (format!("g{c:<2}"), theme.error),
+                    None => ("---".to_string(), theme.error),
+                },
+                crate::protocol::Protocol::Http => (
+                    rec.status
+                        .map(|s| format!("{s:<3}"))
+                        .unwrap_or_else(|| "---".into()),
+                    rec.status
+                        .map(|s| theme.status_color(s))
+                        .unwrap_or(theme.error),
+                ),
+            };
             let dur = rec
                 .total_ms
                 .map(|m| format!("{m:>5}ms"))

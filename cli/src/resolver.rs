@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,7 +8,7 @@ use http::{HeaderName, HeaderValue, Method, Version};
 use url::Url;
 use uuid::Uuid;
 
-use crate::assertions::parse_assertion;
+use crate::assertions::parse_assertion_for_protocol;
 use crate::chain::{
     ChainResolveError, ChainStore, parse_export_directives, resolve_chain_expression,
     resolve_rel_path,
@@ -15,7 +17,12 @@ use crate::curl::validate_curl_flag;
 use crate::document::{BodyLine, ParsedDocument, RequestBlock};
 use crate::env::ResolvedEnv;
 use crate::error::NuntioError;
-use crate::redact::{redact_header_value, redact_url};
+use crate::grpc::{parse_grpc_target, validate_metadata_entry};
+use crate::protocol::{GrpcTarget, Protocol};
+use crate::redact::{
+    SecretScrubber, is_sensitive_name, is_sensitive_path, looks_like_credential,
+    redact_header_value, redact_metadata_value, redact_target, redact_url,
+};
 use crate::transport::TransportMode;
 use crate::vars::{DEFAULT_MAX_DEPTH, VarIssue, interpolate_with_resolver};
 
@@ -31,25 +38,255 @@ pub struct CurlFlag {
     pub value: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Protocol-specific request target representation preventing inconsistent HTTP/gRPC states.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ResolvedTarget {
+    Http {
+        method: String,
+        url: String,
+        http_version: Option<Version>,
+        curl_flags: Vec<CurlFlag>,
+        cookie_jar: Option<PathBuf>,
+    },
+    Grpc(GrpcTarget),
+    /// Non-executable preview-only gRPC target (contains preview placeholders).
+    GrpcPreview(String),
+}
+
+impl ResolvedTarget {
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            Self::Http { .. } => Protocol::Http,
+            Self::Grpc(_) | Self::GrpcPreview(_) => Protocol::Grpc,
+        }
+    }
+}
+
+impl fmt::Debug for ResolvedTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http {
+                method,
+                url,
+                http_version,
+                curl_flags,
+                cookie_jar,
+            } => f
+                .debug_struct("Http")
+                .field("method", method)
+                .field("url", &redact_url(url))
+                .field("http_version", http_version)
+                .field("curl_flags_count", &curl_flags.len())
+                .field("has_cookie_jar", &cookie_jar.is_some())
+                .finish(),
+            Self::Grpc(target) => f.debug_tuple("Grpc").field(target).finish(),
+            Self::GrpcPreview(raw) => f
+                .debug_tuple("GrpcPreview")
+                .field(&redact_target(raw, None))
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedRequest {
     pub name: Option<String>,
-    pub method: String,
-    pub url: String,
-    pub http_version: Option<Version>,
+    pub target: ResolvedTarget,
     pub headers: Vec<ResolvedHeader>,
     pub body: Vec<u8>,
-    pub curl_flags: Vec<CurlFlag>,
-    pub cookie_jar: Option<PathBuf>,
+    /// Known sensitive values collected during resolution for scrubbing diagnostics and messages.
+    pub secret_values: Vec<String>,
+}
+
+impl fmt::Debug for ResolvedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scrubber = self.secret_scrubber();
+        let redacted_headers: Vec<(&str, String)> = self
+            .headers
+            .iter()
+            .map(|h| {
+                (
+                    h.name.as_str(),
+                    redact_metadata_value(&h.name, &h.value, Some(&scrubber)),
+                )
+            })
+            .collect();
+        f.debug_struct("ResolvedRequest")
+            .field("name", &self.name)
+            .field("target", &self.target)
+            .field("headers", &redacted_headers)
+            .field("body_len", &self.body.len())
+            .field("secret_count", &self.secret_values.len())
+            .finish()
+    }
 }
 
 impl ResolvedRequest {
+    #[allow(clippy::too_many_arguments)]
+    pub fn http(
+        name: Option<String>,
+        method: impl Into<String>,
+        url: impl Into<String>,
+        http_version: Option<Version>,
+        headers: Vec<ResolvedHeader>,
+        body: Vec<u8>,
+        curl_flags: Vec<CurlFlag>,
+        cookie_jar: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            name,
+            target: ResolvedTarget::Http {
+                method: method.into(),
+                url: url.into(),
+                http_version,
+                curl_flags,
+                cookie_jar,
+            },
+            headers,
+            body,
+            secret_values: Vec::new(),
+        }
+    }
+
+    pub fn grpc(
+        name: Option<String>,
+        target: GrpcTarget,
+        metadata: Vec<ResolvedHeader>,
+        body: Vec<u8>,
+    ) -> Self {
+        Self {
+            name,
+            target: ResolvedTarget::Grpc(target),
+            headers: metadata,
+            body,
+            secret_values: Vec::new(),
+        }
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        self.target.protocol()
+    }
+
+    pub fn method_label(&self) -> &str {
+        match &self.target {
+            ResolvedTarget::Http { method, .. } => method.as_str(),
+            ResolvedTarget::Grpc(_) | ResolvedTarget::GrpcPreview(_) => "GRPC",
+        }
+    }
+
+    pub fn target_display(&self) -> String {
+        match &self.target {
+            ResolvedTarget::Http { url, .. } => url.clone(),
+            ResolvedTarget::Grpc(target) => target.canonical_display(),
+            ResolvedTarget::GrpcPreview(raw) => raw.clone(),
+        }
+    }
+
+    pub fn redacted_target(&self) -> String {
+        let scrubber = self.secret_scrubber();
+        match &self.target {
+            ResolvedTarget::Http { url, .. } => redact_target(url, Some(&scrubber)),
+            ResolvedTarget::Grpc(target) => target.canonical_display(),
+            ResolvedTarget::GrpcPreview(raw) => redact_target(raw, Some(&scrubber)),
+        }
+    }
+
+    pub fn http_method(&self) -> Option<&str> {
+        match &self.target {
+            ResolvedTarget::Http { method, .. } => Some(method.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn http_url(&self) -> Option<&str> {
+        match &self.target {
+            ResolvedTarget::Http { url, .. } => Some(url.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn http_version(&self) -> Option<Version> {
+        match &self.target {
+            ResolvedTarget::Http { http_version, .. } => *http_version,
+            _ => None,
+        }
+    }
+
+    pub fn curl_flags(&self) -> &[CurlFlag] {
+        match &self.target {
+            ResolvedTarget::Http { curl_flags, .. } => curl_flags.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn cookie_jar(&self) -> Option<&Path> {
+        match &self.target {
+            ResolvedTarget::Http { cookie_jar, .. } => cookie_jar.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Assign a default HTTP cookie jar path when this is an HTTP request without an explicit jar.
+    /// No-op for non-HTTP protocols.
+    pub fn set_http_cookie_jar_if_unset(&mut self, path: PathBuf) {
+        if let ResolvedTarget::Http { cookie_jar, .. } = &mut self.target
+            && cookie_jar.is_none()
+        {
+            *cookie_jar = Some(path);
+        }
+    }
+
+    pub fn grpc_target(&self) -> Option<&GrpcTarget> {
+        match &self.target {
+            ResolvedTarget::Grpc(target) => Some(target),
+            _ => None,
+        }
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .rev()
             .find(|h| h.name.eq_ignore_ascii_case(name))
             .map(|h| h.value.as_str())
+    }
+
+    /// Build a request-scoped `SecretScrubber` from explicitly tracked secret values
+    /// and any sensitive request headers/metadata (including binary `-bin` metadata).
+    pub fn secret_scrubber(&self) -> SecretScrubber {
+        let mut scrubber = SecretScrubber::new();
+        for secret in &self.secret_values {
+            scrubber.add_secret(secret);
+        }
+        for h in &self.headers {
+            let is_bin = h.name.to_ascii_lowercase().ends_with("-bin");
+            if is_sensitive_name(&h.name) || looks_like_credential(&h.value) {
+                if is_bin {
+                    scrubber.add_binary_secret(&h.value);
+                } else {
+                    scrubber.add_secret(&h.value);
+                }
+            } else if is_bin {
+                // Also inspect decoded `-bin` text in case it carries credentials.
+                let mut temp = SecretScrubber::new();
+                temp.add_binary_secret(&h.value);
+                if let Ok(decoded) = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    h.value.trim(),
+                )
+                .or_else(|_| {
+                    base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD_NO_PAD,
+                        h.value.trim(),
+                    )
+                }) && let Ok(text) = std::str::from_utf8(&decoded)
+                    && looks_like_credential(text)
+                {
+                    scrubber.add_binary_secret(&h.value);
+                }
+            }
+        }
+        scrubber
     }
 }
 
@@ -186,6 +423,7 @@ fn check_unsupported_metadata(
     block: &RequestBlock,
     source_path: &Path,
     mode: TransportMode,
+    protocol: Protocol,
 ) -> Result<(), NuntioError> {
     for (key, entries) in &block.metadata {
         let Some(first) = entries.first() else {
@@ -201,19 +439,26 @@ fn check_unsupported_metadata(
             });
         }
 
-        // Supported standalone directives:
-        if matches!(
-            key.as_str(),
-            "no-cookie-jar"
-                | "cookie-jar"
-                | "assert"
-                | "prompt"
-                | "secret"
-                | "env-json-key"
-                | "env-header-key"
-                | "jq"
-                | "openapi"
-        ) {
+        let is_protocol_allowed = match protocol {
+            Protocol::Http => matches!(
+                key.as_str(),
+                "no-cookie-jar"
+                    | "cookie-jar"
+                    | "assert"
+                    | "prompt"
+                    | "secret"
+                    | "env-json-key"
+                    | "env-header-key"
+                    | "jq"
+                    | "openapi"
+            ),
+            Protocol::Grpc => matches!(
+                key.as_str(),
+                "assert" | "prompt" | "secret" | "env-json-key" | "env-header-key" | "jq"
+            ),
+        };
+
+        if is_protocol_allowed {
             // Validate non-empty arguments for directives requiring them
             for entry in entries {
                 if key == "env-json-key" || key == "env-header-key" {
@@ -247,7 +492,7 @@ fn check_unsupported_metadata(
             continue;
         }
 
-        if mode == TransportMode::Curl {
+        if protocol == Protocol::Http && mode == TransportMode::Curl {
             if key == "cookie-jar" {
                 continue;
             }
@@ -272,22 +517,43 @@ fn check_unsupported_metadata(
             }
         }
 
-        let detail = match key.as_str() {
-            "cookie-jar" => {
-                "cookie jar persistence (# @cookie-jar) is not supported by the native transport (use --transport curl)"
-                    .to_string()
+        let detail = if protocol == Protocol::Grpc {
+            match key.as_str() {
+                "cookie-jar" | "no-cookie-jar" => {
+                    "cookie directives are HTTP-only and not supported for gRPC requests"
+                        .to_string()
+                }
+                "openapi" => {
+                    "# @openapi is HTTP-only and not supported for gRPC requests".to_string()
+                }
+                "load" | "data" | "scenario" | "steps" | "think" | "load-mix" => {
+                    "load-testing directives are not supported for gRPC requests".to_string()
+                }
+                k if k.starts_with("curl-") => {
+                    "curl directives (# @curl-*) are HTTP-only and not supported for gRPC requests"
+                        .to_string()
+                }
+                _ => format!("directive '{feature}' is not supported for gRPC requests"),
             }
-            "load" | "data" | "scenario" | "steps" | "think" | "load-mix" => {
-                "load-testing directives are not supported for single-request execution".to_string()
+        } else {
+            match key.as_str() {
+                "cookie-jar" => {
+                    "cookie jar persistence (# @cookie-jar) is not supported by the native transport (use --transport curl)"
+                        .to_string()
+                }
+                "load" | "data" | "scenario" | "steps" | "think" | "load-mix" => {
+                    "load-testing directives are not supported for single-request execution"
+                        .to_string()
+                }
+                k if k.starts_with("curl-") => {
+                    let raw_flag = &k[5..];
+                    let cli_flag = format_curl_option_name(raw_flag);
+                    format!(
+                        "curl option '{cli_flag}' is incompatible with native transport (use --transport curl)"
+                    )
+                }
+                _ => format!("directive '{feature}' is not supported in this release"),
             }
-            k if k.starts_with("curl-") => {
-                let raw_flag = &k[5..];
-                let cli_flag = format_curl_option_name(raw_flag);
-                format!(
-                    "curl option '{cli_flag}' is incompatible with native transport (use --transport curl)"
-                )
-            }
-            _ => format!("directive '{feature}' is not supported in this release"),
         };
 
         return Err(NuntioError::UnsupportedFeature {
@@ -662,31 +928,59 @@ pub fn resolve_request_plan(
 ) -> Result<ResolvedExecutionPlan, NuntioError> {
     let shared_block = doc.shared_block();
     let mode = ctx.mode;
+    let protocol = block.protocol;
     let base_dir = source_path.parent().unwrap_or_else(|| Path::new("."));
+
+    // 0. Transport preflight for gRPC requests
+    if protocol == Protocol::Grpc && mode == TransportMode::Curl && !ctx.preview_mode {
+        return Err(NuntioError::UnsupportedFeature {
+            path: source_path.to_path_buf(),
+            line: block.icon_line,
+            feature: "--transport curl".to_string(),
+            detail: "gRPC requests require the native transport (--transport curl is not supported for gRPC)"
+                .to_string(),
+        });
+    }
 
     // 1. Pre-flight check for unsupported metadata on shared block and selected block
     if let Some(shared) = shared_block {
-        check_unsupported_metadata(shared, source_path, mode)?;
+        check_unsupported_metadata(shared, source_path, mode, protocol)?;
     }
-    check_unsupported_metadata(block, source_path, mode)?;
+    check_unsupported_metadata(block, source_path, mode, protocol)?;
 
-    let http_version = parse_http_version(
-        block.http_version.as_deref(),
-        source_path,
-        block.icon_line,
-        mode,
-    )?;
-
-    // Validate HTTP method
-    let method_upper = block.method.to_ascii_uppercase();
-    if Method::from_bytes(method_upper.as_bytes()).is_err() {
-        return Err(NuntioError::Resolution {
-            path: source_path.to_path_buf(),
-            line: Some(block.icon_line),
-            field: "method".to_string(),
-            detail: format!("invalid HTTP method '{method_upper}'"),
-        });
-    }
+    let (http_version, method_upper) = match protocol {
+        Protocol::Http => {
+            let ver = parse_http_version(
+                block.http_version.as_deref(),
+                source_path,
+                block.icon_line,
+                mode,
+            )?;
+            let method_upper = block.method.to_ascii_uppercase();
+            if Method::from_bytes(method_upper.as_bytes()).is_err() {
+                return Err(NuntioError::Resolution {
+                    path: source_path.to_path_buf(),
+                    line: Some(block.icon_line),
+                    field: "method".to_string(),
+                    detail: format!("invalid HTTP method '{method_upper}'"),
+                });
+            }
+            (ver, method_upper)
+        }
+        Protocol::Grpc => {
+            if let Some(ver) = &block.http_version {
+                return Err(NuntioError::Resolution {
+                    path: source_path.to_path_buf(),
+                    line: Some(block.icon_line),
+                    field: "request line".to_string(),
+                    detail: format!(
+                        "HTTP version suffix '{ver}' is not allowed on GRPC request lines"
+                    ),
+                });
+            }
+            (None, "GRPC".to_string())
+        }
+    };
 
     // 2. Merge variables: document -> shared -> selected block, plus prompt answers & exported chain vars
     let mut in_file_vars = merge_variables(doc, shared_block, block);
@@ -702,11 +996,44 @@ pub fn resolve_request_plan(
         }
     }
 
+    // Collect known sensitive variable values for request-scoped secret scrubbing.
+    let prompt_specs = collect_prompt_specs(doc, block);
+    let mut tracked_secrets: Vec<String> = Vec::new();
+    let mut record_secret = |val: &str| {
+        let trimmed = val.trim();
+        if trimmed.len() >= 3 && !tracked_secrets.iter().any(|s| s == trimmed) {
+            tracked_secrets.push(trimmed.to_string());
+        }
+    };
+    for spec in &prompt_specs {
+        if spec.is_secret {
+            if let Some(v) = in_file_vars.get(&spec.var_name) {
+                record_secret(v);
+            } else if let Some(serde_json::Value::String(s)) =
+                effective_env_vars.get(&spec.var_name)
+            {
+                record_secret(s);
+            }
+        }
+    }
+    for (k, v) in &in_file_vars {
+        if is_sensitive_name(k) || looks_like_credential(v) {
+            record_secret(v);
+        }
+    }
+    for (k, v) in &effective_env_vars {
+        if let serde_json::Value::String(s) = v
+            && (is_sensitive_name(k) || looks_like_credential(s))
+        {
+            record_secret(s);
+        }
+    }
+
     // Check required `# @prompt` / `# @secret` values are present when not in preview mode.
     // In preview mode, inject non-mutating placeholder values for missing prompts and unexecuted
     // `# @env-json-key` / `# @env-header-key` exports so the Request Preview tab stays readable.
     if ctx.preview_mode {
-        for spec in collect_prompt_specs(doc, block) {
+        for spec in prompt_specs {
             if !in_file_vars.contains_key(&spec.var_name)
                 && !effective_env_vars.contains_key(&spec.var_name)
             {
@@ -734,7 +1061,7 @@ pub fn resolve_request_plan(
             }
         }
     } else {
-        for spec in collect_prompt_specs(doc, block) {
+        for spec in prompt_specs {
             let supplied = in_file_vars.contains_key(&spec.var_name)
                 || effective_env_vars.contains_key(&spec.var_name);
             if !supplied {
@@ -755,7 +1082,8 @@ pub fn resolve_request_plan(
         }
     }
 
-    // Build optional chaining closure
+    // Build optional chaining closure (tracking any chained values from sensitive paths)
+    let chained_secrets: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let chain_fn = |expr: &str| -> Result<String, ChainResolveError> {
         let Some(store) = ctx.chain_store else {
             let req_name = crate::vars::parse_request_reference(expr)
@@ -763,7 +1091,11 @@ pub fn resolve_request_plan(
                 .unwrap_or_else(|| expr.to_string());
             return Err(ChainResolveError::PrerequisiteNotExecuted(req_name));
         };
-        resolve_chain_expression(expr, doc, source_path, store)
+        let resolved = resolve_chain_expression(expr, doc, source_path, store)?;
+        if is_sensitive_path(expr) || looks_like_credential(&resolved) {
+            chained_secrets.borrow_mut().push(resolved.clone());
+        }
+        Ok(resolved)
     };
     type ChainResolverFn<'a> = &'a dyn Fn(&str) -> Result<String, ChainResolveError>;
     let chain_opt: Option<ChainResolverFn<'_>> = if ctx.chain_store.is_some() || ctx.preview_mode {
@@ -783,153 +1115,295 @@ pub fn resolve_request_plan(
         )
     };
 
-    // 3. Interpolate and validate URL
-    let mut resolved_url = interp(&block.url)
-        .map_err(|issue| var_issue_to_error(issue, source_path, Some(block.icon_line), "url"))?;
-    if !ctx.preview_mode {
-        resolved_url = resolved_url.replace(' ', "%20");
-    }
+    // 3. Interpolate and validate target (protocol-aware)
+    let mut resolved_http_url: Option<String> = None;
+    let mut resolved_grpc_target: Option<ResolvedTarget> = None;
 
-    if !ctx.preview_mode {
-        let parsed_url = Url::parse(&resolved_url).map_err(|e| {
-            let detail = if block.url.contains("{{") {
-                format!("could not parse resolved URL: {e}")
+    match protocol {
+        Protocol::Http => {
+            let mut resolved_url = interp(&block.url).map_err(|issue| {
+                var_issue_to_error(issue, source_path, Some(block.icon_line), "url")
+            })?;
+            if !ctx.preview_mode {
+                resolved_url = resolved_url.replace(' ', "%20");
+            }
+
+            if !ctx.preview_mode {
+                let parsed_url = Url::parse(&resolved_url).map_err(|e| {
+                    let detail = if block.url.contains("{{") {
+                        format!("could not parse resolved URL: {e}")
+                    } else {
+                        format!("could not parse URL '{}': {e}", redact_url(&resolved_url))
+                    };
+                    NuntioError::Resolution {
+                        path: source_path.to_path_buf(),
+                        line: Some(block.icon_line),
+                        field: "url".to_string(),
+                        detail,
+                    }
+                })?;
+
+                match parsed_url.scheme() {
+                    "http" | "https" => {}
+                    scheme => {
+                        return Err(NuntioError::Resolution {
+                            path: source_path.to_path_buf(),
+                            line: Some(block.icon_line),
+                            field: "url".to_string(),
+                            detail: format!(
+                                "unsupported URL scheme '{scheme}' in '{}' (expected http or https)",
+                                redact_url(&resolved_url)
+                            ),
+                        });
+                    }
+                }
+                if parsed_url.host_str().is_none() {
+                    return Err(NuntioError::Resolution {
+                        path: source_path.to_path_buf(),
+                        line: Some(block.icon_line),
+                        field: "url".to_string(),
+                        detail: format!("URL '{}' is missing a host", redact_url(&resolved_url)),
+                    });
+                }
+            }
+            resolved_http_url = Some(resolved_url);
+        }
+        Protocol::Grpc => {
+            let resolved_raw_target = interp(&block.url).map_err(|issue| {
+                var_issue_to_error(issue, source_path, Some(block.icon_line), "gRPC target")
+            })?;
+            let mut scrubber = SecretScrubber::from_secrets(&tracked_secrets);
+            for s in chained_secrets.borrow().iter() {
+                scrubber.add_secret(s);
+            }
+            if ctx.preview_mode {
+                resolved_grpc_target = Some(match parse_grpc_target(&resolved_raw_target) {
+                    Ok(t) => ResolvedTarget::Grpc(t),
+                    Err(_) => ResolvedTarget::GrpcPreview(resolved_raw_target),
+                });
             } else {
-                format!("could not parse URL '{}': {e}", redact_url(&resolved_url))
-            };
-            NuntioError::Resolution {
-                path: source_path.to_path_buf(),
-                line: Some(block.icon_line),
-                field: "url".to_string(),
-                detail,
+                let target = parse_grpc_target(&resolved_raw_target).map_err(|e| {
+                    NuntioError::Resolution {
+                        path: source_path.to_path_buf(),
+                        line: Some(block.icon_line),
+                        field: "gRPC target".to_string(),
+                        detail: scrubber.scrub(&e.message),
+                    }
+                })?;
+                resolved_grpc_target = Some(ResolvedTarget::Grpc(target));
             }
-        })?;
-
-        match parsed_url.scheme() {
-            "http" | "https" => {}
-            scheme => {
-                return Err(NuntioError::Resolution {
-                    path: source_path.to_path_buf(),
-                    line: Some(block.icon_line),
-                    field: "url".to_string(),
-                    detail: format!(
-                        "unsupported URL scheme '{scheme}' in '{}' (expected http or https)",
-                        redact_url(&resolved_url)
-                    ),
-                });
-            }
-        }
-        if parsed_url.host_str().is_none() {
-            return Err(NuntioError::Resolution {
-                path: source_path.to_path_buf(),
-                line: Some(block.icon_line),
-                field: "url".to_string(),
-                detail: format!("URL '{}' is missing a host", redact_url(&resolved_url)),
-            });
         }
     }
 
-    // 4. Merge headers case-insensitively: env default_headers -> shared -> block
-    let mut raw_headers: Vec<SourcedHeader> = Vec::new();
-    for eh in &env.default_headers {
-        merge_sourced_header(
-            &mut raw_headers,
-            SourcedHeader {
-                name: eh.name.clone(),
-                value: eh.value.clone(),
-                source_path: eh.source_file.clone(),
-                line: None,
-            },
-        );
-    }
-    if let Some(shared) = shared_block {
-        for sh in &shared.headers {
-            merge_sourced_header(
-                &mut raw_headers,
-                SourcedHeader {
-                    name: sh.name.clone(),
-                    value: sh.value.clone(),
-                    source_path: source_path.to_path_buf(),
-                    line: Some(sh.line),
-                },
+    // 4. Merge headers / gRPC metadata
+    let mut final_headers: Vec<ResolvedHeader> = match protocol {
+        Protocol::Http => {
+            let mut raw_headers: Vec<SourcedHeader> = Vec::new();
+            for eh in &env.default_headers {
+                merge_sourced_header(
+                    &mut raw_headers,
+                    SourcedHeader {
+                        name: eh.name.clone(),
+                        value: eh.value.clone(),
+                        source_path: eh.source_file.clone(),
+                        line: None,
+                    },
+                );
+            }
+            if let Some(shared) = shared_block {
+                for sh in &shared.headers {
+                    merge_sourced_header(
+                        &mut raw_headers,
+                        SourcedHeader {
+                            name: sh.name.clone(),
+                            value: sh.value.clone(),
+                            source_path: source_path.to_path_buf(),
+                            line: Some(sh.line),
+                        },
+                    );
+                }
+            }
+            for bh in &block.headers {
+                merge_sourced_header(
+                    &mut raw_headers,
+                    SourcedHeader {
+                        name: bh.name.clone(),
+                        value: bh.value.clone(),
+                        source_path: source_path.to_path_buf(),
+                        line: Some(bh.line),
+                    },
+                );
+            }
+
+            let mut resolved_headers: Vec<SourcedHeader> = Vec::new();
+            for h in raw_headers {
+                let interp_name = interp(&h.name).map_err(|issue| {
+                    var_issue_to_error(issue, &h.source_path, h.line, "header name")
+                })?;
+                let header_field = safe_header_label(&interp_name);
+                let interp_value = interp(&h.value).map_err(|issue| {
+                    var_issue_to_error(issue, &h.source_path, h.line, &header_field)
+                })?;
+
+                if !ctx.preview_mode {
+                    if HeaderName::from_bytes(interp_name.as_bytes()).is_err() {
+                        let detail = if h.name.contains("{{") {
+                            format!(
+                                "resolved header name from template '{}' is not a valid HTTP header name",
+                                h.name
+                            )
+                        } else {
+                            format!("invalid HTTP header name '{interp_name}'")
+                        };
+                        return Err(NuntioError::Resolution {
+                            path: h.source_path,
+                            line: h.line,
+                            field: "header name".to_string(),
+                            detail,
+                        });
+                    }
+                    if HeaderValue::from_bytes(interp_value.as_bytes()).is_err() {
+                        return Err(NuntioError::Resolution {
+                            path: h.source_path,
+                            line: h.line,
+                            field: header_field,
+                            detail:
+                                "header value contains invalid HTTP header bytes or control characters"
+                                    .to_string(),
+                        });
+                    }
+                }
+
+                merge_sourced_header(
+                    &mut resolved_headers,
+                    SourcedHeader {
+                        name: interp_name,
+                        value: interp_value,
+                        source_path: h.source_path,
+                        line: h.line,
+                    },
+                );
+            }
+
+            resolved_headers
+                .into_iter()
+                .map(|h| ResolvedHeader {
+                    name: h.name,
+                    value: h.value,
+                })
+                .collect()
+        }
+        Protocol::Grpc => {
+            // Preserve repeated metadata entries within each tier; higher tier overrides
+            // matching keys (case-insensitively) from lower tiers: env -> shared -> block.
+            let mut tiers: Vec<Vec<SourcedHeader>> = Vec::with_capacity(3);
+            tiers.push(
+                env.default_headers
+                    .iter()
+                    .map(|eh| SourcedHeader {
+                        name: eh.name.clone(),
+                        value: eh.value.clone(),
+                        source_path: eh.source_file.clone(),
+                        line: None,
+                    })
+                    .collect(),
             );
-        }
-    }
-    for bh in &block.headers {
-        merge_sourced_header(
-            &mut raw_headers,
-            SourcedHeader {
-                name: bh.name.clone(),
-                value: bh.value.clone(),
-                source_path: source_path.to_path_buf(),
-                line: Some(bh.line),
-            },
-        );
-    }
-
-    // Interpolate and validate header names and values
-    let mut resolved_headers: Vec<SourcedHeader> = Vec::new();
-    for h in raw_headers {
-        let interp_name = interp(&h.name)
-            .map_err(|issue| var_issue_to_error(issue, &h.source_path, h.line, "header name"))?;
-        let header_field = safe_header_label(&interp_name);
-        let interp_value = interp(&h.value)
-            .map_err(|issue| var_issue_to_error(issue, &h.source_path, h.line, &header_field))?;
-
-        if !ctx.preview_mode {
-            if HeaderName::from_bytes(interp_name.as_bytes()).is_err() {
-                let detail = if h.name.contains("{{") {
-                    format!(
-                        "resolved header name from template '{}' is not a valid HTTP header name",
-                        h.name
-                    )
+            if let Some(shared) = shared_block {
+                let src_headers = if !shared.raw_headers.is_empty() {
+                    &shared.raw_headers
                 } else {
-                    format!("invalid HTTP header name '{interp_name}'")
+                    &shared.headers
                 };
-                return Err(NuntioError::Resolution {
-                    path: h.source_path,
-                    line: h.line,
-                    field: "header name".to_string(),
-                    detail,
-                });
+                tiers.push(
+                    src_headers
+                        .iter()
+                        .map(|sh| SourcedHeader {
+                            name: sh.name.clone(),
+                            value: sh.value.clone(),
+                            source_path: source_path.to_path_buf(),
+                            line: Some(sh.line),
+                        })
+                        .collect(),
+                );
             }
-            if HeaderValue::from_bytes(interp_value.as_bytes()).is_err() {
-                return Err(NuntioError::Resolution {
-                    path: h.source_path,
-                    line: h.line,
-                    field: header_field,
-                    detail: "header value contains invalid HTTP header bytes or control characters"
-                        .to_string(),
-                });
+            tiers.push(
+                block
+                    .headers
+                    .iter()
+                    .map(|bh| SourcedHeader {
+                        name: bh.name.clone(),
+                        value: bh.value.clone(),
+                        source_path: source_path.to_path_buf(),
+                        line: Some(bh.line),
+                    })
+                    .collect(),
+            );
+
+            let mut merged_metadata: Vec<SourcedHeader> = Vec::new();
+            for tier in tiers {
+                let mut tier_resolved: Vec<SourcedHeader> = Vec::with_capacity(tier.len());
+                let mut tier_keys: BTreeSet<String> = BTreeSet::new();
+                for h in tier {
+                    let interp_name = interp(&h.name).map_err(|issue| {
+                        var_issue_to_error(issue, &h.source_path, h.line, "metadata key")
+                    })?;
+                    let meta_field = format!("metadata '{}'", interp_name.trim());
+                    let interp_value = interp(&h.value).map_err(|issue| {
+                        var_issue_to_error(issue, &h.source_path, h.line, &meta_field)
+                    })?;
+                    tier_keys.insert(interp_name.trim().to_ascii_lowercase());
+                    tier_resolved.push(SourcedHeader {
+                        name: interp_name,
+                        value: interp_value,
+                        source_path: h.source_path,
+                        line: h.line,
+                    });
+                }
+                if !tier_keys.is_empty() {
+                    merged_metadata.retain(|existing| {
+                        !tier_keys.contains(&existing.name.trim().to_ascii_lowercase())
+                    });
+                    merged_metadata.extend(tier_resolved);
+                }
             }
+
+            let mut validated: Vec<ResolvedHeader> = Vec::with_capacity(merged_metadata.len());
+            for h in merged_metadata {
+                if ctx.preview_mode {
+                    validated.push(ResolvedHeader {
+                        name: h.name.trim().to_ascii_lowercase(),
+                        value: h.value,
+                    });
+                } else {
+                    let entry = validate_metadata_entry(&h.name, &h.value).map_err(|err| {
+                        NuntioError::Resolution {
+                            path: h.source_path,
+                            line: h.line,
+                            field: "gRPC metadata".to_string(),
+                            detail: err.message,
+                        }
+                    })?;
+                    validated.push(ResolvedHeader {
+                        name: entry.key().to_string(),
+                        value: entry.canonical_text().to_string(),
+                    });
+                }
+            }
+            validated
         }
+    };
 
-        merge_sourced_header(
-            &mut resolved_headers,
-            SourcedHeader {
-                name: interp_name,
-                value: interp_value,
-                source_path: h.source_path,
-                line: h.line,
-            },
-        );
-    }
+    // 5. Resolve body: standalone `<` / `<@` file, simplified multipart (HTTP), embedded `<` / `<@`, or inline text
+    let content_type_val = if protocol == Protocol::Http {
+        final_headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+            .map(|h| h.value.clone())
+    } else {
+        None
+    };
 
-    // 5. Resolve body: standalone `<` / `<@` file, simplified multipart, embedded `<` / `<@`, or inline text
-    let mut final_headers: Vec<ResolvedHeader> = resolved_headers
-        .into_iter()
-        .map(|h| ResolvedHeader {
-            name: h.name,
-            value: h.value,
-        })
-        .collect();
-
-    let content_type_val = final_headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("content-type"))
-        .map(|h| h.value.clone());
-
-    let body_bytes: Vec<u8>;
+    let mut body_bytes: Vec<u8>;
     let mut inferred_file_mime: Option<&'static str> = None;
 
     if let Some(bf) = &block.body_file {
@@ -959,9 +1433,10 @@ pub fn resolve_request_plan(
             body_bytes = interpolated.into_bytes();
         }
     } else {
-        let is_multipart = content_type_val
-            .as_deref()
-            .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"));
+        let is_multipart = protocol == Protocol::Http
+            && content_type_val
+                .as_deref()
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"));
         let trimmed_raw_body = block.body.trim();
         let is_raw_multipart = is_multipart
             && (trimmed_raw_body.starts_with("--")
@@ -1070,31 +1545,68 @@ pub fn resolve_request_plan(
         }
     }
 
-    // 6. Auto-infer Content-Type if unspecified and body is non-empty
-    let has_content_type = final_headers
-        .iter()
-        .any(|h| h.name.eq_ignore_ascii_case("content-type"));
+    // 6. Protocol-specific body validation / Content-Type inference
+    match protocol {
+        Protocol::Http => {
+            let has_content_type = final_headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("content-type"));
 
-    if !has_content_type && !body_bytes.is_empty() {
-        if let Some(mime) = inferred_file_mime {
-            final_headers.push(ResolvedHeader {
-                name: "Content-Type".to_string(),
-                value: mime.to_string(),
-            });
-        } else if let Ok(body_str) = std::str::from_utf8(&body_bytes) {
-            let trimmed_body = body_str.trim();
-            if (trimmed_body.starts_with('{') && trimmed_body.ends_with('}'))
-                || (trimmed_body.starts_with('[') && trimmed_body.ends_with(']'))
-            {
-                final_headers.push(ResolvedHeader {
-                    name: "Content-Type".to_string(),
-                    value: "application/json".to_string(),
-                });
-            } else if trimmed_body.contains('=') && !trimmed_body.contains('\n') {
-                final_headers.push(ResolvedHeader {
-                    name: "Content-Type".to_string(),
-                    value: "application/x-www-form-urlencoded".to_string(),
-                });
+            if !has_content_type && !body_bytes.is_empty() {
+                if let Some(mime) = inferred_file_mime {
+                    final_headers.push(ResolvedHeader {
+                        name: "Content-Type".to_string(),
+                        value: mime.to_string(),
+                    });
+                } else if let Ok(body_str) = std::str::from_utf8(&body_bytes) {
+                    let trimmed_body = body_str.trim();
+                    if (trimmed_body.starts_with('{') && trimmed_body.ends_with('}'))
+                        || (trimmed_body.starts_with('[') && trimmed_body.ends_with(']'))
+                    {
+                        final_headers.push(ResolvedHeader {
+                            name: "Content-Type".to_string(),
+                            value: "application/json".to_string(),
+                        });
+                    } else if trimmed_body.contains('=') && !trimmed_body.contains('\n') {
+                        final_headers.push(ResolvedHeader {
+                            name: "Content-Type".to_string(),
+                            value: "application/x-www-form-urlencoded".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Protocol::Grpc => {
+            let body_line = block
+                .body_file
+                .as_ref()
+                .map(|bf| bf.line)
+                .or_else(|| block.body_lines.first().map(|bl| bl.line))
+                .or(Some(block.icon_line));
+            let text = std::str::from_utf8(&body_bytes).map_err(|_| NuntioError::Resolution {
+                path: source_path.to_path_buf(),
+                line: body_line,
+                field: "gRPC request body".to_string(),
+                detail: "gRPC request body must be valid UTF-8 JSON".to_string(),
+            })?;
+            if text.trim().is_empty() {
+                body_bytes = b"{}".to_vec();
+            } else if !ctx.preview_mode {
+                let mut scrubber = SecretScrubber::from_secrets(&tracked_secrets);
+                for s in chained_secrets.borrow().iter() {
+                    scrubber.add_secret(s);
+                }
+                if let Err(err) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+                    return Err(NuntioError::Resolution {
+                        path: source_path.to_path_buf(),
+                        line: body_line,
+                        field: "gRPC request body".to_string(),
+                        detail: format!(
+                            "malformed JSON in gRPC request body: {}",
+                            scrubber.scrub(&err.to_string())
+                        ),
+                    });
+                }
             }
         }
     }
@@ -1112,7 +1624,7 @@ pub fn resolve_request_plan(
                     var_issue_to_error(issue, source_path, Some(entry.line), "# @assert")
                 })?;
                 if !ctx.preview_mode
-                    && let Err(err) = parse_assertion(&interpolated)
+                    && let Err(err) = parse_assertion_for_protocol(&interpolated, protocol)
                 {
                     return Err(NuntioError::Resolution {
                         path: source_path.to_path_buf(),
@@ -1152,79 +1664,106 @@ pub fn resolve_request_plan(
         .map(|entry| entry.value.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // 9. Collect cookie-jar (native & curl) and curl flags (`--transport curl`)
+    // 9. Collect HTTP-only cookie-jar (native & curl) and curl flags (`--transport curl`)
     let mut curl_flags = Vec::new();
     let mut cookie_jar = None;
-    let disabled_cookie_jar = block.metadata.contains_key("no-cookie-jar")
-        || doc
-            .shared_block()
-            .is_some_and(|s| s.metadata.contains_key("no-cookie-jar"));
+    if protocol == Protocol::Http {
+        let disabled_cookie_jar = block.metadata.contains_key("no-cookie-jar")
+            || doc
+                .shared_block()
+                .is_some_and(|s| s.metadata.contains_key("no-cookie-jar"));
 
-    for src in &assert_sources {
-        for (key, entries) in &src.metadata {
-            if key == "cookie-jar"
-                && !disabled_cookie_jar
-                && let Some(entry) = entries.last()
-                && !entry.value.is_empty()
-            {
-                let interp_val = interp(&entry.value).map_err(|issue| {
-                    var_issue_to_error(issue, source_path, Some(entry.line), "# @cookie-jar")
-                })?;
-                cookie_jar = Some(resolve_rel_path(base_dir, &interp_val));
-            } else if mode == TransportMode::Curl
-                && let Some(raw_flag) = key.strip_prefix("curl-")
-            {
-                let cli_flag = format_curl_option_name(raw_flag);
-                for entry in entries {
-                    let val = if entry.value.is_empty() {
-                        None
-                    } else {
-                        let interp_val = interp(&entry.value).map_err(|issue| {
-                            var_issue_to_error(
-                                issue,
-                                source_path,
-                                Some(entry.line),
-                                &format!("# @{key}"),
-                            )
-                        })?;
-                        Some(interp_val)
-                    };
-                    curl_flags.push(CurlFlag {
-                        flag: cli_flag.clone(),
-                        value: val,
-                    });
+        for src in &assert_sources {
+            for (key, entries) in &src.metadata {
+                if key == "cookie-jar"
+                    && !disabled_cookie_jar
+                    && let Some(entry) = entries.last()
+                    && !entry.value.is_empty()
+                {
+                    let interp_val = interp(&entry.value).map_err(|issue| {
+                        var_issue_to_error(issue, source_path, Some(entry.line), "# @cookie-jar")
+                    })?;
+                    cookie_jar = Some(resolve_rel_path(base_dir, &interp_val));
+                } else if mode == TransportMode::Curl
+                    && let Some(raw_flag) = key.strip_prefix("curl-")
+                {
+                    let cli_flag = format_curl_option_name(raw_flag);
+                    for entry in entries {
+                        let val = if entry.value.is_empty() {
+                            None
+                        } else {
+                            let interp_val = interp(&entry.value).map_err(|issue| {
+                                var_issue_to_error(
+                                    issue,
+                                    source_path,
+                                    Some(entry.line),
+                                    &format!("# @{key}"),
+                                )
+                            })?;
+                            Some(interp_val)
+                        };
+                        curl_flags.push(CurlFlag {
+                            flag: cli_flag.clone(),
+                            value: val,
+                        });
+                    }
                 }
             }
         }
     }
 
-    Ok(ResolvedExecutionPlan {
-        request: ResolvedRequest {
-            name: block.name.clone(),
-            method: method_upper,
-            url: resolved_url,
+    for s in chained_secrets.into_inner() {
+        let trimmed = s.trim();
+        if trimmed.len() >= 3 && !tracked_secrets.iter().any(|x| x == trimmed) {
+            tracked_secrets.push(trimmed.to_string());
+        }
+    }
+
+    let mut request = match protocol {
+        Protocol::Http => ResolvedRequest::http(
+            block.name.clone(),
+            method_upper,
+            resolved_http_url.expect("HTTP URL resolved"),
             http_version,
-            headers: final_headers,
-            body: body_bytes,
+            final_headers,
+            body_bytes,
             curl_flags,
             cookie_jar,
+        ),
+        Protocol::Grpc => ResolvedRequest {
+            name: block.name.clone(),
+            target: resolved_grpc_target.expect("gRPC target resolved"),
+            headers: final_headers,
+            body: body_bytes,
+            secret_values: Vec::new(),
         },
+    };
+    request.secret_values = tracked_secrets;
+
+    Ok(ResolvedExecutionPlan {
+        request,
         assertions,
         redirect,
         jq_filter,
     })
 }
 
-/// Format a resolved request as a POSIX-quoted `curl` command for clipboard copy.
+/// Format a resolved HTTP request as a POSIX-quoted `curl` command for clipboard copy.
 /// Masks sensitive URL credentials and header values when `redact_secrets` is true.
-pub fn format_as_curl(req: &ResolvedRequest, redact_secrets: bool) -> String {
-    let mut parts = vec!["curl".to_string(), "-X".to_string(), req.method.clone()];
-    let url = if redact_secrets {
-        redact_url(&req.url)
-    } else {
-        req.url.clone()
+/// Rejects gRPC requests cleanly.
+pub fn format_as_curl(req: &ResolvedRequest, redact_secrets: bool) -> Result<String, NuntioError> {
+    let ResolvedTarget::Http { method, url, .. } = &req.target else {
+        return Err(NuntioError::InvalidArgument(
+            "Copy as curl is not available for gRPC requests.".to_string(),
+        ));
     };
-    parts.push(shell_quote(&url));
+    let mut parts = vec!["curl".to_string(), "-X".to_string(), method.clone()];
+    let display_url = if redact_secrets {
+        redact_url(url)
+    } else {
+        url.clone()
+    };
+    parts.push(shell_quote(&display_url));
 
     for h in &req.headers {
         let val = if redact_secrets {
@@ -1245,7 +1784,7 @@ pub fn format_as_curl(req: &ResolvedRequest, redact_secrets: bool) -> String {
         }
     }
 
-    parts.join(" ")
+    Ok(parts.join(" "))
 }
 
 fn shell_quote(s: &str) -> String {
@@ -1261,4 +1800,197 @@ fn shell_quote(s: &str) -> String {
         return s.to_string();
     }
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::GrpcSecurity;
+
+    #[test]
+    fn resolved_request_debug_redacts_secrets_and_format_as_curl_rejects_grpc() {
+        let mut http_req = ResolvedRequest::http(
+            Some("secret_http".into()),
+            "POST",
+            "https://alice:sentinel-pass-1@api.example.com/v1?api_key=sentinel-key-2",
+            None,
+            vec![ResolvedHeader {
+                name: "Authorization".into(),
+                value: "Bearer sentinel-tok-3".into(),
+            }],
+            b"{\"password\":\"sentinel-body-4\"}".to_vec(),
+            Vec::new(),
+            None,
+        );
+        http_req.secret_values.push("sentinel-var-5".into());
+
+        let dbg = format!("{http_req:?}");
+        for s in [
+            "sentinel-pass-1",
+            "sentinel-key-2",
+            "sentinel-tok-3",
+            "sentinel-body-4",
+            "sentinel-var-5",
+        ] {
+            assert!(!dbg.contains(s), "Debug leaked secret {s}: {dbg}");
+        }
+
+        let curl_cmd = format_as_curl(&http_req, true).unwrap();
+        assert!(curl_cmd.starts_with("curl -X POST "));
+        assert!(!curl_cmd.contains("sentinel-pass-1"));
+        assert!(!curl_cmd.contains("sentinel-tok-3"));
+
+        let grpc_req = ResolvedRequest::grpc(
+            Some("hello".into()),
+            GrpcTarget {
+                authority: "localhost:50051".into(),
+                security: GrpcSecurity::Plaintext,
+                service: "helloworld.Greeter".into(),
+                method: "SayHello".into(),
+            },
+            vec![ResolvedHeader {
+                name: "authorization".into(),
+                value: "Bearer sentinel-grpc-6".into(),
+            }],
+            br#"{"name":"Ada"}"#.to_vec(),
+        );
+        let grpc_dbg = format!("{grpc_req:?}");
+        assert!(!grpc_dbg.contains("sentinel-grpc-6"));
+        let curl_err = format_as_curl(&grpc_req, true).unwrap_err();
+        assert_eq!(
+            curl_err.to_string(),
+            "Copy as curl is not available for gRPC requests."
+        );
+    }
+
+    #[test]
+    fn resolves_grpc_targets_repeated_metadata_binary_metadata_and_empty_body() {
+        let doc = crate::document::parse_document(
+            "\
+@grpc_host = grpcs://api.Example.com
+@grpc_svc = helloworld.Greeter
+@token = sentinel-bearer-42
+
+### Shared
+x-shared: from-shared
+x-tag: shared-a
+x-tag: shared-b
+
+### Say hello
+# @name hello
+# @assert status == OK
+# @assert status >= 0
+GRPC {{grpc_host}}/{{grpc_svc}}/SayHello
+Authorization: Bearer {{token}}
+x-tag: block-one
+X-Tag: block-two
+X-Trace-Bin: aGVsbG8
+
+",
+        );
+        let env = ResolvedEnv::default();
+        let path = PathBuf::from("grpc.http");
+        let block = &doc.blocks[1];
+        assert_eq!(block.protocol, Protocol::Grpc);
+
+        let plan =
+            resolve_request_plan(&doc, block, &env, &path, &ResolveContext::default()).unwrap();
+        let req = &plan.request;
+        assert_eq!(req.protocol(), Protocol::Grpc);
+        assert_eq!(
+            req.grpc_target(),
+            Some(&GrpcTarget {
+                authority: "api.example.com:443".into(),
+                security: GrpcSecurity::Tls,
+                service: "helloworld.Greeter".into(),
+                method: "SayHello".into(),
+            })
+        );
+        // Empty body defaults to {}
+        assert_eq!(req.body, b"{}");
+        // Shared repeated keys preserved when not overridden; block repeated keys override shared tier cleanly
+        assert_eq!(
+            req.headers,
+            vec![
+                ResolvedHeader {
+                    name: "x-shared".into(),
+                    value: "from-shared".into(),
+                },
+                ResolvedHeader {
+                    name: "authorization".into(),
+                    value: "Bearer sentinel-bearer-42".into(),
+                },
+                ResolvedHeader {
+                    name: "x-tag".into(),
+                    value: "block-one".into(),
+                },
+                ResolvedHeader {
+                    name: "x-tag".into(),
+                    value: "block-two".into(),
+                },
+                ResolvedHeader {
+                    name: "x-trace-bin".into(),
+                    value: "aGVsbG8=".into(),
+                },
+            ]
+        );
+        // Sensitive variable tracked for request-scoped scrubbing
+        assert!(req.secret_scrubber().contains_secret("sentinel-bearer-42"));
+    }
+
+    #[test]
+    fn rejects_invalid_grpc_directives_http_version_reserved_metadata_and_symbolic_ordering() {
+        let env = ResolvedEnv::default();
+        let path = PathBuf::from("bad_grpc.http");
+
+        // Inherited HTTP-only directive from ### Shared must fail for GRPC
+        let shared_cookie = crate::document::parse_document(
+            "### Shared\n# @cookie-jar ./c.jar\n\n### Call\nGRPC localhost:50051/pkg.Svc/Call\n",
+        );
+        let err =
+            resolve_request(&shared_cookie, &shared_cookie.blocks[1], &env, &path).unwrap_err();
+        assert_eq!(err.exit_code(), crate::error::exit_code::INVALID_INPUT);
+        assert!(err.to_string().contains("cookie-jar"));
+
+        // HTTP version suffix rejected on GRPC line
+        let http_ver =
+            crate::document::parse_document("GRPC localhost:50051/pkg.Svc/Call HTTP/2\n");
+        let err = resolve_request(&http_ver, &http_ver.blocks[0], &env, &path).unwrap_err();
+        assert!(err.to_string().contains("HTTP version suffix"));
+
+        // Reserved metadata key rejected (including HTTP/2 pseudo-header)
+        let reserved = crate::document::parse_document(
+            "GRPC localhost:50051/pkg.Svc/Call\n:authority: evil.example\n",
+        );
+        let err = resolve_request(&reserved, &reserved.blocks[0], &env, &path).unwrap_err();
+        assert!(err.to_string().contains("pseudo-header"));
+
+        let ct = crate::document::parse_document(
+            "GRPC localhost:50051/pkg.Svc/Call\ncontent-type: application/grpc\n",
+        );
+        let err = resolve_request(&ct, &ct.blocks[0], &env, &path).unwrap_err();
+        assert!(err.to_string().contains("reserved"));
+
+        // Symbolic ordering status assertion rejected
+        let sym_ord = crate::document::parse_document(
+            "# @assert status >= OK\nGRPC localhost:50051/pkg.Svc/Call\n",
+        );
+        let err = resolve_request(&sym_ord, &sym_ord.blocks[0], &env, &path).unwrap_err();
+        assert!(err.to_string().contains("symbolic name"));
+
+        // Curl transport rejected for GRPC
+        let valid = crate::document::parse_document("GRPC localhost:50051/pkg.Svc/Call\n");
+        let err =
+            resolve_request_with_mode(&valid, &valid.blocks[0], &env, &path, TransportMode::Curl)
+                .unwrap_err();
+        assert_eq!(err.exit_code(), crate::error::exit_code::INVALID_INPUT);
+        assert!(err.to_string().contains("curl"));
+
+        // HTTP block cannot use grpc:// scheme
+        let http_grpc_scheme =
+            crate::document::parse_document("GET grpc://localhost:50051/pkg.Svc/Call\n");
+        let err = resolve_request(&http_grpc_scheme, &http_grpc_scheme.blocks[0], &env, &path)
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported URL scheme"));
+    }
 }

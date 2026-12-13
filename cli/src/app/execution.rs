@@ -16,7 +16,7 @@ use crate::app::history::{
 };
 use crate::app::overrides::{RequestOverride, apply_overrides_to_block};
 use crate::app::workspace::{WorkspaceDocument, WorkspaceRequest};
-use crate::assertions::{AssertionSummary, AssertionTarget, run_assertions};
+use crate::assertions::{AssertionSummary, AssertionTarget, run_assertions_with_scrubber};
 use crate::chain::{
     ChainRecord, ChainStore, ExportedVar, SemanticRequestKey, extract_exported_variables,
 };
@@ -25,7 +25,7 @@ use crate::document::{ParsedDocument, RequestBlock};
 use crate::error::NuntioError;
 use crate::executor::{CancelHandle, ExecuteOptions, Executor};
 use crate::output::apply_redirect;
-use crate::redact::{redact_header_value, redact_url};
+use crate::redact::redact_header_value;
 use crate::resolver::{ResolveContext, ResolvedRedirect, ResolvedRequest, resolve_request_plan};
 use crate::sse_parser::{SseEvent, SseParser};
 use crate::transport::{ResponseHead, ResponseHeader, TransportErrorKind, TransportMode};
@@ -296,8 +296,8 @@ pub fn prepare_execution_with_context(
         request_id: req.identity.stable_id.clone(),
         request_fingerprint: req.identity.semantic_fingerprint.clone(),
         request_name: req.block.name.clone().or_else(|| Some(req.label.clone())),
-        method: plan.request.method.clone(),
-        sanitized_url: redact_url(&plan.request.url),
+        method: plan.request.method_label().to_string(),
+        sanitized_url: plan.request.redacted_target(),
         sanitized_request_headers,
         environment: env_name.to_string(),
         transport: mode,
@@ -425,6 +425,7 @@ impl ExecutionService {
                     request_id: prepared.snapshot.request_id.clone(),
                     request_fingerprint: prepared.snapshot.request_fingerprint.clone(),
                     request_name: prepared.snapshot.request_name.clone(),
+                    protocol: prepared.resolved.protocol(),
                     method: prepared.snapshot.method.clone(),
                     sanitized_url: prepared.snapshot.sanitized_url.clone(),
                     environment: prepared.snapshot.environment.clone(),
@@ -469,6 +470,7 @@ impl ExecutionService {
                             id: exec_id.clone(),
                             completed_at: Utc::now().to_rfc3339(),
                             status: None,
+                            grpc_status: None,
                             http_version: None,
                             headers_ms: None,
                             total_ms: Some(total_ms),
@@ -637,18 +639,24 @@ impl ExecutionService {
 
             if completion == ExecutionCompletion::Closed && !head.is_sse {
                 if !prepared.assertions.is_empty() {
+                    let scrubber = prepared.resolved.secret_scrubber();
                     let target = AssertionTarget {
                         status: head.status,
                         duration_ms: timing.total_ms,
                         headers: &head.headers,
+                        trailers: &head.trailers,
                         body: &full_body,
                     };
-                    assertions_summary = Some(run_assertions(&prepared.assertions, &target));
+                    assertions_summary = Some(run_assertions_with_scrubber(
+                        &prepared.assertions,
+                        &target,
+                        Some(&scrubber),
+                    ));
                 }
 
-                let record = ChainRecord::from_completed(
-                    prepared.resolved.method.clone(),
-                    prepared.resolved.url.clone(),
+                let record = ChainRecord::from_completed_with_trailers(
+                    prepared.resolved.method_label().to_string(),
+                    prepared.resolved.target_display(),
                     prepared
                         .resolved
                         .headers
@@ -658,6 +666,7 @@ impl ExecutionService {
                     prepared.resolved.body.clone(),
                     head.status,
                     head.headers.clone(),
+                    head.trailers.clone(),
                     full_body.clone(),
                 );
 
@@ -714,11 +723,17 @@ impl ExecutionService {
                     None
                 };
 
+                let scrubber = prepared.resolved.secret_scrubber();
                 let finish = ExecutionFinishInput {
                     id: exec_id.clone(),
                     completed_at: Utc::now().to_rfc3339(),
-                    status: Some(head.status),
-                    http_version: Some(head.http_version.clone()),
+                    status: head.http_status(),
+                    grpc_status: head.grpc_status().map(|c| c.as_u16()),
+                    http_version: if head.http_version.is_empty() {
+                        None
+                    } else {
+                        Some(head.http_version.clone())
+                    },
                     headers_ms: Some(head.headers_ms),
                     total_ms: Some(timing.total_ms),
                     received_bytes,
@@ -732,7 +747,16 @@ impl ExecutionService {
                                 .resolved
                                 .headers
                                 .iter()
-                                .map(|h| (h.name.clone(), h.value.clone()))
+                                .map(|h| {
+                                    (
+                                        h.name.clone(),
+                                        crate::redact::redact_metadata_value(
+                                            &h.name,
+                                            &h.value,
+                                            Some(&scrubber),
+                                        ),
+                                    )
+                                })
                                 .collect(),
                         )
                     } else {
@@ -740,12 +764,15 @@ impl ExecutionService {
                     },
                     response_headers: if prepared.store_headers {
                         Some(
-                            head.headers
-                                .iter()
+                            head.all_metadata()
                                 .map(|h| {
                                     (
                                         h.name.clone(),
-                                        String::from_utf8_lossy(&h.value).into_owned(),
+                                        crate::redact::redact_metadata_value(
+                                            &h.name,
+                                            &h.canonical_text(),
+                                            Some(&scrubber),
+                                        ),
                                     )
                                 })
                                 .collect(),
