@@ -37,14 +37,14 @@ local function render_syntax_extmarks(bufnr, lines)
           break
         end
         if not cur_line:match("^%s*[@#%/]") then
-          local h_key = cur_line:match("^([A-Za-z0-9_%-]+)%s*:")
-          if h_key then
+          local h_key = cur_line:match("^([A-Za-z0-9_%.%-]+)%s*:")
+          if h_key and not cur_line:match("^[^:]+://") then
             pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, 0, {
               end_col = #h_key,
               hl_group = "NuntioHeaderKey",
               priority = 130,
             })
-            local colon_pos = cur_line:find(":")
+            local colon_pos = cur_line:find(":", #h_key + 1, true)
             if colon_pos then
               pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, colon_pos - 1, {
                 end_col = colon_pos,
@@ -59,7 +59,7 @@ local function render_syntax_extmarks(bufnr, lines)
                 })
               end
             end
-            for v_start, v_end in cur_line:gmatch("(){{%s*[%w_%-$.]+%s*}}()") do
+            for v_start, v_end in cur_line:gmatch("(){{%s*[^%s{}][^{}]*}}()") do
               pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, cur, v_start - 1, {
                 end_col = v_end - 1,
                 hl_group = "NuntioVariable",
@@ -69,6 +69,125 @@ local function render_syntax_extmarks(bufnr, lines)
           end
         end
         cur = cur + 1
+      end
+    end
+  end
+
+  -- 1b. Fix Tree-sitter URL misclassification for GRPC request lines and gRPC metadata
+  local block_state = "preamble" -- "preamble" | "shared" | "grpc_headers" | "other"
+  for lnum = 0, #lines - 1 do
+    local line = lines[lnum + 1]
+    if line:match("^%s*###") then
+      if line:match("^%s*###%s*[Ss]hared") then
+        block_state = "shared"
+      else
+        block_state = "preamble"
+      end
+    elseif block_state == "preamble" then
+      if not line:match("^%s*$")
+        and not line:match("^%s*#")
+        and not line:match("^%s*//")
+        and not line:match("^%s*@")
+      then
+        local lead, verb, ws, rest = line:match("^(%s*)([Gg][Rr][Pp][Cc])(%s+)(.*)$")
+        if not verb then
+          lead, verb, ws = line:match("^(%s*)([Gg][Rr][Pp][Cc])(%s*)$")
+          rest = ""
+        end
+        if verb then
+          local verb_start = #lead
+          local verb_end = verb_start + #verb
+          if verb_start > 0 then
+            pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, 0, {
+              end_col = verb_start,
+              hl_group = "NuntioSyntaxReset",
+              priority = 135,
+            })
+          end
+          pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, verb_start, {
+            end_col = verb_end,
+            hl_group = "NuntioMethodGrpc",
+            priority = 135,
+          })
+          if ws and #ws > 0 then
+            pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, verb_end, {
+              end_col = verb_end + #ws,
+              hl_group = "NuntioSyntaxReset",
+              priority = 135,
+            })
+          end
+          if rest and rest ~= "" then
+            local target_start = verb_end + #(ws or "")
+            local trimmed_target, trailing_ws = rest:match("^(.-)(%s*)$")
+            if trimmed_target and trimmed_target ~= "" then
+              local target_end = target_start + #trimmed_target
+              pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, target_start, {
+                end_col = target_end,
+                hl_group = "NuntioUrl",
+                priority = 130,
+              })
+              for v_start, v_end in trimmed_target:gmatch("(){{%s*[^%s{}][^{}]*}}()") do
+                pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, target_start + v_start - 1, {
+                  end_col = target_start + v_end - 1,
+                  hl_group = "NuntioVariable",
+                  priority = 140,
+                })
+              end
+              if trailing_ws and #trailing_ws > 0 then
+                pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, target_end, {
+                  end_col = target_end + #trailing_ws,
+                  hl_group = "NuntioSyntaxReset",
+                  priority = 135,
+                })
+              end
+            end
+          end
+          block_state = "grpc_headers"
+        else
+          block_state = "other"
+        end
+      end
+    elseif block_state == "grpc_headers" then
+      if line:match("^%s*$")
+        or line:match("^%s*[{[<]")
+        or line:match("^%s*>>")
+      then
+        block_state = "other"
+      elseif not line:match("^%s*#") and not line:match("^%s*//") then
+        local lead, key = line:match("^(%s*)([A-Za-z0-9_%.%-]+)%s*:")
+        if key and not line:match("^%s*[^:]+://") then
+          local key_start = #lead
+          local key_end = key_start + #key
+          local colon_pos = line:find(":", key_end + 1, true)
+          if colon_pos then
+            pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, key_start, {
+              end_col = key_end,
+              hl_group = "NuntioHeaderKey",
+              priority = 130,
+            })
+            pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, colon_pos - 1, {
+              end_col = colon_pos,
+              hl_group = "NuntioHeaderDelim",
+              priority = 130,
+            })
+            if #line > colon_pos then
+              pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, colon_pos, {
+                end_col = #line,
+                hl_group = "NuntioHeaderVal",
+                priority = 130,
+              })
+              for v_start, v_end in line:gmatch("(){{%s*[^%s{}][^{}]*}}()") do
+                if v_start > colon_pos then
+                  pcall(vim.api.nvim_buf_set_extmark, bufnr, header_ns_id, lnum, v_start - 1, {
+                    end_col = v_end - 1,
+                    hl_group = "NuntioVariable",
+                    priority = 135,
+                  })
+                end
+              end
+            end
+          end
+        end
       end
     end
   end
