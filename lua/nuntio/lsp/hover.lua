@@ -1,6 +1,8 @@
 local Document = require("nuntio.parser.document")
 local Dynamic = require("nuntio.parser.dynamic")
 local Env = require("nuntio.env")
+local Format = require("nuntio.ui.format")
+local Grpc = require("nuntio.grpc")
 local OpenApi = require("nuntio.openapi")
 local OpenApiSpec = require("nuntio.openapi.spec")
 local RequestId = require("nuntio.request_id")
@@ -102,13 +104,14 @@ function M.get_hover(bufnr, lnum, col)
         }, "\n")
         return { contents = { kind = "markdown", value = doc } }
       elseif resp then
+        local status_desc = Grpc.is_grpc(resp) and Format.format_status(resp, false) or ("HTTP " .. tostring(resp.status))
         local doc = table.concat({
           "### Request Chain Reference",
           "- **Name**: `" .. req_name .. "`",
           "- **Method**: `" .. (block.method or "GET") .. "`",
           "- **URL template**: `" .. (block.url or "") .. "`",
           "- **Declaration**: line " .. tostring(declaration.line),
-          "- **Response**: available (HTTP " .. tostring(resp.status) .. ")",
+          "- **Response**: available (" .. status_desc .. ")",
           "- **Path**: `" .. (ref_target or "body") .. "`",
         }, "\n")
         return { contents = { kind = "markdown", value = doc } }
@@ -278,10 +281,11 @@ function M.get_hover(bufnr, lnum, col)
 
     for _, m in ipairs(Sources.methods) do
       if m.name == method then
+        local heading = m.name == "GRPC" and "### Protocol: `GRPC`" or ("### HTTP Method: `" .. m.name .. "`")
         return {
           contents = {
             kind = "markdown",
-            value = "### HTTP Method: `" .. m.name .. "`\n\n" .. m.doc,
+            value = heading .. "\n\n" .. m.doc,
           },
         }
       end

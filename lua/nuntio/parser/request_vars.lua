@@ -1,3 +1,4 @@
+local Grpc = require("nuntio.grpc")
 local JsonPath = require("nuntio.parser.jsonpath")
 local RequestId = require("nuntio.request_id")
 local RequestIndex = require("nuntio.parser.request_index")
@@ -71,6 +72,15 @@ function M.resolve(expr, chain_ctx, request_ctx)
     elseif target:match("^headers") then
       local hname = target:gsub("^headers%.?", "")
       hname = hname:gsub("^%['(.*)'%]$", "%1"):gsub('^%["(.*)"%]$', "%1")
+      if sent.metadata_entries then
+        local found = nil
+        for _, e in ipairs(sent.metadata_entries) do
+          if type(e.name) == "string" and e.name:lower() == hname:lower() then
+            found = tostring(e.value)
+          end
+        end
+        if found ~= nil then return found end
+      end
       if sent.headers then
         for k, v in pairs(sent.headers) do
           if k:lower() == hname:lower() then
@@ -85,7 +95,13 @@ function M.resolve(expr, chain_ctx, request_ctx)
   -- part == "response"
   if not resp then return nil end
 
-  if target:match("^body") then
+  if target == "status" then
+    if Grpc.is_grpc(resp) then
+      local code = resp.grpc_status ~= nil and resp.grpc_status or resp.status
+      return resp.grpc_status_name or (code ~= nil and Grpc.code_name(code)) or resp.status_text
+    end
+    return resp.status ~= nil and tostring(resp.status) or nil
+  elseif target:match("^body") then
     local path = target:gsub("^body%.?", "")
     if path == "" or path == "*" then
       return resp.body
@@ -104,6 +120,13 @@ function M.resolve(expr, chain_ctx, request_ctx)
   elseif target:match("^headers") then
     local hname = target:gsub("^headers%.?", "")
     hname = hname:gsub("^%['(.*)'%]$", "%1"):gsub('^%["(.*)"%]$', "%1")
+    if Grpc.is_grpc(resp) then
+      local found = Grpc.lookup_metadata(resp, hname)
+      if found ~= nil then
+        return tostring(found)
+      end
+      return nil
+    end
     if resp.headers then
       for k, v in pairs(resp.headers) do
         if k:lower() == hname:lower() then

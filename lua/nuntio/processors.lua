@@ -1,4 +1,5 @@
 local Assertions = require("nuntio.assertions")
+local Grpc = require("nuntio.grpc")
 local JsonPath = require("nuntio.parser.jsonpath")
 local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
@@ -62,13 +63,23 @@ function M.process(request, response)
         if header_name:sub(1, 1) == "=" then
           header_name = Utils.trim(header_name:sub(2))
         end
-        for k, v in pairs(response.headers) do
-          if k:lower() == header_name:lower() then
-            local info = { req_name = request.name, path = header_name, type = "header", val = v }
-            Store.set_global(var_name, v, info)
+        if Grpc.is_grpc(response) then
+          local val = Grpc.lookup_metadata(response, header_name)
+          if val ~= nil then
+            local info = { req_name = request.name, path = header_name, type = "header", val = val }
+            Store.set_global(var_name, val, info)
             response.exported_vars = response.exported_vars or {}
             response.exported_vars[var_name] = info
-            break
+          end
+        else
+          for k, v in pairs(response.headers) do
+            if k:lower() == header_name:lower() then
+              local info = { req_name = request.name, path = header_name, type = "header", val = v }
+              Store.set_global(var_name, v, info)
+              response.exported_vars = response.exported_vars or {}
+              response.exported_vars[var_name] = info
+              break
+            end
           end
         end
       end

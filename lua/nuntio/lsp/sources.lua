@@ -73,6 +73,12 @@ M.methods = {
     detail = "HTTP OPTIONS method",
     doc = "**OPTIONS** describes the communication options for the target resource (CORS preflight).\n\n- **Safe**: Yes\n- **Idempotent**: Yes\n- **Body Allowed**: No",
   },
+  {
+    name = "GRPC",
+    insert_text = "GRPC ",
+    detail = "Unary gRPC request",
+    doc = "**GRPC** invokes a unary gRPC method using server reflection and canonical protobuf JSON.\n\n- **Targets**: `host:port/package.Service/Method`, `grpc://...`, `grpcs://...`\n- **Transport**: Requires `transport = \"native\"` and the `nuntio` binary",
+  },
 }
 
 --- Standard RFC Headers with documentation
@@ -364,6 +370,12 @@ M.request_snippets = {
     detail = "URL-encoded form POST",
     doc = "POST request with an `application/x-www-form-urlencoded` body.",
     template = "POST <<1:{{baseUrl}}>>/<<2:resource>>\nContent-Type: application/x-www-form-urlencoded\n\n<<3:field>>=<<4:value>>\n",
+  },
+  {
+    name = "req:grpc",
+    detail = "Unary gRPC request",
+    doc = "Unary gRPC request using server reflection and canonical protobuf JSON.",
+    template = "### <<1:gRPC request>>\n# @name <<2:request_name>>\n# @assert status == OK\nGRPC <<3:localhost:50051>>/<<4:package.Service>>/<<5:Method>>\n# authorization: Bearer {{token}}\n\n{\n}\n",
   },
 }
 

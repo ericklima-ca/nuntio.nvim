@@ -2,10 +2,12 @@ local Config = require("nuntio.config")
 local CurlImport = require("nuntio.parser.curl_import")
 local Document = require("nuntio.parser.document")
 local Format = require("nuntio.ui.format")
+local Grpc = require("nuntio.grpc")
 local Highlights = require("nuntio.ui.highlights")
 local History = require("nuntio.ui.history")
 local Keymaps = require("nuntio.ui.keymaps")
 local RequestId = require("nuntio.request_id")
+local Sensitive = require("nuntio.sensitive")
 local Session = require("nuntio.ui.session")
 local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
@@ -253,6 +255,27 @@ local function prepare_body(resp, active_filter, max_size)
   end
 
   if raw_body == "" then
+    if Grpc.is_grpc(resp) then
+      local empty_lines = {
+        string.format("No response body (%s)", Format.format_status(resp, false)),
+      }
+      if resp.grpc_message and resp.grpc_message ~= "" then
+        local safe_msg = Sensitive.sanitize_grpc_message(resp.grpc_message, resp.secret_values)
+        if safe_msg ~= "" then
+          table.insert(empty_lines, "Message: " .. safe_msg)
+        end
+      end
+      table.insert(empty_lines, "Switch to Headers with <Tab> or :Nuntio view headers to inspect metadata and trailers.")
+      return {
+        lines = empty_lines,
+        filetype = "text",
+        notice = nil,
+        is_binary = false,
+        is_empty = true,
+        is_filtered = false,
+        label = "EMPTY",
+      }
+    end
     local reason = resp.method == "HEAD"
       and string.format("No response body (HEAD %s)", Format.format_status(resp, false))
       or string.format("No response body (HTTP %s)", Format.format_status(resp, false))
@@ -364,8 +387,26 @@ local function apply_http_header_extmarks(buf, lines, start_row, end_row)
           hl_group = Highlights.get_status_hl(tonumber(code_str)),
           priority = 125,
         })
+      elseif line:match("^gRPC%s+[A-Z_]+%s+%(%d+%)$") then
+        local g_code = tonumber(line:match("%((%d+)%)$"))
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+          end_col = 4,
+          hl_group = "NuntioMethodGrpc",
+          priority = 125,
+        })
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 5, {
+          end_col = #line,
+          hl_group = (g_code == 0) and "NuntioStatus2xx" or "NuntioStatusError",
+          priority = 125,
+        })
+      elseif line == "Initial Metadata:" or line == "Trailers:" then
+        pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
+          end_col = #line,
+          hl_group = "NuntioResponseSection",
+          priority = 125,
+        })
       else
-        local key = line:match("^([A-Za-z0-9_%-]+)%s*:")
+        local key = line:match("^([A-Za-z0-9_%.%-]+)%s*:")
         local colon_idx = key and line:find(":", 1, true)
         if key and colon_idx then
           pcall(vim.api.nvim_buf_set_extmark, buf, content_ns, row, 0, {
@@ -546,13 +587,22 @@ local function format_chain(resp)
 
   for i, step in ipairs(chain.steps) do
     total_elapsed = total_elapsed + (step.time or 0)
-    if step.status >= 200 and step.status < 400 then
+    local step_is_grpc = Grpc.is_grpc(step)
+    local step_ok
+    local status_sym
+    if step_is_grpc then
+      local gcode = step.grpc_status ~= nil and step.grpc_status or step.status
+      step_ok = tonumber(gcode) == 0
+      status_sym = step_ok and Format.symbol("ok") or Format.symbol("fail")
+    else
+      step_ok = step.status >= 200 and step.status < 400
+      status_sym = (step.status >= 200 and step.status < 300) and Format.symbol("ok")
+        or (step.status >= 300 and step.status < 400) and "->"
+        or Format.symbol("fail")
+    end
+    if step_ok then
       successful_steps = successful_steps + 1
     end
-
-    local status_sym = (step.status >= 200 and step.status < 300) and Format.symbol("ok")
-      or (step.status >= 300 and step.status < 400) and "->"
-      or Format.symbol("fail")
 
     local size_str = ""
     if step.size and step.size > 0 then
@@ -565,10 +615,13 @@ local function format_chain(resp)
       role = role .. " [Active View]"
     end
 
+    local step_status_str = step_is_grpc and Format.format_status(step, false)
+      or string.format("%d %s", step.status, step.status_text or "")
+
     table.insert(lines, string.format("[%d/%d] %s %s", i, #chain.steps, step.method, Format.sanitize_url(step.url)))
     table.insert(lines, string.format("      Target: %s %s", step.name, role))
-    table.insert(lines, string.format("      Status: %s %d %s%s%s%s",
-      status_sym, step.status, step.status_text or "", sep, Format.format_duration(step.time or 0), size_str))
+    table.insert(lines, string.format("      Status: %s %s%s%s%s",
+      status_sym, step_status_str, sep, Format.format_duration(step.time or 0), size_str))
 
     local has_exports = step.exported and next(step.exported) ~= nil
     local has_injected = step.injected and next(step.injected) ~= nil
@@ -611,11 +664,25 @@ local function format_stats(resp)
     table.insert(lines, string.format("  %-18s %s", "Request:", Format.request_title(resp)))
   end
   table.insert(lines, string.format("  %-18s %s", "Method:", resp.method or "GET"))
-  table.insert(lines, string.format("  %-18s %s", "URL:", Format.sanitize_url(resp.url)))
+  table.insert(lines, string.format("  %-18s %s", Grpc.is_grpc(resp) and "Target:" or "URL:", Format.sanitize_url(resp.url)))
   table.insert(lines, string.format("  %-18s %s", "Status:", Format.format_status(resp, false)))
-  local proto = detect_http_version(resp)
-  if proto then
-    table.insert(lines, string.format("  %-18s %s", "Protocol:", proto))
+  if Grpc.is_grpc(resp) then
+    if resp.grpc_message and resp.grpc_message ~= "" then
+      local safe_msg = Sensitive.sanitize_grpc_message(resp.grpc_message, resp.secret_values)
+      if safe_msg ~= "" then
+        table.insert(lines, string.format("  %-18s %s", "Message:", safe_msg))
+      end
+    end
+    local proto_label = "gRPC"
+    if resp.http_version and resp.http_version ~= "" then
+      proto_label = proto_label .. " (" .. resp.http_version .. ")"
+    end
+    table.insert(lines, string.format("  %-18s %s", "Protocol:", proto_label))
+  else
+    local proto = detect_http_version(resp)
+    if proto then
+      table.insert(lines, string.format("  %-18s %s", "Protocol:", proto))
+    end
   end
   table.insert(lines, string.format("  %-18s %s", "Duration:", Format.format_duration(resp.time or 0)))
   table.insert(lines, string.format("  %-18s %s", "Payload Size:", Format.format_bytes(Format.response_size(resp))))
@@ -682,10 +749,10 @@ local function apply_stats_highlights(buf, lines, resp)
           local val_hl = "Normal"
           if key_name == "Method:" then
             val_hl = Highlights.get_method_hl(resp.method)
-          elseif key_name == "URL:" then
+          elseif key_name == "URL:" or key_name == "Target:" then
             val_hl = "NuntioUrl"
           elseif key_name == "Status:" then
-            val_hl = Highlights.get_status_hl(resp.status)
+            val_hl = Highlights.get_response_status_hl(resp)
           elseif key_name == "Protocol:" then
             val_hl = "NuntioBadgeBlue"
           elseif key_name == "Duration:" then
@@ -982,12 +1049,23 @@ local function render_virtual_header(buf, resp, win_width, notice)
     end
     table.insert(virt_lines, line2_chunks)
 
+    if Grpc.is_grpc(resp) and resp.grpc_message and resp.grpc_message ~= "" then
+      local safe_msg = Sensitive.sanitize_grpc_message(resp.grpc_message, resp.secret_values)
+      if safe_msg ~= "" then
+        local msg_budget = math.max(8, avail_w - 10)
+        table.insert(virt_lines, {
+          { " Message: ", "NuntioResponseEndpoint" },
+          { Format.truncate_display(safe_msg, msg_budget), Highlights.get_response_status_hl(resp) },
+        })
+      end
+    end
+
     -- Metrics row (Status · Duration · Size · Assertions): rendered here ONLY when the winbar is disabled,
     -- avoiding duplicate metrics when the winbar already displays them.
     if not winbar_enabled then
-      local s_icon = Format.status_icon(resp.status)
+      local s_icon = Format.status_icon(resp)
       local meta_chunks = {
-        { " " .. s_icon .. Format.format_status(resp, avail_w < 30), Highlights.get_status_hl(resp.status) },
+        { " " .. s_icon .. Format.format_status(resp, avail_w < 30), Highlights.get_response_status_hl(resp) },
       }
       if resp.time ~= nil then
         table.insert(meta_chunks, { sep, "NuntioWinbarSep" })
@@ -1454,21 +1532,33 @@ local function render_view(resp, force)
     notice = prepared.notice
   elseif view_id == "headers" then
     ft = "nuntio_headers"
-    content_lines = Utils.split_lines(resp.raw_headers or "")
-    if #content_lines == 0 then
-      content_lines = extract_final_header_lines(resp)
-    end
-    if #content_lines == 0 then
-      content_lines = { "(No response headers captured)" }
+    if Grpc.is_grpc(resp) then
+      content_lines = Utils.split_lines(Grpc.format_raw_headers(resp, true))
+    else
+      content_lines = Utils.split_lines(resp.raw_headers or "")
+      if #content_lines == 0 then
+        content_lines = extract_final_header_lines(resp)
+      end
+      if #content_lines == 0 then
+        content_lines = { "(No response headers captured)" }
+      end
     end
   elseif view_id == "headers_body" then
     ft = "nuntio_response"
     local sep = Format.symbol("sep")
-    local proto = detect_http_version(resp)
-    local headers_heading = proto and ("RESPONSE HEADERS" .. sep .. proto) or "RESPONSE HEADERS"
+    local headers_heading
+    local header_lines
+    if Grpc.is_grpc(resp) then
+      local proto_suffix = (resp.http_version and resp.http_version ~= "") and (sep .. resp.http_version) or ""
+      headers_heading = "GRPC METADATA" .. proto_suffix
+      header_lines = Utils.split_lines(Grpc.format_raw_headers(resp, true))
+    else
+      local proto = detect_http_version(resp)
+      headers_heading = proto and ("RESPONSE HEADERS" .. sep .. proto) or "RESPONSE HEADERS"
+      header_lines = extract_final_header_lines(resp)
+    end
     table.insert(content_lines, headers_heading)
 
-    local header_lines = extract_final_header_lines(resp)
     local headers_start_row = 1
     if #header_lines == 0 then
       table.insert(content_lines, "(No response headers captured)")
@@ -2151,6 +2241,11 @@ function M.copy_as_curl()
   local resp = Session.get_selected()
   if not resp then
     vim.notify("Nuntio: no responses available.", vim.log.levels.INFO)
+    return
+  end
+
+  if Grpc.is_grpc(resp) then
+    vim.notify("Copy as curl is not available for gRPC requests.", vim.log.levels.WARN)
     return
   end
 

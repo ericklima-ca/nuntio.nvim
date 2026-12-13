@@ -9,6 +9,7 @@
 
 local Assertions = require("nuntio.assertions")
 local Config = require("nuntio.config")
+local Grpc = require("nuntio.grpc")
 local JsonCompletion = require("nuntio.parser.json_completion")
 local JsonPath = require("nuntio.parser.jsonpath")
 local RequestId = require("nuntio.request_id")
@@ -176,6 +177,33 @@ end
 ---@param resp NuntioStoredResponse|nil
 ---@return string[]
 local function response_header_names(resp)
+  if Grpc.is_grpc(resp) then
+    local seen, names = {}, {}
+    local function collect(entries)
+      if type(entries) ~= "table" then return end
+      if vim.islist(entries) then
+        for _, e in ipairs(entries) do
+          if type(e) == "table" and type(e.name) == "string" and not seen[e.name:lower()] then
+            seen[e.name:lower()] = true
+            names[#names + 1] = e.name
+          end
+        end
+      else
+        for k in pairs(entries) do
+          local s = tostring(k)
+          if not seen[s:lower()] then
+            seen[s:lower()] = true
+            names[#names + 1] = s
+          end
+        end
+      end
+    end
+    collect(resp.initial_metadata)
+    collect(resp.trailers)
+    if #names == 0 then collect(resp.headers) end
+    table.sort(names, function(a, b) return a:lower() < b:lower() end)
+    return names
+  end
   local names = {}
   for k in pairs((resp and resp.headers) or {}) do names[#names + 1] = tostring(k) end
   table.sort(names, function(a, b) return a:lower() < b:lower() end)
@@ -183,6 +211,9 @@ local function response_header_names(resp)
 end
 
 local function header_value(resp, name)
+  if Grpc.is_grpc(resp) then
+    return Grpc.lookup_metadata(resp, name)
+  end
   local want = name:lower()
   for k, v in pairs((resp and resp.headers) or {}) do
     if tostring(k):lower() == want then return v end
@@ -336,7 +367,14 @@ end
 --- Resolve the actual value an assertion subject currently has.
 local function actual_value(resp, subject, arg)
   if not resp then return nil, false end
-  if subject == "status" then return resp.status, resp.status ~= nil end
+  if subject == "status" then
+    if Grpc.is_grpc(resp) then
+      local code = resp.grpc_status ~= nil and resp.grpc_status or resp.status
+      local name = resp.grpc_status_name or (code ~= nil and Grpc.code_name(code)) or resp.status_text
+      return name or code, (name ~= nil or code ~= nil)
+    end
+    return resp.status, resp.status ~= nil
+  end
   if subject == "duration" then return resp.time, resp.time ~= nil end
   if subject == "header" and arg then
     local v = header_value(resp, arg)
@@ -471,7 +509,9 @@ function M.assert_completions(bufnr, blocks, block, line, lnum, col)
       or (subject == "body" and Sensitive.is_sensitive_path(arg))
     if sensitive then return items end
     local value = literal(actual)
-    if subject == "duration" and type(actual) == "number" then
+    if subject == "status" and Grpc.is_grpc(resp) and type(actual) == "string" then
+      value = actual
+    elseif subject == "duration" and type(actual) == "number" then
       -- Suggest a rounded budget above the observed latency rather than the exact value
       local budget = math.max(100, math.ceil(actual * 2 / 100) * 100)
       value = tostring(budget)

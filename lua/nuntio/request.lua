@@ -1,6 +1,7 @@
 local Env = require("nuntio.env")
 local Grpc = require("nuntio.grpc")
 local Sensitive = require("nuntio.sensitive")
+local Store = require("nuntio.store")
 local Utils = require("nuntio.utils")
 local Vars = require("nuntio.parser.vars")
 
@@ -174,15 +175,17 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
       track_secret(v)
     end
   end
+  for _, v in pairs(Store.secrets or {}) do
+    track_secret(v)
+  end
+  for k, v in pairs(Store.globals or {}) do
+    if type(v) == "string" and (Sensitive.is_sensitive_name(k) or Sensitive.looks_like_credential(v)) then
+      track_secret(v)
+    end
+  end
 
   local function scrub_text(text)
-    local out = tostring(text or "")
-    for _, s in ipairs(secret_values) do
-      if out:find(s, 1, true) then
-        out = out:gsub(vim.pesc(s), "<redacted>")
-      end
-    end
-    return out
+    return Sensitive.redact_text(text, secret_values)
   end
 
   local function interpolate(text)

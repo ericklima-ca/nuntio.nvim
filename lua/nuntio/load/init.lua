@@ -3,6 +3,7 @@ local Config = require("nuntio.config")
 local Curl = require("nuntio.transport.curl")
 local Data = require("nuntio.load.data")
 local Env = require("nuntio.env")
+local Grpc = require("nuntio.grpc")
 local Inlay = require("nuntio.ui.inlay")
 local Report = require("nuntio.load.report")
 local Request = require("nuntio.request")
@@ -543,6 +544,18 @@ function M.start(ctx)
     end
   else
     plan = Scenario.single(ctx.block)
+  end
+
+  -- Preflight reject gRPC requests (direct, scenario steps, or mixed-load plans).
+  for _, scenario in ipairs(plan.scenarios) do
+    for _, step in ipairs(scenario.steps) do
+      if Grpc.is_grpc(step) then
+        return nil, string.format(
+          "nuntio: load testing is not supported for gRPC requests yet (request '%s')",
+          step.name or step.url or "GRPC"
+        )
+      end
+    end
   end
 
   local all_blocks = ctx.blocks or { ctx.block }

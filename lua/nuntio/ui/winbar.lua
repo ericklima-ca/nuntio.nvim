@@ -111,10 +111,10 @@ local function render_meta(resp, level, max_filter_cells, wb_cfg)
     table.insert(chunks, "%#NuntioWinbarMeta#" .. Format.escape_statusline(ep .. resp.env) .. "%*")
   end
 
-  -- HTTP Status
+  -- Protocol-aware Status (HTTP status code or gRPC status name/code)
   if wb_cfg.show_status ~= false then
-    local status_hl = Highlights.get_status_hl(resp.status)
-    local s_icon = (level == "full" or level == "medium") and Format.status_icon(resp.status) or ""
+    local status_hl = Highlights.get_response_status_hl(resp)
+    local s_icon = (level == "full" or level == "medium") and Format.status_icon(resp) or ""
     local status_str = s_icon .. Format.format_status(resp, level ~= "full")
     table.insert(chunks, string.format("%%#%s#%s%%*", status_hl, Format.escape_statusline(status_str)))
   end

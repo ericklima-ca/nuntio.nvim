@@ -1,5 +1,6 @@
 local Config = require("nuntio.config")
 local Format = require("nuntio.ui.format")
+local Grpc = require("nuntio.grpc")
 local Highlights = require("nuntio.ui.highlights")
 
 local M = {}
@@ -60,26 +61,29 @@ function M.set_loading(bufnr, line_nr)
   })
 end
 
---- Set completed indicator with distinct semantic colors for HTTP status vs assertions.
---- Example: `200 · 42ms` or `404 · 2.60s · ✔ 1/1`
+--- Set completed indicator with distinct semantic colors for status vs assertions.
+--- Example: `200 · 42ms`, `404 · 2.60s · ✔ 1/1`, or `gRPC OK (0) · 18ms · ✔ 2/2`
 ---@param bufnr integer
 ---@param line_nr integer 1-based line number
----@param status number HTTP status code
+---@param status number Status code
 ---@param duration_ms number Duration in milliseconds
 ---@param assertions? NuntioAssertionSummary
-function M.set_done(bufnr, line_nr, status, duration_ms, assertions)
+---@param resp? NuntioStoredResponse Optional response for protocol-aware status display
+function M.set_done(bufnr, line_nr, status, duration_ms, assertions, resp)
   if not is_enabled() or not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
   pcall(vim.api.nvim_buf_clear_namespace, bufnr, ns_id, line_nr - 1, line_nr)
 
   local sep = Format.symbol("sep")
-  local status_hl = Highlights.get_status_hl(status)
-  local s_icon = Format.status_icon(status)
+  local is_grpc = resp and Grpc.is_grpc(resp)
+  local status_hl = is_grpc and Highlights.get_response_status_hl(resp) or Highlights.get_status_hl(status)
+  local s_icon = is_grpc and Format.status_icon(resp) or Format.status_icon(status)
+  local status_label = is_grpc and Format.format_status(resp, false) or tostring(status)
   local time_str = Format.metric_prefix("duration") .. Format.format_duration(duration_ms)
 
   local chunks = {
-    { " " .. s_icon .. tostring(status), status_hl },
+    { " " .. s_icon .. status_label, status_hl },
     { sep .. time_str, "NuntioInlayMeta" },
   }
 

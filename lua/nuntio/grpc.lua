@@ -1,3 +1,4 @@
+local Sensitive = require("nuntio.sensitive")
 local Utils = require("nuntio.utils")
 
 local M = {}
@@ -69,8 +70,211 @@ end
 ---@param name? string
 ---@return string
 function M.format_status(code, name)
-  local canonical = name or M.CODES_BY_NUMBER[code] or "UNKNOWN"
-  return string.format("gRPC %s (%d)", canonical, code)
+  local num = tonumber(code)
+  if num == nil then
+    return "gRPC ERR"
+  end
+  local canonical = (type(name) == "string" and name ~= "" and name) or M.CODES_BY_NUMBER[num] or "UNKNOWN"
+  return string.format("gRPC %s (%d)", canonical, num)
+end
+
+--- Whether a block, request, or response uses the gRPC protocol.
+---@param obj? table
+---@return boolean
+function M.is_grpc(obj)
+  if type(obj) ~= "table" then return false end
+  if obj.protocol == "grpc" then return true end
+  if type(obj.method) == "string" and obj.method:upper() == "GRPC" then return true end
+  return false
+end
+
+--- Build a case-insensitive effective headers/metadata map from initial metadata followed by trailers.
+--- Trailers take precedence over initial metadata; repeated keys use last-value-wins.
+---@param initial_metadata? { name: string, value: string, is_binary?: boolean }[]
+---@param trailers? { name: string, value: string, is_binary?: boolean }[]
+---@return table<string, string>
+function M.build_effective_headers(initial_metadata, trailers)
+  local map = {}
+  local function apply(entries)
+    if type(entries) ~= "table" then return end
+    if vim.islist(entries) then
+      for _, entry in ipairs(entries) do
+        if type(entry) == "table" and type(entry.name) == "string" and entry.value ~= nil then
+          local val = tostring(entry.value)
+          map[entry.name:lower()] = val
+          map[entry.name] = val
+        end
+      end
+    else
+      for k, v in pairs(entries) do
+        local name = tostring(k)
+        local val = tostring(v)
+        map[name:lower()] = val
+        map[name] = val
+      end
+    end
+  end
+  apply(initial_metadata)
+  apply(trailers)
+  return map
+end
+
+--- Lookup a metadata key on a gRPC response (initial metadata followed by trailers,
+--- case-insensitive, last-value-wins, canonical base64 for `-bin` entries).
+---@param resp? table
+---@param name string
+---@return string|nil
+function M.lookup_metadata(resp, name)
+  if type(resp) ~= "table" or type(name) ~= "string" or name == "" then
+    return nil
+  end
+  local want = name:lower()
+  local found = nil
+
+  local function scan(entries)
+    if type(entries) ~= "table" then return end
+    if vim.islist(entries) then
+      for _, entry in ipairs(entries) do
+        if type(entry) == "table" and type(entry.name) == "string" and entry.name:lower() == want then
+          found = tostring(entry.value or "")
+        end
+      end
+    else
+      for k, v in pairs(entries) do
+        if tostring(k):lower() == want then
+          found = tostring(v)
+        end
+      end
+    end
+  end
+
+  if resp.initial_metadata ~= nil then
+    scan(resp.initial_metadata)
+  elseif resp.headers ~= nil then
+    scan(resp.headers)
+  end
+  if resp.trailers ~= nil then
+    scan(resp.trailers)
+  end
+
+  return found
+end
+
+--- Format gRPC status, initial metadata, and trailers for display in response headers view.
+--- Sensitive metadata values are redacted when `redact ~= false`.
+---@param resp table
+---@param redact? boolean Defaults to true
+---@return string
+function M.format_raw_headers(resp, redact)
+  local should_redact = redact ~= false
+  local secrets = resp.secret_values
+  local code = resp.grpc_status ~= nil and resp.grpc_status or resp.status
+  local status_line = M.format_status(code, resp.grpc_status_name or resp.status_text)
+  local lines = { status_line }
+
+  local msg = resp.grpc_message or ""
+  if msg ~= "" then
+    local safe_msg = should_redact and Sensitive.sanitize_grpc_message(msg, secrets) or msg
+    if safe_msg ~= "" then
+      lines[#lines + 1] = "Message: " .. safe_msg
+    end
+  end
+
+  if resp.http_version and resp.http_version ~= "" and resp.http_status then
+    lines[#lines + 1] = string.format("Transport: %s (HTTP %d)", resp.http_version, resp.http_status)
+  elseif resp.http_version and resp.http_version ~= "" then
+    lines[#lines + 1] = "Transport: " .. resp.http_version
+  end
+
+  local function append_entries(title, entries)
+    if type(entries) ~= "table" then return end
+    local formatted = {}
+    if vim.islist(entries) then
+      for _, e in ipairs(entries) do
+        if type(e) == "table" and type(e.name) == "string" then
+          local val = tostring(e.value or "")
+          if should_redact then
+            val = Sensitive.redact_metadata_value(e.name, val, secrets)
+          end
+          formatted[#formatted + 1] = string.format("%s: %s", e.name, val)
+        end
+      end
+    else
+      local keys = vim.tbl_keys(entries)
+      table.sort(keys)
+      for _, k in ipairs(keys) do
+        local val = tostring(entries[k] or "")
+        if should_redact then
+          val = Sensitive.redact_metadata_value(k, val, secrets)
+        end
+        formatted[#formatted + 1] = string.format("%s: %s", k, val)
+      end
+    end
+    if #formatted > 0 then
+      lines[#lines + 1] = ""
+      lines[#lines + 1] = title
+      for _, l in ipairs(formatted) do
+        lines[#lines + 1] = l
+      end
+    end
+  end
+
+  local init_entries = resp.initial_metadata
+  if init_entries == nil and resp.headers and next(resp.headers) ~= nil then
+    local seen = {}
+    init_entries = {}
+    for k, v in pairs(resp.headers) do
+      local low = k:lower()
+      if not seen[low] then
+        seen[low] = true
+        init_entries[#init_entries + 1] = { name = low, value = tostring(v) }
+      end
+    end
+    table.sort(init_entries, function(a, b) return a.name < b.name end)
+  end
+  append_entries("Initial Metadata:", init_entries)
+  append_entries("Trailers:", resp.trailers)
+
+  return table.concat(lines, "\n")
+end
+
+--- Validate a gRPC status assertion operator and expected literal (matching Rust parity).
+---@param op string
+---@param expected any
+---@return boolean ok
+---@return string|nil err
+function M.validate_status_assertion(op, expected)
+  if op == ">" or op == "<" or op == ">=" or op == "<=" then
+    if type(expected) == "number" and math.floor(expected) == expected and expected >= 0 then
+      return true, nil
+    end
+    if type(expected) == "string" then
+      return false, string.format(
+        "ordering comparison '%s' on gRPC status cannot use symbolic name '%s'; use a numeric code (0..=16)",
+        op,
+        expected
+      )
+    end
+    return false, string.format(
+      "ordering comparison '%s' on gRPC status requires a numeric code (0..=16)",
+      op
+    )
+  elseif op == "==" or op == "!=" then
+    if type(expected) == "number" and math.floor(expected) == expected and expected >= 0 then
+      return true, nil
+    end
+    if type(expected) == "string" then
+      if M.code_from_name(expected) ~= nil then
+        return true, nil
+      end
+      return false, string.format(
+        "invalid gRPC status name '%s' (expected canonical name such as OK or NOT_FOUND, or a numeric code 0..=16)",
+        expected
+      )
+    end
+    return false, "gRPC status assertion requires a canonical status name (e.g. OK) or numeric code (0..=16)"
+  end
+  return true, nil
 end
 
 --- Validate a protobuf identifier `[A-Za-z_][A-Za-z0-9_]*`.

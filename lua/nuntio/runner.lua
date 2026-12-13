@@ -1,6 +1,7 @@
 local Config = require("nuntio.config")
 local Env = require("nuntio.env")
 local Format = require("nuntio.ui.format")
+local Grpc = require("nuntio.grpc")
 local Inlay = require("nuntio.ui.inlay")
 local Processors = require("nuntio.processors")
 local Request = require("nuntio.request")
@@ -13,6 +14,25 @@ local Transport = require("nuntio.transport")
 local View = require("nuntio.ui.view")
 
 local M = {}
+
+--- Determine whether a completed prerequisite response failed the dependency gate.
+--- Prerequisites with explicit `# @assert` directives are judged by their assertions;
+--- otherwise HTTP requires status < 400 and gRPC requires status OK (0).
+---@param resp NuntioStoredResponse|nil
+---@return boolean
+local function prereq_failed(resp)
+  if not resp then
+    return true
+  end
+  if resp.assertions and resp.assertions.total > 0 then
+    return resp.assertions.failed > 0
+  end
+  if Grpc.is_grpc(resp) then
+    local code = resp.grpc_status ~= nil and resp.grpc_status or resp.status
+    return code ~= 0
+  end
+  return (tonumber(resp.status) or 0) >= 400
+end
 
 --- Choose the cleanest line for inline execution status:
 --- prefer the block's `### Heading` line when present, otherwise the HTTP method line.
@@ -111,7 +131,29 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       vim.notify("Nuntio: Cannot execute request. " .. err, vim.log.levels.ERROR)
       if on_complete then on_complete(false, nil) end
       return
-    elseif prereqs and #prereqs > 0 and Config.get().auto_run_dependencies ~= false then
+    end
+
+    -- Preflight transport check: if target or any required prerequisite is gRPC and curl
+    -- is configured, fail immediately before executing any prerequisite network calls.
+    if Transport.get_name() ~= "native" then
+      local needs_grpc = Grpc.is_grpc(block)
+      if not needs_grpc and prereqs and Config.get().auto_run_dependencies ~= false then
+        for _, p in ipairs(prereqs) do
+          if Grpc.is_grpc(p) then
+            needs_grpc = true
+            break
+          end
+        end
+      end
+      if needs_grpc then
+        Inlay.set_error(bufnr, resolve_status_line(bufnr, block, block.icon_line), Transport.GRPC_REQUIRES_NATIVE_ERR)
+        vim.notify("Nuntio: " .. Transport.GRPC_REQUIRES_NATIVE_ERR, vim.log.levels.ERROR)
+        if on_complete then on_complete(false, nil) end
+        return
+      end
+    end
+
+    if prereqs and #prereqs > 0 and Config.get().auto_run_dependencies ~= false then
       local chain_id = "ch_" .. tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
       local total_steps = #prereqs + 1
       local chain_steps = {}
@@ -145,8 +187,9 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
         }
 
         M.run_block(p_block, doc_vars, bufnr, buffer_dir, shared_block, function(success, resp)
-          if not success or (resp and resp.status >= 400) then
-            vim.notify(string.format("Nuntio: prerequisite '%s' failed (status %s). Aborted chain.", p_block.name or "prereq", tostring(resp and resp.status or "err")), vim.log.levels.ERROR)
+          if not success or prereq_failed(resp) then
+            local status_desc = resp and Format.format_status(resp, false) or "err"
+            vim.notify(string.format("Nuntio: prerequisite '%s' failed (%s). Aborted chain.", p_block.name or "prereq", status_desc), vim.log.levels.ERROR)
             if on_complete then on_complete(false, nil) end
             return
           end
@@ -170,10 +213,13 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
           table.insert(chain_steps, {
             step = idx,
             name = p_block.name or ("step_" .. idx),
+            protocol = resp and resp.protocol or p_block.protocol or "http",
             method = p_block.method or "GET",
             url = p_block.url or "",
             status = resp and resp.status or 0,
             status_text = resp and resp.status_text or "",
+            grpc_status = resp and resp.grpc_status or nil,
+            grpc_status_name = resp and resp.grpc_status_name or nil,
             time = resp and resp.time or 0,
             size = resp and resp.stats and resp.stats.size_download or (resp and resp.body and #resp.body or 0),
             is_prereq = true,
@@ -254,21 +300,31 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
 
   local live_response
   local request_snapshot = {
+    protocol = resolved.protocol or "http",
     method = resolved.method,
     url = resolved.url,
     headers = vim.deepcopy(resolved.headers or {}),
+    metadata_entries = resolved.metadata_entries and vim.deepcopy(resolved.metadata_entries) or nil,
     body = resolved.body or "",
   }
 
   local function build_response(raw_res)
+    local proto = raw_res.protocol or resolved.protocol or "http"
     return {
       id = live_response and live_response.id or Store.next_id(),
       name = resolved.name,
+      protocol = proto,
       method = resolved.method,
       url = resolved.url,
       status = raw_res.status,
       status_text = raw_res.status_text,
+      grpc_status = raw_res.grpc_status,
+      grpc_status_name = raw_res.grpc_status_name,
+      grpc_message = raw_res.grpc_message,
+      http_status = raw_res.http_status,
       http_version = raw_res.http_version,
+      initial_metadata = raw_res.initial_metadata,
+      trailers = raw_res.trailers,
       headers = raw_res.headers,
       raw_headers = raw_res.raw_headers,
       cookies = raw_res.cookies or {},
@@ -278,6 +334,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       stats = raw_res.stats,
       verbose = raw_res.verbose,
       stream = raw_res.stream,
+      secret_values = resolved.secret_values,
       timestamp = os.time(),
       env = Env.get_current_env(bufnr),
       request_ref = request_ref,
@@ -328,10 +385,13 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
         table.insert(chain_ctx.steps, {
           step = chain_ctx.total,
           name = resolved.name or "target",
+          protocol = stored.protocol,
           method = resolved.method,
           url = resolved.url,
           status = raw_res.status,
           status_text = raw_res.status_text,
+          grpc_status = raw_res.grpc_status,
+          grpc_status_name = raw_res.grpc_status_name,
           time = raw_res.duration_ms,
           size = raw_res.stats and raw_res.stats.size_download or #raw_res.body,
           is_prereq = false,
@@ -369,10 +429,13 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
           table.insert(upstream_steps, {
             step = #upstream_steps + 1,
             name = up_resp.name or dep_name,
+            protocol = up_resp.protocol or "http",
             method = up_resp.method,
             url = up_resp.url,
             status = up_resp.status,
             status_text = up_resp.status_text,
+            grpc_status = up_resp.grpc_status,
+            grpc_status_name = up_resp.grpc_status_name,
             time = up_resp.time,
             size = up_resp.stats and up_resp.stats.size_download or (up_resp.body and #up_resp.body or 0),
             is_prereq = true,
@@ -390,10 +453,13 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
         table.insert(all_steps, {
           step = #all_steps + 1,
           name = resolved.name or "target",
+          protocol = stored.protocol,
           method = resolved.method,
           url = resolved.url,
           status = raw_res.status,
           status_text = raw_res.status_text,
+          grpc_status = raw_res.grpc_status,
+          grpc_status_name = raw_res.grpc_status_name,
           time = raw_res.duration_ms,
           size = raw_res.stats and raw_res.stats.size_download or #raw_res.body,
           is_prereq = false,
@@ -423,7 +489,7 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       Inlay.set_error(bufnr, status_line, message)
     else
       Processors.process(resolved, stored)
-      Inlay.set_done(bufnr, status_line, raw_res.status, raw_res.duration_ms, stored.assertions)
+      Inlay.set_done(bufnr, status_line, raw_res.status, raw_res.duration_ms, stored.assertions, stored)
     end
 
     -- Save in store
@@ -476,6 +542,8 @@ function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finish
             assert_total = assert_total + r.assertions.total
             assert_passed = assert_passed + r.assertions.passed
             passed = r.ok and r.assertions.failed == 0
+          elseif r.protocol == "grpc" then
+            passed = r.ok and r.status == 0
           else
             passed = r.ok and r.status >= 200 and r.status < 400
           end
@@ -501,6 +569,7 @@ function M.run_queue(queue, doc_vars, bufnr, buffer_dir, shared_block, on_finish
     M.run_block(current, doc_vars, bufnr, buffer_dir, shared_block, function(success, resp)
       table.insert(results, {
         name = current.name or current.url,
+        protocol = (resp and resp.protocol) or current.protocol or "http",
         method = current.method,
         status = resp and resp.status or 0,
         time = resp and resp.time or 0,

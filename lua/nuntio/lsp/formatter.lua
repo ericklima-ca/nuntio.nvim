@@ -84,6 +84,7 @@ local HTTP_METHODS = {
   OPTIONS = true,
   CONNECT = true,
   TRACE = true,
+  GRPC = true,
 }
 
 --- Format entire .http document lines

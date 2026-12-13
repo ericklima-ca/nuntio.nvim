@@ -1,6 +1,37 @@
+local Assertions = require("nuntio.assertions")
+local CodeActions = require("nuntio.lsp.code_actions")
+local Completion = require("nuntio.lsp.completion")
+local Config = require("nuntio.config")
+local Curl = require("nuntio.transport.curl")
+local Diagnostics = require("nuntio.lsp.diagnostics")
 local Document = require("nuntio.parser.document")
+local Format = require("nuntio.ui.format")
 local Grpc = require("nuntio.grpc")
+local Health = require("nuntio.health")
+local Highlights = require("nuntio.ui.highlights")
+local History = require("nuntio.ui.history")
+local Inlay = require("nuntio.ui.inlay")
+local Load = require("nuntio.load")
+local Native = require("nuntio.transport.native")
+local Nuntio = require("nuntio")
 local Request = require("nuntio.request")
+local RequestIndex = require("nuntio.parser.request_index")
+local RequestVars = require("nuntio.parser.request_vars")
+local Runner = require("nuntio.runner")
+local Sensitive = require("nuntio.sensitive")
+local Session = require("nuntio.ui.session")
+local Store = require("nuntio.store")
+local Transport = require("nuntio.transport")
+local Utils = require("nuntio.utils")
+local View = require("nuntio.ui.view")
+local Winbar = require("nuntio.ui.winbar")
+
+local function new_http_buf(lines)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].filetype = "http"
+  return buf
+end
 
 describe("gRPC parsing, target validation, and resolution parity", function()
   it("parses all supported gRPC target forms and normalizes authority", function()
@@ -187,5 +218,893 @@ describe("gRPC parsing, target validation, and resolution parity", function()
     local valid, errs = Request.validate_resolved(resolved)
     assert_eq(valid, false)
     assert_true(#errs >= 4)
+  end)
+end)
+
+describe("gRPC LSP diagnostics, completion, and code actions", function()
+  it("diagnoses invalid literal targets, metadata, directives, and gRPC status assertions without network calls", function()
+    local buf = new_http_buf({
+      "### Shared",
+      "# @cookie-jar ./cookies.jar",
+      "",
+      "### Bad literal target and directives",
+      "# @curl-insecure",
+      "# @assert status >= OK",
+      "# @assert status == BOGUS_STATUS",
+      "GRPC http://localhost:50051/pkg.Svc/Call HTTP/2",
+      "content-type: application/grpc",
+      "x-bad-bin: not-valid-base64!!!",
+      "",
+      "{}",
+    })
+
+    Diagnostics.check(buf)
+    local diags = vim.diagnostic.get(buf)
+    local msgs = {}
+    for _, d in ipairs(diags) do
+      msgs[#msgs + 1] = d.message
+    end
+    local combined = table.concat(msgs, "\n")
+
+    assert_true(combined:find("HTTP version suffix", 1, true) ~= nil, combined)
+    assert_true(combined:find("unsupported scheme", 1, true) ~= nil, combined)
+    assert_true(combined:find("# @curl-insecure", 1, true) ~= nil, combined)
+    assert_true(combined:find("# @cookie-jar", 1, true) ~= nil, combined)
+    assert_true(combined:find("content-type", 1, true) ~= nil, combined)
+    assert_true(combined:find("x-bad-bin", 1, true) ~= nil, combined)
+    assert_true(combined:find("symbolic name 'OK'", 1, true) ~= nil, combined)
+    assert_true(combined:find("BOGUS_STATUS", 1, true) ~= nil, combined)
+    -- Must never complain about missing HTTP Content-Type on a GRPC JSON body
+    assert_nil(combined:find("JSON body without a Content-Type", 1, true))
+
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it("allows valid variable-based gRPC targets and repeated metadata without false diagnostics", function()
+    local buf = new_http_buf({
+      "@endpoint = localhost:50051",
+      "@service = helloworld.Greeter",
+      "@method = SayHello",
+      "",
+      "### Valid templated gRPC",
+      "# @name hello",
+      "# @assert status == OK",
+      "# @assert status == 0",
+      "GRPC {{endpoint}}/{{service}}/{{method}}",
+      "authorization: Bearer {{$uuid}}",
+      "x-tag: one",
+      "x-tag: two",
+      "x-bin-bin: AQID",
+      "",
+      '{"name": "Ada"}',
+    })
+
+    Diagnostics.check(buf)
+    local diags = vim.diagnostic.get(buf)
+    assert_eq(#diags, 0, "expected zero diagnostics, got: " .. vim.inspect(diags))
+
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it("offers GRPC method completion and valid req:grpc snippet, and hides Copy as cURL code action", function()
+    local buf = new_http_buf({
+      "### New block",
+      "",
+      "### Existing gRPC",
+      "GRPC localhost:50051/pkg.Svc/Call",
+      "",
+      "{}",
+    })
+
+    local result = Completion.get_completions(buf, 1, 0)
+    local by_label = {}
+    for _, item in ipairs(result.items or {}) do
+      by_label[item.label] = item
+    end
+    assert_not_nil(by_label["GRPC"], "GRPC must be offered in method completion")
+    assert_eq(by_label["GRPC"].insertText, "GRPC ")
+    assert_not_nil(by_label["req:grpc"], "req:grpc snippet must be offered")
+    assert_eq(by_label["req:grpc"].insertTextFormat, 2)
+    assert_true(by_label["req:grpc"].insertText:find("GRPC ", 1, true) ~= nil)
+    assert_true(by_label["req:grpc"].insertText:find("# @assert status == OK", 1, true) ~= nil)
+
+    local actions = CodeActions.get_code_actions(buf, 3)
+    for _, act in ipairs(actions) do
+      assert_nil(act.title:find("Copy as cURL", 1, true), "gRPC block must not offer Copy as cURL action")
+    end
+
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+end)
+
+describe("gRPC assertions and redaction", function()
+  local function make_grpc_resp(overrides)
+    local base = {
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/helloworld.Greeter/SayHello",
+      status = 0,
+      status_text = "OK",
+      grpc_status = 0,
+      grpc_status_name = "OK",
+      grpc_message = "",
+      initial_metadata = {
+        { name = "x-request-id", value = "req-1", is_binary = false },
+        { name = "x-shared", value = "from-initial", is_binary = false },
+        { name = "x-multi", value = "first", is_binary = false },
+        { name = "x-multi", value = "second", is_binary = false },
+        { name = "x-trace-bin", value = "AQID", is_binary = true },
+        { name = "authorization", value = "Bearer sentinel-resp-secret-42", is_binary = false },
+      },
+      trailers = {
+        { name = "x-shared", value = "from-trailer", is_binary = false },
+        { name = "x-trailer-only", value = "done", is_binary = false },
+      },
+      body = '{"message":"Hello, Ada","items":[{"id":"u-1"}]}',
+      raw_body = '{"message":"Hello, Ada","items":[{"id":"u-1"}]}',
+      json = { message = "Hello, Ada", items = { { id = "u-1" } } },
+      time = 42,
+      secret_values = { "sentinel-secret-xyz", "sentinel-resp-secret-42" },
+    }
+    base.headers = Grpc.build_effective_headers(base.initial_metadata, base.trailers)
+    return vim.tbl_extend("force", base, overrides or {})
+  end
+
+  it("evaluates named/numeric gRPC status, metadata+trailers, binary metadata, body, and duration assertions", function()
+    local resp = make_grpc_resp()
+    local summary = Assertions.run({
+      "status == OK",
+      "status != NOT_FOUND",
+      "status == 0",
+      "status <= 0",
+      "header x-request-id exists",
+      "header x-shared == from-trailer",
+      "header x-multi == second",
+      "header x-trailer-only == done",
+      "header X-Trace-Bin == AQID",
+      'body $.message == "Hello, Ada"',
+      "body $.items[0].id exists",
+      "duration < 500",
+    }, resp)
+
+    assert_eq(summary.failed, 0, "all assertions should pass: " .. vim.inspect(summary.results))
+    assert_eq(summary.passed, 12)
+  end)
+
+  it("evaluates non-OK gRPC status assertions and empty body semantics", function()
+    local resp = make_grpc_resp({
+      status = 5,
+      status_text = "NOT_FOUND",
+      grpc_status = 5,
+      grpc_status_name = "NOT_FOUND",
+      grpc_message = "user 42 not found",
+      body = "",
+      raw_body = "",
+    })
+    resp.json = nil
+
+    local summary = Assertions.run({
+      "status == NOT_FOUND",
+      "status != OK",
+      "status == 5",
+      "status >= 5",
+      "body $.message !exists",
+      "body $.message exists",
+      "status >= NOT_FOUND",
+    }, resp)
+
+    assert_eq(summary.results[1].ok, true)
+    assert_eq(summary.results[2].ok, true)
+    assert_eq(summary.results[3].ok, true)
+    assert_eq(summary.results[4].ok, true)
+    assert_eq(summary.results[5].ok, true)
+    assert_eq(summary.results[6].ok, false)
+    assert_eq(summary.results[7].ok, false)
+    assert_true(summary.results[7].message:find("symbolic name 'NOT_FOUND'", 1, true) ~= nil)
+  end)
+
+  it("redacts non-JWT sentinel secrets in assertion failures, metadata display, and gRPC status messages", function()
+    local sentinel = "super-unique-non-jwt-sentinel-98765"
+    local bin_secret_b64 = vim.base64.encode(sentinel)
+    local resp = make_grpc_resp({
+      grpc_message = "\27[31mfailed with " .. sentinel .. "\27[0m\r\nnext line",
+      initial_metadata = {
+        { name = "authorization", value = "Token " .. sentinel, is_binary = false },
+        { name = "x-custom-bin", value = bin_secret_b64, is_binary = true },
+        { name = "x-safe", value = "visible-value", is_binary = false },
+      },
+      trailers = {},
+      body = '{"api_key":"' .. sentinel .. '","other":"' .. sentinel .. '"}',
+      raw_body = '{"api_key":"' .. sentinel .. '","other":"' .. sentinel .. '"}',
+      json = { api_key = sentinel, other = sentinel },
+      secret_values = { sentinel },
+    })
+
+    -- Raw headers formatted for UI must redact authorization, binary secret, and ANSI/secret in grpc_message
+    local formatted_headers = Grpc.format_raw_headers(resp, true)
+    assert_nil(formatted_headers:find(sentinel, 1, true), "sentinel leaked in formatted headers: " .. formatted_headers)
+    assert_nil(formatted_headers:find(bin_secret_b64, 1, true), "base64 sentinel leaked in formatted headers")
+    assert_nil(formatted_headers:find("\27", 1, true), "ANSI escape leaked in gRPC message")
+    assert_true(formatted_headers:find("visible-value", 1, true) ~= nil)
+
+    -- Assertion failure output must never leak sentinel in expr, actual, expected, or message
+    local summary = Assertions.run({
+      'header authorization == "wrong"',
+      'body $.api_key == "expected-secret"',
+      'body $.other == "other-expected"',
+    }, resp)
+    assert_eq(summary.failed, 3)
+    local dumped = vim.json.encode(summary)
+    assert_nil(dumped:find(sentinel, 1, true), "sentinel leaked in assertion output: " .. dumped)
+    assert_nil(dumped:find("expected-secret", 1, true), "sensitive expected value leaked in assertion output")
+  end)
+end)
+
+describe("gRPC transport selection, copy-as-curl, and load rejection", function()
+  it("rejects GRPC on curl transport without silently switching to native", function()
+    Config.setup({ transport = "curl" })
+    local native_calls = 0
+    local orig_native = Native.execute
+    Native.execute = function() native_calls = native_calls + 1; return 0 end
+
+    local done, got_res, got_err
+    Transport.execute({
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/helloworld.Greeter/SayHello",
+      grpc_target = { authority = "localhost:50051", security = "plaintext", service = "helloworld.Greeter", method = "SayHello" },
+      headers = {},
+      body = "{}",
+      metadata = {},
+    }, function(res, err)
+      done, got_res, got_err = true, res, err
+    end)
+
+    assert_true(vim.wait(1000, function() return done end, 10))
+    Native.execute = orig_native
+    Config.setup({})
+
+    assert_nil(got_res)
+    assert_eq(got_err, 'gRPC requires transport = "native" and the nuntio binary.')
+    assert_eq(native_calls, 0, "must not silently switch transport to native")
+  end)
+
+  it("rejects curl.execute directly on GRPC requests", function()
+    local done, got_res, got_err
+    Curl.execute({
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/helloworld.Greeter/SayHello",
+      headers = {},
+      body = "{}",
+      metadata = {},
+    }, function(res, err)
+      done, got_res, got_err = true, res, err
+    end)
+    assert_true(vim.wait(1000, function() return done end, 10))
+    assert_nil(got_res)
+    assert_eq(got_err, 'gRPC requires transport = "native" and the nuntio binary.')
+  end)
+
+  it("rejects Copy as cURL for gRPC requests in both document and response view", function()
+    local notifications = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg) notifications[#notifications + 1] = tostring(msg) end
+
+    local buf = new_http_buf({
+      "### Say hello",
+      "GRPC localhost:50051/helloworld.Greeter/SayHello",
+      "",
+      '{"name": "Ada"}',
+    })
+    local prev_buf = vim.api.nvim_get_current_buf()
+    vim.api.nvim_set_current_buf(buf)
+    vim.api.nvim_win_set_cursor(0, { 2, 0 })
+    Nuntio.copy_as_curl()
+    vim.api.nvim_set_current_buf(prev_buf)
+    vim.api.nvim_buf_delete(buf, { force = true })
+
+    Store.clear_history()
+    local resp = {
+      id = "grpc_copy_test",
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/helloworld.Greeter/SayHello",
+      status = 0,
+      grpc_status = 0,
+      grpc_status_name = "OK",
+      headers = {},
+      raw_headers = "gRPC OK (0)",
+      body = "{}",
+      raw_body = "{}",
+      time = 10,
+      timestamp = os.time(),
+    }
+    Store.add_response(resp)
+    Session.select(resp)
+    View.copy_as_curl()
+
+    vim.notify = orig_notify
+    assert_eq(notifications[1], "Copy as curl is not available for gRPC requests.")
+    assert_eq(notifications[2], "Copy as curl is not available for gRPC requests.")
+  end)
+
+  it("rejects GRPC requests in load testing (direct and scenario)", function()
+    local blocks, doc_vars, plans = Document.parse_document({
+      "### Say hello",
+      "# @name hello",
+      "GRPC localhost:50051/helloworld.Greeter/SayHello",
+      "",
+      "{}",
+      "",
+      "### Scenario",
+      "# @scenario grpc_flow",
+      "# @steps hello",
+    })
+    local s1, err1 = Load.start({
+      block = blocks[1],
+      blocks = blocks,
+      plans = plans,
+      doc_vars = doc_vars,
+      bufnr = 0,
+      buffer_dir = ".",
+    })
+    assert_nil(s1)
+    assert_true(err1 and err1:find("not supported for gRPC", 1, true) ~= nil, tostring(err1))
+
+    local s2, err2 = Load.start({
+      block = plans[1],
+      blocks = blocks,
+      plans = plans,
+      doc_vars = doc_vars,
+      bufnr = 0,
+      buffer_dir = ".",
+    })
+    assert_nil(s2)
+    assert_true(err2 and err2:find("not supported for gRPC", 1, true) ~= nil, tostring(err2))
+  end)
+end)
+
+describe("gRPC native stdio v2 payloads, record handling, and compatibility", function()
+  it("builds strict v2 payloads for gRPC while keeping HTTP v1 payloads unchanged", function()
+    local http_payload = Native.build_payload({
+      protocol = "http",
+      method = "POST",
+      url = "https://example.com/items",
+      headers = { ["Content-Type"] = "application/json" },
+      body = '{"ok":true}',
+      metadata = {},
+    }, 5000, true)
+    assert_eq(http_payload.version, 1)
+    assert_nil(http_payload.protocol)
+    assert_eq(http_payload.method, "POST")
+    assert_eq(http_payload.url, "https://example.com/items")
+    assert_eq(http_payload.explicit_timeout, true)
+
+    local grpc_payload = Native.build_payload({
+      protocol = "grpc",
+      method = "GRPC",
+      url = "grpcs://api.example.com:443/helloworld.Greeter/SayHello",
+      grpc_target = {
+        authority = "api.example.com:443",
+        security = "tls",
+        service = "helloworld.Greeter",
+        method = "SayHello",
+      },
+      metadata_entries = {
+        { name = "x-tag", value = "one", is_binary = false },
+        { name = "x-tag", value = "two", is_binary = false },
+        { name = "x-bin-bin", value = "AQID", is_binary = true },
+      },
+      headers = {},
+      body = '{"name":"Ada"}',
+      metadata = {},
+    }, 15000, false)
+    assert_eq(grpc_payload.version, 2)
+    assert_eq(grpc_payload.protocol, "grpc")
+    assert_nil(grpc_payload.explicit_timeout)
+    assert_eq(grpc_payload.target.authority, "api.example.com:443")
+    assert_eq(grpc_payload.target.security, "tls")
+    assert_eq(grpc_payload.target.service, "helloworld.Greeter")
+    assert_eq(grpc_payload.target.method, "SayHello")
+    assert_eq(#grpc_payload.metadata, 3)
+    assert_eq(grpc_payload.metadata[1].name, "x-tag")
+    assert_nil(grpc_payload.metadata[1].encoding)
+    assert_eq(grpc_payload.metadata[2].value, "two")
+    assert_eq(grpc_payload.metadata[3].name, "x-bin-bin")
+    assert_eq(grpc_payload.metadata[3].encoding, "base64")
+    assert_eq(grpc_payload.body.encoding, "base64")
+    assert_eq(vim.base64.decode(grpc_payload.body.data), '{"name":"Ada"}')
+    assert_eq(grpc_payload.timeout_ms, 15000)
+  end)
+
+  it("handles mocked v2 OK, non-OK, old-binary, feature-disabled, and mismatched-version records", function()
+    if vim.fn.executable("python3") ~= 1 or vim.fn.has("win32") == 1 then
+      return
+    end
+    local tmp_dir = vim.fn.tempname()
+    vim.fn.mkdir(tmp_dir, "p")
+
+    local function write_mock(name, lines)
+      local path = tmp_dir .. "/" .. name
+      Utils.write_file(path, table.concat(lines, "\n") .. "\n")
+      vim.fn.setfperm(path, "rwxr-xr-x")
+      return path
+    end
+
+    local grpc_req = {
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/helloworld.Greeter/SayHello",
+      grpc_target = {
+        authority = "localhost:50051",
+        security = "plaintext",
+        service = "helloworld.Greeter",
+        method = "SayHello",
+      },
+      metadata_entries = {},
+      headers = {},
+      body = '{"name":"Ada"}',
+      metadata = {},
+      secret_values = { "sentinel-v2-secret" },
+    }
+
+    -- 1. Successful v2 response with initial metadata, chunk, and trailers
+    local ok_bin = write_mock("mock_v2_ok", {
+      "#!/usr/bin/env python3",
+      "import sys, json",
+      "req = json.loads(sys.stdin.read())",
+      'assert req["version"] == 2 and req["protocol"] == "grpc"',
+      'print(\'{"version":2,"protocol":"grpc","type":"headers","http_status":200,"http_version":"HTTP/2","initial_metadata":[{"name":"x-meta","value":"init"},{"name":"x-multi","value":"a"},{"name":"x-multi","value":"b"},{"name":"x-bin-bin","value":"AQID","encoding":"base64"}]}\', flush=True)',
+      'print(\'{"version":2,"protocol":"grpc","type":"chunk","encoding":"base64","data":"eyJtZXNzYWdlIjoiSGVsbG8sIEFkYSJ9"}\', flush=True)',
+      'print(\'{"version":2,"protocol":"grpc","type":"end","state":"closed","grpc_status":0,"grpc_status_name":"OK","grpc_message":"","trailers":[{"name":"x-meta","value":"trailer-wins"}],"body_bytes":24,"timing":{"headers_ms":5,"total_ms":12}}\', flush=True)',
+    })
+    Config.setup({ transport = "native", native_path = ok_bin })
+    local done1, res1, err1
+    Native.execute(grpc_req, function(r, e) done1, res1, err1 = true, r, e end)
+    assert_true(vim.wait(2000, function() return done1 end, 10))
+    assert_nil(err1)
+    assert_not_nil(res1)
+    assert_eq(res1.protocol, "grpc")
+    assert_eq(res1.grpc_status, 0)
+    assert_eq(res1.grpc_status_name, "OK")
+    assert_eq(res1.http_status, 200)
+    assert_eq(res1.http_version, "HTTP/2")
+    assert_eq(res1.body, '{"message":"Hello, Ada"}')
+    assert_eq(#res1.initial_metadata, 4)
+    assert_eq(#res1.trailers, 1)
+    assert_eq(Grpc.lookup_metadata(res1, "x-meta"), "trailer-wins")
+    assert_eq(Grpc.lookup_metadata(res1, "x-multi"), "b")
+    assert_eq(Grpc.lookup_metadata(res1, "x-bin-bin"), "AQID")
+    assert_nil(res1.raw_headers:find("^HTTP/"))
+    assert_true(res1.raw_headers:find("gRPC OK (0)", 1, true) ~= nil)
+
+    -- 2. Completed non-OK v2 response (NOT a transport error!)
+    local not_found_bin = write_mock("mock_v2_not_found", {
+      "#!/usr/bin/env python3",
+      "import sys",
+      "sys.stdin.read()",
+      'print(\'{"version":2,"protocol":"grpc","type":"headers","http_status":200,"http_version":"HTTP/2","initial_metadata":[]}\', flush=True)',
+      'print(\'{"version":2,"protocol":"grpc","type":"end","state":"closed","grpc_status":5,"grpc_status_name":"NOT_FOUND","grpc_message":"item missing for sentinel-v2-secret","trailers":[{"name":"x-err","value":"404"}],"body_bytes":0,"timing":{"headers_ms":3,"total_ms":6}}\', flush=True)',
+    })
+    Config.setup({ transport = "native", native_path = not_found_bin })
+    local done2, res2, err2
+    Native.execute(grpc_req, function(r, e) done2, res2, err2 = true, r, e end)
+    assert_true(vim.wait(2000, function() return done2 end, 10))
+    assert_nil(err2)
+    assert_not_nil(res2)
+    assert_eq(res2.grpc_status, 5)
+    assert_eq(res2.grpc_status_name, "NOT_FOUND")
+    assert_eq(res2.body, "")
+    assert_nil(res2.grpc_message:find("sentinel-v2-secret", 1, true))
+    assert_true(res2.grpc_message:find("<redacted>", 1, true) ~= nil)
+
+    -- 3. Old v1-only binary returning legacy v1 unsupported_protocol_version
+    local old_bin = write_mock("mock_old_v1", {
+      "#!/usr/bin/env python3",
+      "import sys",
+      "sys.stdin.read()",
+      'print(\'{"version":1,"type":"end","state":"error","code":"unsupported_protocol_version","message":"unsupported version 2","body_bytes":0}\', flush=True)',
+    })
+    Config.setup({ transport = "native", native_path = old_bin })
+    local done3, res3, err3
+    Native.execute(grpc_req, function(r, e) done3, res3, err3 = true, r, e end)
+    assert_true(vim.wait(2000, function() return done3 end, 10))
+    assert_nil(res3)
+    assert_eq(err3, "Update the nuntio binary to use gRPC.")
+
+    -- 4. Feature-disabled binary returning v2 feature_unavailable
+    local no_grpc_bin = write_mock("mock_no_grpc", {
+      "#!/usr/bin/env python3",
+      "import sys",
+      "sys.stdin.read()",
+      'print(\'{"version":2,"protocol":"grpc","type":"end","state":"error","code":"feature_unavailable","message":"gRPC support is not compiled into this nuntio binary","body_bytes":0}\', flush=True)',
+    })
+    Config.setup({ transport = "native", native_path = no_grpc_bin })
+    local done4, res4, err4
+    Native.execute(grpc_req, function(r, e) done4, res4, err4 = true, r, e end)
+    assert_true(vim.wait(2000, function() return done4 end, 10))
+    assert_nil(res4)
+    assert_true(err4 and err4:find("not compiled", 1, true) ~= nil, tostring(err4))
+
+    -- 5. Unexpected protocol version (v1 non-legacy headers on a v2 request MUST be rejected)
+    local bad_v1_bin = write_mock("mock_bad_v1_headers", {
+      "#!/usr/bin/env python3",
+      "import sys",
+      "sys.stdin.read()",
+      'print(\'{"version":1,"type":"headers","status":200,"http_version":"HTTP/1.1","headers":[]}\', flush=True)',
+    })
+    Config.setup({ transport = "native", native_path = bad_v1_bin })
+    local done5, res5, err5
+    Native.execute(grpc_req, function(r, e) done5, res5, err5 = true, r, e end)
+    assert_true(vim.wait(2000, function() return done5 end, 10))
+    assert_nil(res5)
+    assert_true(err5 and err5:find("expected 2", 1, true) ~= nil, tostring(err5))
+
+    Config.setup({})
+    vim.fn.delete(tmp_dir, "rf")
+  end)
+end)
+
+describe("gRPC response presentation, chaining, and health checks", function()
+  it("renders gRPC status, sanitized message, metadata/trailers, assertion badges, and history cleanly", function()
+    Highlights.setup()
+    local resp = {
+      id = "grpc_ui_1",
+      name = "hello",
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/helloworld.Greeter/SayHello",
+      status = 5,
+      status_text = "NOT_FOUND",
+      grpc_status = 5,
+      grpc_status_name = "NOT_FOUND",
+      grpc_message = "resource not found",
+      http_status = 200,
+      http_version = "HTTP/2",
+      initial_metadata = {
+        { name = "x-trace", value = "abc", is_binary = false },
+        { name = "authorization", value = "Bearer supersecret", is_binary = false },
+      },
+      trailers = {
+        { name = "x-reason", value = "missing_id", is_binary = false },
+      },
+      headers = { ["x-trace"] = "abc", ["x-reason"] = "missing_id" },
+      body = "",
+      raw_body = "",
+      time = 15,
+      timestamp = os.time(),
+      assertions = {
+        total = 1,
+        passed = 1,
+        failed = 0,
+        results = { { expr = "status == NOT_FOUND", ok = true, actual = '"NOT_FOUND"', expected = '"NOT_FOUND"' } },
+      },
+    }
+    resp.raw_headers = Grpc.format_raw_headers(resp, true)
+
+    assert_eq(Format.format_status(resp, false), "gRPC NOT_FOUND (5)")
+    assert_eq(Highlights.get_response_status_hl(resp), "NuntioStatusError")
+    assert_eq(Highlights.get_response_status_hl({ protocol = "grpc", grpc_status = 0 }), "NuntioStatus2xx")
+
+    local wb = Winbar.render("body", resp, 120)
+    assert_true(wb:find("gRPC NOT_FOUND (5)", 1, true) ~= nil, wb)
+    assert_true(wb:find("1/1", 1, true) ~= nil, wb)
+
+    local hist_line = History.format_item(resp, 1, true)
+    assert_true(hist_line:find("gRPC NOT_FOUND (5)", 1, true) ~= nil, hist_line)
+    assert_true(hist_line:find("GRPC", 1, true) ~= nil, hist_line)
+
+    local ok_resp = vim.tbl_extend("force", resp, {
+      id = "grpc_ui_2",
+      status = 0,
+      status_text = "OK",
+      grpc_status = 0,
+      grpc_status_name = "OK",
+      grpc_message = "",
+      body = '{"message":"Hello"}',
+      raw_body = '{"message":"Hello"}',
+    })
+    local ok_hist = History.format_item(ok_resp, 2, false)
+    assert_true(ok_hist:find("gRPC OK (0)", 1, true) ~= nil, ok_hist)
+    assert_nil(ok_hist:find("ERR", 1, true), "gRPC OK (0) must not display as ERR")
+
+    -- Verify Inlay extmark displays gRPC status + assertion badge
+    local buf = new_http_buf({ "### Hello", "GRPC localhost:50051/helloworld.Greeter/SayHello" })
+    Inlay.set_done(buf, 1, resp.status, resp.time, resp.assertions, resp)
+    local marks = vim.api.nvim_buf_get_extmarks(buf, vim.api.nvim_get_namespaces().nuntio_inlay, 0, -1, { details = true })
+    assert_eq(#marks, 1)
+    local virt_parts = {}
+    for _, chunk in ipairs(marks[1][4].virt_text or {}) do
+      virt_parts[#virt_parts + 1] = chunk[1]
+    end
+    local inlay_text = table.concat(virt_parts)
+    assert_true(inlay_text:find("gRPC NOT_FOUND (5)", 1, true) ~= nil, inlay_text)
+    assert_true(inlay_text:find("1/1", 1, true) ~= nil, inlay_text)
+    vim.api.nvim_buf_delete(buf, { force = true })
+
+    -- Verify View renders Headers tab without synthetic HTTP status line and redacts sensitive metadata
+    Store.clear_history()
+    Store.add_response(resp)
+    Session.set_active_view("headers")
+    View.select_response(resp, { open = false, force = true })
+    local header_lines = vim.api.nvim_buf_get_lines(Session.state.bufnr, 0, -1, false)
+    local header_text = table.concat(header_lines, "\n")
+    assert_true(header_text:find("gRPC NOT_FOUND (5)", 1, true) ~= nil, header_text)
+    assert_true(header_text:find("Message: resource not found", 1, true) ~= nil, header_text)
+    assert_true(header_text:find("Initial Metadata:", 1, true) ~= nil, header_text)
+    assert_true(header_text:find("Trailers:", 1, true) ~= nil, header_text)
+    assert_nil(header_text:find("supersecret", 1, true), "sensitive response metadata must be redacted in UI")
+    assert_nil(header_text:find("^HTTP/"))
+  end)
+
+  it("chains HTTP -> gRPC -> HTTP -> gRPC and enforces protocol-aware prerequisite rules", function()
+    Store.clear_history()
+    Config.setup({ transport = "native", auto_run_dependencies = true })
+    local orig_exec = Native.execute
+    local calls = {}
+
+    Native.execute = function(req, on_complete)
+      calls[#calls + 1] = req
+      vim.schedule(function()
+        if req.name == "login" then
+          on_complete({
+            protocol = "http",
+            status = 200,
+            status_text = "OK",
+            http_version = "HTTP/1.1",
+            headers = { ["content-type"] = "application/json" },
+            raw_headers = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n",
+            cookies = {},
+            body = '{"token":"tok-from-http"}',
+            stats = { http_code = 200, size_download = 25 },
+            verbose = "",
+            duration_ms = 5,
+            temp_files = {},
+          }, nil)
+        elseif req.name == "grpc_user" then
+          on_complete({
+            protocol = "grpc",
+            status = 0,
+            status_text = "OK",
+            grpc_status = 0,
+            grpc_status_name = "OK",
+            grpc_message = "",
+            initial_metadata = { { name = "x-trace", value = "init-val", is_binary = false } },
+            trailers = { { name = "x-trace", value = "trailer-trace-99", is_binary = false } },
+            headers = { ["x-trace"] = "trailer-trace-99" },
+            raw_headers = "gRPC OK (0)",
+            cookies = {},
+            body = '{"userId":"u-77"}',
+            stats = { grpc_status = 0, size_download = 17 },
+            verbose = "",
+            duration_ms = 7,
+            temp_files = {},
+          }, nil)
+        elseif req.name == "http_orders" then
+          on_complete({
+            protocol = "http",
+            status = 200,
+            status_text = "OK",
+            http_version = "HTTP/1.1",
+            headers = { ["content-type"] = "application/json" },
+            raw_headers = "HTTP/1.1 200 OK\r\n\r\n",
+            cookies = {},
+            body = '{"orderId":"ord-55"}',
+            stats = { http_code = 200, size_download = 20 },
+            verbose = "",
+            duration_ms = 4,
+            temp_files = {},
+          }, nil)
+        elseif req.name == "grpc_fail_no_assert" or req.name == "grpc_fail_with_assert" then
+          on_complete({
+            protocol = "grpc",
+            status = 5,
+            status_text = "NOT_FOUND",
+            grpc_status = 5,
+            grpc_status_name = "NOT_FOUND",
+            grpc_message = "missing",
+            initial_metadata = {},
+            trailers = {},
+            headers = {},
+            raw_headers = "gRPC NOT_FOUND (5)",
+            cookies = {},
+            body = "",
+            stats = { grpc_status = 5, size_download = 0 },
+            verbose = "",
+            duration_ms = 3,
+            temp_files = {},
+          }, nil)
+        else
+          on_complete({
+            protocol = "grpc",
+            status = 0,
+            status_text = "OK",
+            grpc_status = 0,
+            grpc_status_name = "OK",
+            grpc_message = "",
+            initial_metadata = {},
+            trailers = {},
+            headers = {},
+            raw_headers = "gRPC OK (0)",
+            cookies = {},
+            body = '{"confirmed":true}',
+            stats = { grpc_status = 0, size_download = 18 },
+            verbose = "",
+            duration_ms = 4,
+            temp_files = {},
+          }, nil)
+        end
+      end)
+      return #calls
+    end
+
+    local buf = new_http_buf({
+      "### Login",
+      "# @name login",
+      "POST http://127.0.0.1:8080/login",
+      "",
+      "{}",
+      "",
+      "### Fetch user via gRPC",
+      "# @name grpc_user",
+      "GRPC localhost:50051/example.UserService/GetUser",
+      "authorization: Bearer {{login.response.body.$.token}}",
+      "",
+      "{}",
+      "",
+      "### Fetch orders via HTTP",
+      "# @name http_orders",
+      "GET http://127.0.0.1:8080/users/{{grpc_user.response.body.$.userId}}/orders",
+      "X-Trace: {{grpc_user.response.headers.x-trace}}",
+      "",
+      "### Confirm via gRPC",
+      "# @name grpc_confirm",
+      "GRPC localhost:50051/example.OrderService/Confirm",
+      "",
+      '{"orderId":"{{http_orders.response.body.$.orderId}}","status":"{{grpc_user.response.status}}"}',
+    })
+    local blocks, doc_vars = Document.parse_document(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+
+    local done, ok_chain, final_resp
+    Runner.run_block(blocks[4], doc_vars, buf, ".", nil, function(ok, resp)
+      done, ok_chain, final_resp = true, ok, resp
+    end, blocks)
+    assert_true(vim.wait(2000, function() return done end, 10))
+    assert_eq(ok_chain, true)
+    assert_eq(#calls, 4)
+    assert_eq(calls[2].headers["authorization"], "Bearer tok-from-http")
+    assert_eq(calls[3].url, "http://127.0.0.1:8080/users/u-77/orders")
+    assert_eq(calls[3].headers["X-Trace"], "trailer-trace-99")
+    assert_eq(calls[4].body, '{"orderId":"ord-55","status":"OK"}')
+    assert_eq(final_resp.grpc_status, 0)
+    vim.api.nvim_buf_delete(buf, { force = true })
+
+    -- Non-OK gRPC prereq WITHOUT assertions must abort the chain
+    Store.clear_history()
+    calls = {}
+    local buf_fail = new_http_buf({
+      "### Failing gRPC prereq",
+      "# @name grpc_fail_no_assert",
+      "GRPC localhost:50051/example.UserService/GetUser",
+      "",
+      "{}",
+      "",
+      "### Dependent",
+      "GRPC localhost:50051/example.UserService/Followup",
+      "",
+      '{"prev":"{{grpc_fail_no_assert.response.status}}"}',
+    })
+    local fb, fvars = Document.parse_document(vim.api.nvim_buf_get_lines(buf_fail, 0, -1, false))
+    local done_f, ok_f
+    Runner.run_block(fb[2], fvars, buf_fail, ".", nil, function(ok) done_f, ok_f = true, ok end, fb)
+    assert_true(vim.wait(2000, function() return done_f end, 10))
+    assert_eq(ok_f, false, "non-OK gRPC prereq without assertions must fail chain")
+    assert_eq(#calls, 1, "dependent request must not execute")
+    vim.api.nvim_buf_delete(buf_fail, { force = true })
+
+    -- Non-OK gRPC prereq WITH passing assertion must allow the chain to proceed
+    Store.clear_history()
+    calls = {}
+    local buf_ok = new_http_buf({
+      "### Expected NOT_FOUND prereq",
+      "# @name grpc_fail_with_assert",
+      "# @assert status == NOT_FOUND",
+      "GRPC localhost:50051/example.UserService/GetUser",
+      "",
+      "{}",
+      "",
+      "### Dependent",
+      "GRPC localhost:50051/example.UserService/Followup",
+      "",
+      '{"prev":"{{grpc_fail_with_assert.response.status}}"}',
+    })
+    local ob, ovars = Document.parse_document(vim.api.nvim_buf_get_lines(buf_ok, 0, -1, false))
+    local done_o, ok_o
+    Runner.run_block(ob[2], ovars, buf_ok, ".", nil, function(ok) done_o, ok_o = true, ok end, ob)
+    assert_true(vim.wait(2000, function() return done_o end, 10))
+    assert_eq(ok_o, true, "non-OK gRPC prereq with passing assertion must succeed chain")
+    assert_eq(#calls, 2)
+    assert_eq(calls[2].body, '{"prev":"NOT_FOUND"}')
+    vim.api.nvim_buf_delete(buf_ok, { force = true })
+
+    Native.execute = orig_exec
+    Config.setup({})
+  end)
+
+  it("reports binary capabilities and transport compatibility in :checkhealth without failing HTTP on missing gRPC", function()
+    if vim.fn.executable("python3") ~= 1 or vim.fn.has("win32") == 1 then
+      return
+    end
+    local tmp_dir = vim.fn.tempname()
+    vim.fn.mkdir(tmp_dir, "p")
+
+    local function write_bin(name, lines)
+      local path = tmp_dir .. "/" .. name
+      Utils.write_file(path, table.concat(lines, "\n") .. "\n")
+      vim.fn.setfperm(path, "rwxr-xr-x")
+      return path
+    end
+
+    local full_bin = write_bin("nuntio_full", {
+      "#!/usr/bin/env python3",
+      "import sys",
+      'if "--version" in sys.argv: print("nuntio 1.4.0")',
+      'elif "capabilities" in sys.argv: print(\'{"protocols":["http","grpc"],"stdio_versions":[1,2],"features":{"grpc":{"unary":true,"reflection":true,"streaming":false}}}\')',
+    })
+    local http_only_bin = write_bin("nuntio_http_only", {
+      "#!/usr/bin/env python3",
+      "import sys",
+      'if "--version" in sys.argv: print("nuntio 1.4.0")',
+      'elif "capabilities" in sys.argv: print(\'{"protocols":["http"],"stdio_versions":[1],"features":{"grpc":{"unary":false,"reflection":false,"streaming":false}}}\')',
+    })
+    local old_bin = write_bin("nuntio_old", {
+      "#!/usr/bin/env python3",
+      "import sys",
+      'if "--version" in sys.argv: print("nuntio 1.3.0")',
+      "else: sys.exit(2)",
+    })
+
+    local function capture_health(opts)
+      Config.setup(opts)
+      local logs = { ok = {}, info = {}, warn = {}, error = {} }
+      local orig = {
+        start = vim.health.start,
+        ok = vim.health.ok,
+        info = vim.health.info,
+        warn = vim.health.warn,
+        error = vim.health.error,
+      }
+      vim.health.start = function() end
+      vim.health.ok = function(m) logs.ok[#logs.ok + 1] = tostring(m) end
+      vim.health.info = function(m) logs.info[#logs.info + 1] = tostring(m) end
+      vim.health.warn = function(m) logs.warn[#logs.warn + 1] = tostring(m) end
+      vim.health.error = function(m) logs.error[#logs.error + 1] = tostring(m) end
+      local ok, err = pcall(Health.check)
+      vim.health.start, vim.health.ok, vim.health.info, vim.health.warn, vim.health.error =
+        orig.start, orig.ok, orig.info, orig.warn, orig.error
+      Config.setup({})
+      if not ok then error(err, 0) end
+      return logs
+    end
+
+    local h1 = capture_health({ transport = "native", native_path = full_bin })
+    local ok1 = table.concat(h1.ok, "\n")
+    assert_true(ok1:find("capability discovery supported", 1, true) ~= nil, ok1)
+    assert_true(ok1:find("gRPC unary execution compiled in", 1, true) ~= nil, ok1)
+    assert_true(ok1:find("permits gRPC execution", 1, true) ~= nil, ok1)
+    assert_eq(#h1.error, 0)
+
+    local h2 = capture_health({ transport = "curl", native_path = http_only_bin })
+    local info2 = table.concat(h2.info, "\n")
+    assert_true(info2:find("compiled without gRPC", 1, true) ~= nil, info2)
+    assert_eq(#h2.error, 0, "HTTP-only binary must not be reported as an error")
+
+    local h3 = capture_health({ transport = "curl", native_path = old_bin })
+    local info3 = table.concat(h3.info, "\n")
+    assert_true(info3:find("update the nuntio binary to use gRPC", 1, true) ~= nil, info3)
+    assert_eq(#h3.error, 0, "older binary must continue working for HTTP without error")
+
+    vim.fn.delete(tmp_dir, "rf")
   end)
 end)

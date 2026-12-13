@@ -1,6 +1,7 @@
 local Assertions = require("nuntio.assertions")
 local Config = require("nuntio.config")
 local Document = require("nuntio.parser.document")
+local Grpc = require("nuntio.grpc")
 local HeaderChecks = require("nuntio.lsp.header_checks")
 local RequestIndex = require("nuntio.parser.request_index")
 local Env = require("nuntio.env")
@@ -289,10 +290,12 @@ function M.check(bufnr)
       end
     end
 
-    -- 0b. Validate `# @assert` syntax (comment lines are skipped below)
+    -- 0b. Validate `# @assert` syntax (protocol-aware when owning block is GRPC)
     local assert_col, assert_expr = line:match("^%s*#%s*@assert()(.*)$")
     if assert_col and (assert_expr == "" or assert_expr:match("^%s")) then
-      local _, err = Assertions.parse(assert_expr)
+      local owner = Document.get_block_at_line(blocks, lnum)
+      local proto = (owner and Grpc.is_grpc(owner)) and "grpc" or "http"
+      local _, err = Assertions.parse_for_protocol(assert_expr, proto)
       if err then
         table.insert(diagnostics, {
           bufnr = bufnr,
@@ -371,10 +374,10 @@ function M.check(bufnr)
         end
       end
 
-      -- 3. Check for empty request URL: line with method but nothing else
+      -- 3. Check for empty request target: line with method but nothing else
       local m_word = line:match("^%s*([A-Za-z]+)%s*$")
-      local is_m = m_word and (m_word == "GET" or m_word == "POST" or m_word == "PUT" or m_word == "PATCH" or m_word == "DELETE" or m_word == "HEAD" or m_word == "OPTIONS")
-      if is_m then
+      local is_http_m = m_word and (m_word == "GET" or m_word == "POST" or m_word == "PUT" or m_word == "PATCH" or m_word == "DELETE" or m_word == "HEAD" or m_word == "OPTIONS")
+      if is_http_m then
         table.insert(diagnostics, {
           bufnr = bufnr,
           lnum = l_idx,
@@ -385,6 +388,138 @@ function M.check(bufnr)
           source = "nuntio",
           message = "Missing target URL for HTTP " .. m_word .. " request",
         })
+      elseif m_word == "GRPC" then
+        table.insert(diagnostics, {
+          bufnr = bufnr,
+          lnum = l_idx,
+          end_lnum = l_idx,
+          col = 0,
+          end_col = #line,
+          severity = vim.diagnostic.severity.ERROR,
+          source = "nuntio",
+          message = "Missing target for GRPC request (expected host:port/package.Service/Method)",
+        })
+      end
+    end
+  end
+
+  -- 3a. Static gRPC diagnostics (never performs network calls or reflection)
+  local shared_block = Document.find_shared_block(blocks)
+  for _, b in ipairs(blocks) do
+    if not b.is_shared and Grpc.is_grpc(b) then
+      local req_l_idx = (b.icon_line or b.start_line) - 1
+      local req_line = lines[req_l_idx + 1] or ""
+
+      if b.http_version and b.http_version ~= "" then
+        table.insert(diagnostics, {
+          bufnr = bufnr,
+          lnum = req_l_idx,
+          end_lnum = req_l_idx,
+          col = 0,
+          end_col = #req_line,
+          severity = vim.diagnostic.severity.ERROR,
+          source = "nuntio",
+          code = "grpc-http-version",
+          message = string.format("HTTP version suffix '%s' is not allowed on GRPC request lines", b.http_version),
+        })
+      end
+
+      if b.url and b.url ~= "" then
+        local ok_target, target_err = Grpc.validate_target_template(b.url)
+        if not ok_target then
+          table.insert(diagnostics, {
+            bufnr = bufnr,
+            lnum = req_l_idx,
+            end_lnum = req_l_idx,
+            col = 0,
+            end_col = #req_line,
+            severity = vim.diagnostic.severity.ERROR,
+            source = "nuntio",
+            code = "grpc-invalid-target",
+            message = "Invalid gRPC target: " .. tostring(target_err),
+          })
+        end
+      end
+
+      -- Unsupported directives declared directly on the GRPC block
+      for ln = b.start_line, math.min(b.end_line, #lines) do
+        local d_line = lines[ln] or ""
+        local d_col, d_name = d_line:match("^%s*#%s*@()([A-Za-z0-9_%-]+)")
+        if d_col and d_name then
+          local ok_dir, dir_reason = Grpc.check_directive(d_name)
+          if not ok_dir then
+            table.insert(diagnostics, {
+              bufnr = bufnr,
+              lnum = ln - 1,
+              end_lnum = ln - 1,
+              col = d_col - 1,
+              end_col = #d_line,
+              severity = vim.diagnostic.severity.ERROR,
+              source = "nuntio",
+              code = "grpc-unsupported-directive",
+              message = string.format("Unsupported gRPC directive '# @%s': %s", d_name, dir_reason),
+            })
+          end
+        end
+      end
+
+      -- Unsupported directives inherited from ### Shared
+      if shared_block and shared_block.metadata then
+        local shared_keys = vim.tbl_keys(shared_block.metadata)
+        table.sort(shared_keys)
+        for _, sk in ipairs(shared_keys) do
+          local ok_dir, dir_reason = Grpc.check_directive(sk)
+          if not ok_dir then
+            table.insert(diagnostics, {
+              bufnr = bufnr,
+              lnum = req_l_idx,
+              end_lnum = req_l_idx,
+              col = 0,
+              end_col = #req_line,
+              severity = vim.diagnostic.severity.ERROR,
+              source = "nuntio",
+              code = "grpc-unsupported-directive",
+              message = string.format("Inherited directive '# @%s' from ### Shared is not supported on GRPC requests: %s", sk, dir_reason),
+            })
+          end
+        end
+      end
+
+      -- Static metadata key/value checks (skips unresolved {{...}} values)
+      for _, h in ipairs(b.headers_list or {}) do
+        local h_l_idx = (h.line or b.icon_line or b.start_line) - 1
+        local h_line = lines[h_l_idx + 1] or ""
+        if h.name and not h.name:find("{{", 1, true) then
+          local _, key_err = Grpc.validate_metadata_key(h.name)
+          if key_err then
+            table.insert(diagnostics, {
+              bufnr = bufnr,
+              lnum = h_l_idx,
+              end_lnum = h_l_idx,
+              col = h.col or 0,
+              end_col = #h_line,
+              severity = vim.diagnostic.severity.ERROR,
+              source = "nuntio",
+              code = "grpc-invalid-metadata",
+              message = "Invalid gRPC metadata: " .. key_err,
+            })
+          elseif h.value and not h.value:find("{{", 1, true) then
+            local _, entry_err = Grpc.validate_metadata_entry(h.name, h.value)
+            if entry_err then
+              table.insert(diagnostics, {
+                bufnr = bufnr,
+                lnum = h_l_idx,
+                end_lnum = h_l_idx,
+                col = h.col or 0,
+                end_col = #h_line,
+                severity = vim.diagnostic.severity.ERROR,
+                source = "nuntio",
+                code = "grpc-invalid-metadata",
+                message = "Invalid gRPC metadata: " .. entry_err,
+              })
+            end
+          end
+        end
       end
     end
   end
@@ -434,7 +569,7 @@ function M.check(bufnr)
     local oa_spec, _, oa_meta = OpenApi.get_for_buffer(bufnr)
     if oa_spec then
       for _, b in ipairs(blocks) do
-        if not b.is_shared and b.url and b.url ~= "" then
+        if not b.is_shared and not Grpc.is_grpc(b) and b.url and b.url ~= "" then
           local ep = OpenApiSpec.match_request(oa_spec, b.method, b.url)
           if ep then
             local issues = OpenApiSpec.validate_block(ep, b, lines)

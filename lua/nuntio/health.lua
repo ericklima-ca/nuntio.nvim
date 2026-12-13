@@ -1,4 +1,5 @@
 local Config = require("nuntio.config")
+local Native = require("nuntio.transport.native")
 
 local M = {}
 
@@ -12,10 +13,10 @@ function M.check()
     vim.health.error("nuntio.nvim requires Neovim >= 0.10")
   end
 
-  -- 2. HTTP transport backend check
+  -- 2. Transport backend & binary capability check
   local cfg = Config.get()
   local transport = cfg.transport or "curl"
-  vim.health.info(string.format("Configured HTTP transport: %s", transport))
+  vim.health.info(string.format("Configured transport: %s", transport))
 
   local curl_bin = cfg.curl_path or "curl"
   if vim.fn.executable(curl_bin) == 1 then
@@ -27,14 +28,52 @@ function M.check()
     vim.health.info(string.format("curl executable not found at '%s' (optional when transport = 'native').", curl_bin))
   end
 
-  local native_bin = cfg.native_path or "nuntio"
+  local native_bin = Native.resolve_binary()
   if vim.fn.executable(native_bin) == 1 then
     local native_ver = vim.trim(vim.fn.system({ native_bin, "--version" }))
     vim.health.ok(string.format("native nuntio executable found: %s (%s)", native_bin, native_ver ~= "" and native_ver or "version unknown"))
+
+    local caps = Native.probe_capabilities(native_bin)
+    if caps.supported and type(caps.data) == "table" then
+      local data = caps.data
+      local stdio_versions = type(data.stdio_versions) == "table" and data.stdio_versions or {}
+      local ver_strs = {}
+      local has_v2 = false
+      for _, v in ipairs(stdio_versions) do
+        ver_strs[#ver_strs + 1] = tostring(v)
+        if tonumber(v) == Native.GRPC_PROTOCOL_VERSION then
+          has_v2 = true
+        end
+      end
+      vim.health.ok(string.format(
+        "native capability discovery supported (stdio versions: %s)",
+        #ver_strs > 0 and table.concat(ver_strs, ", ") or "none"
+      ))
+
+      local grpc_feat = type(data.features) == "table" and type(data.features.grpc) == "table" and data.features.grpc or {}
+      local grpc_unary = grpc_feat.unary == true
+      local grpc_reflection = grpc_feat.reflection == true
+
+      if grpc_unary and has_v2 then
+        vim.health.ok(string.format(
+          "gRPC unary execution compiled in (stdio v2 supported, server reflection: %s)",
+          grpc_reflection and "enabled" or "disabled"
+        ))
+        if transport == "native" then
+          vim.health.ok("Neovim transport = 'native' permits gRPC execution")
+        else
+          vim.health.info("Neovim transport = 'curl' does not execute gRPC requests; configure require('nuntio').setup({ transport = 'native' }) to run GRPC requests (HTTP continues working with curl).")
+        end
+      else
+        vim.health.info("native binary compiled without gRPC support (HTTP stdio v1 remains available; rebuild nuntio with default features for gRPC).")
+      end
+    else
+      vim.health.info("native binary does not support `capabilities --json` (older binary: HTTP stdio v1 continues working; update the nuntio binary to use gRPC).")
+    end
   elseif transport == "native" then
-    vim.health.error(string.format("native nuntio executable not found at '%s'. Required when transport = 'native'.", native_bin))
+    vim.health.error(string.format("native nuntio executable not found at '%s'. Required when transport = 'native' (and for gRPC).", native_bin))
   else
-    vim.health.info(string.format("native nuntio executable not found at '%s' (optional; needed only for transport = 'native').", native_bin))
+    vim.health.info(string.format("native nuntio executable not found at '%s' (optional for HTTP with curl; required with transport = 'native' for gRPC).", native_bin))
   end
 
   -- 3. jq executable check (optional but recommended)

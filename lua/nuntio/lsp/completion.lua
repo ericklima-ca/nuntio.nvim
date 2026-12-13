@@ -66,7 +66,7 @@ local function block_context(lines, lnum)
       break
     end
     local method_word, url_rest = l:match("^%s*([A-Za-z]+)%s+(.*)$")
-    local is_valid_m = method_word and (method_word == "GET" or method_word == "POST" or method_word == "PUT" or method_word == "PATCH" or method_word == "DELETE" or method_word == "HEAD" or method_word == "OPTIONS")
+    local is_valid_m = method_word and (method_word == "GET" or method_word == "POST" or method_word == "PUT" or method_word == "PATCH" or method_word == "DELETE" or method_word == "HEAD" or method_word == "OPTIONS" or method_word == "GRPC")
     if is_valid_m then
       ctx.method = method_word
       ctx.url = vim.trim(url_rest or "")
@@ -489,7 +489,7 @@ function M.get_completions(bufnr, lnum, col)
 
   -- 5a. OpenAPI endpoint path & query parameter completions on HTTP request line
   local url_prefix = is_method_line and prefix:match("^%s*[A-Za-z]+%s+(.*)$") or nil
-  if is_method_line and oa_spec and req_method and url_prefix ~= nil then
+  if is_method_line and oa_spec and req_method and req_method ~= "GRPC" and url_prefix ~= nil then
     -- Query parameter completions after `?` or `&`
     if url_prefix:find("?", 1, true) then
       local ep = OpenApiSpec.match_request(oa_spec, req_method, url_prefix)
@@ -617,7 +617,7 @@ function M.get_completions(bufnr, lnum, col)
   end
 
   -- 5b. OpenAPI JSON request-body property & enum completions
-  if in_body and oa_spec and req_method and req_url then
+  if in_body and oa_spec and req_method and req_method ~= "GRPC" and req_url then
     local ep = OpenApiSpec.match_request(oa_spec, req_method, req_url)
     if ep and ep.request_body and ep.request_body.schema and type(ep.request_body.schema.properties) == "table" then
       local sch = ep.request_body.schema
@@ -679,6 +679,26 @@ function M.get_completions(bufnr, lnum, col)
 
   -- 6. In headers section: offer OpenAPI endpoint header params + standard RFC header names
   if in_headers and not prefix:find(":") then
+    if req_method == "GRPC" then
+      local grpc_meta = {
+        { name = "authorization", doc = "gRPC authentication metadata (e.g. `Bearer {{token}}`)" },
+        { name = "x-request-id", doc = "Request correlation identifier" },
+        { name = "x-api-key", doc = "API key authentication metadata" },
+      }
+      local seen_m = {}
+      for _, m in ipairs(grpc_meta) do
+        seen_m[m.name] = true
+        table.insert(items, make_completion_item(
+          m.name,
+          Sources.kinds.Property,
+          "gRPC Metadata",
+          m.doc,
+          m.name .. ": "
+        ))
+      end
+      return { isIncomplete = false, items = items }
+    end
+
     local seen_h = {}
     if oa_spec and req_method and req_url then
       local ep = OpenApiSpec.match_request(oa_spec, req_method, req_url)

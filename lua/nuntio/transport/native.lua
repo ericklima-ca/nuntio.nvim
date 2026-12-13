@@ -1,10 +1,26 @@
 local Config = require("nuntio.config")
 local EventStream = require("nuntio.transport.event_stream")
+local Grpc = require("nuntio.grpc")
+local Sensitive = require("nuntio.sensitive")
 local Utils = require("nuntio.utils")
 
 local M = {}
 
+--- JSONL stdio transport protocol versions:
+--- - Version 1 (HTTP): frozen backward-compatible request/response contract.
+--- - Version 2 (Unary gRPC):
+---     Request:  { version=2, protocol="grpc", target={authority,security,service,method},
+---                 metadata=[{name,value,encoding?}], body={encoding="base64",data}, timeout_ms }
+---     Response:
+---       1. headers: { version=2, protocol="grpc", type="headers", http_status?, http_version?,
+---                     initial_metadata=[{name,value,encoding?}] }
+---       2. chunk:   { version=2, protocol="grpc", type="chunk", encoding="base64", data }
+---       3. end:     { version=2, protocol="grpc", type="end", state="closed"|"cancelled"|"error",
+---                     grpc_status?, grpc_status_name?, grpc_message?, trailers?, code?, message?,
+---                     body_bytes, timing? }
 M.PROTOCOL_VERSION = 1
+M.GRPC_PROTOCOL_VERSION = 2
+M.UPGRADE_BINARY_FOR_GRPC_ERR = "Update the nuntio binary to use gRPC."
 
 --- Active native transport jobs (for cancellation)
 ---@type table<integer, vim.SystemObj>
@@ -75,6 +91,26 @@ function M.validate_request(request)
   local keys = vim.tbl_keys(metadata)
   table.sort(keys)
 
+  if Grpc.is_grpc(request) then
+    for _, k in ipairs(keys) do
+      local ok, reason = Grpc.check_directive(k)
+      if not ok then
+        return false, string.format("gRPC request does not support '# @%s': %s", k, reason)
+      end
+    end
+    if request.http_version and request.http_version ~= "" then
+      return false, string.format("HTTP version suffix '%s' is not allowed on GRPC requests.", request.http_version)
+    end
+    local target = request.grpc_target
+    if not target then
+      local parsed, err = Grpc.parse_target(request.url or "")
+      if not parsed then
+        return false, Sensitive.redact_text(err or "invalid gRPC target", request.secret_values)
+      end
+    end
+    return true, nil
+  end
+
   for _, k in ipairs(keys) do
     local raw_flag = k:match("^curl%-(.+)$")
     if raw_flag then
@@ -132,12 +168,100 @@ function M.resolve_binary()
   return "nuntio"
 end
 
---- Build the version 1 JSON request payload written to `nuntio transport --stdio` stdin.
+--- Probe compile-time capabilities of a `nuntio` binary via `nuntio capabilities --json`.
+--- Returns `{ supported = true, data = table }` when supported, or `{ supported = false, ... }`
+--- when the binary is missing or predates capability discovery.
+---@param bin? string
+---@return { supported: boolean, data?: table, code?: integer, stderr?: string }
+function M.probe_capabilities(bin)
+  bin = bin or M.resolve_binary()
+  if vim.fn.executable(bin) ~= 1 then
+    return { supported = false, code = -1, stderr = "executable not found" }
+  end
+  local ok_run, completed = pcall(function()
+    return vim.system({ bin, "capabilities", "--json" }, { text = true }):wait(3000)
+  end)
+  if not ok_run or not completed then
+    return { supported = false, code = -1, stderr = tostring(completed) }
+  end
+  if completed.code ~= 0 then
+    return {
+      supported = false,
+      code = completed.code,
+      stderr = Utils.trim(completed.stderr or ""),
+    }
+  end
+  local ok_dec, parsed = pcall(vim.json.decode, completed.stdout or "")
+  if not ok_dec or type(parsed) ~= "table" then
+    return {
+      supported = false,
+      code = completed.code,
+      stderr = "invalid JSON returned by `nuntio capabilities --json`",
+    }
+  end
+  return { supported = true, data = parsed }
+end
+
+--- Build the JSON request payload written to `nuntio transport --stdio` stdin.
+--- HTTP requests emit protocol v1 unchanged; gRPC requests emit protocol v2.
 ---@param request NuntioResolvedRequest
 ---@param timeout_ms integer
 ---@param explicit_timeout boolean
 ---@return table
 function M.build_payload(request, timeout_ms, explicit_timeout)
+  if Grpc.is_grpc(request) then
+    local target = request.grpc_target
+    if not target then
+      target = assert(Grpc.parse_target(request.url or ""))
+    end
+
+    local metadata = {}
+    if type(request.metadata_entries) == "table" then
+      for _, entry in ipairs(request.metadata_entries) do
+        local name = tostring(entry.name or ""):lower()
+        local is_bin = entry.is_binary == true or name:sub(-4) == "-bin"
+        local item = { name = name, value = tostring(entry.value or "") }
+        if is_bin then
+          item.encoding = "base64"
+        end
+        metadata[#metadata + 1] = item
+      end
+    else
+      local header_keys = vim.tbl_keys(request.headers or {})
+      table.sort(header_keys)
+      for _, k in ipairs(header_keys) do
+        local name = k:lower()
+        local item = { name = name, value = tostring(request.headers[k]) }
+        if name:sub(-4) == "-bin" then
+          item.encoding = "base64"
+        end
+        metadata[#metadata + 1] = item
+      end
+    end
+
+    local body_text = request.body or ""
+    if Utils.trim(body_text) == "" then
+      body_text = "{}"
+    end
+
+    return {
+      version = M.GRPC_PROTOCOL_VERSION,
+      protocol = "grpc",
+      target = {
+        authority = target.authority,
+        security = target.security,
+        service = target.service,
+        method = target.method,
+      },
+      metadata = metadata,
+      body = {
+        encoding = "base64",
+        data = base64_encode(body_text),
+      },
+      timeout_ms = timeout_ms,
+    }
+  end
+
   local header_keys = vim.tbl_keys(request.headers or {})
   table.sort(header_keys)
   local headers = {}
@@ -241,12 +365,54 @@ local function build_head_from_record(record)
   raw_lines[#raw_lines + 1] = ""
 
   return {
+    protocol = "http",
     status = status,
     status_text = status_text,
     http_version = http_version,
     headers = headers,
     raw_headers = table.concat(raw_lines, "\r\n"),
     cookies = parse_response_cookies(decoded_list),
+  }
+end
+
+--- Decode a v2 gRPC metadata entry list, preserving repeated keys and canonical base64 on `-bin`.
+---@param raw_list? table[]
+---@return { name: string, value: string, is_binary: boolean }[]
+local function decode_v2_metadata(raw_list)
+  local entries = {}
+  for _, entry in ipairs(raw_list or {}) do
+    if type(entry) == "table" and type(entry.name) == "string" and entry.value ~= nil then
+      local name = entry.name
+      local is_bin = name:lower():sub(-4) == "-bin" or entry.encoding == "base64"
+      local val = tostring(entry.value)
+      if entry.encoding == "base64" and name:lower():sub(-4) ~= "-bin" then
+        val = base64_decode(val) or val
+      end
+      entries[#entries + 1] = {
+        name = name,
+        value = val,
+        is_binary = is_bin,
+      }
+    end
+  end
+  return entries
+end
+
+--- Build an initial gRPC head structure from a protocol v2 `headers` record.
+--- Does not fabricate terminal gRPC status or trailers before the terminal `end` record arrives.
+---@param record table
+---@return table
+local function build_grpc_head_from_record(record)
+  local initial_metadata = decode_v2_metadata(record.initial_metadata)
+  return {
+    protocol = "grpc",
+    http_status = tonumber(record.http_status),
+    http_version = type(record.http_version) == "string" and record.http_version ~= "" and record.http_version or nil,
+    initial_metadata = initial_metadata,
+    trailers = {},
+    headers = Grpc.build_effective_headers(initial_metadata, {}),
+    raw_headers = "",
+    cookies = {},
   }
 end
 
@@ -279,6 +445,8 @@ function M.execute(request, on_complete, on_stream)
   end
 
   local cfg = Config.get()
+  local is_grpc = Grpc.is_grpc(request)
+  local expected_version = is_grpc and M.GRPC_PROTOCOL_VERSION or M.PROTOCOL_VERSION
   local timeout_ms = request.timeout or cfg.timeout or 60000
   local explicit_timeout = request.timeout ~= nil
   local payload = M.build_payload(request, timeout_ms, explicit_timeout)
@@ -286,7 +454,7 @@ function M.execute(request, on_complete, on_stream)
 
   local response_cfg = (cfg.ui and cfg.ui.response) or {}
   local capture = EventStream.new(math.max(1, response_cfg.max_size or 1048576))
-  local wants_stream = on_stream ~= nil and EventStream.requested(request.headers)
+  local wants_stream = (not is_grpc) and on_stream ~= nil and EventStream.requested(request.headers)
 
   local start_time = vim.uv.hrtime()
   job_counter = job_counter + 1
@@ -336,21 +504,47 @@ function M.execute(request, on_complete, on_stream)
       return
     end
 
-    if record.version ~= M.PROTOCOL_VERSION then
+    -- Narrow legacy backward-compatibility check: an older v1-only nuntio binary
+    -- responds to a v2 gRPC request with a v1 `end` error (`unsupported_protocol_version`).
+    if expected_version == M.GRPC_PROTOCOL_VERSION
+      and record.version == M.PROTOCOL_VERSION
+      and record.type == "end"
+      and record.state == "error"
+      and record.code == "unsupported_protocol_version"
+    then
+      protocol_error = M.UPGRADE_BINARY_FOR_GRPC_ERR
+      if job then pcall(function() job:kill("sigterm") end) end
+      return
+    end
+
+    if record.version ~= expected_version then
       protocol_error = string.format(
         "Unsupported native transport protocol version '%s' (expected %d)",
         tostring(record.version),
-        M.PROTOCOL_VERSION
+        expected_version
+      )
+      if job then pcall(function() job:kill("sigterm") end) end
+      return
+    end
+
+    if expected_version == M.GRPC_PROTOCOL_VERSION and record.protocol ~= "grpc" then
+      protocol_error = string.format(
+        "Unexpected native transport protocol '%s' in v2 record (expected 'grpc')",
+        tostring(record.protocol)
       )
       if job then pcall(function() job:kill("sigterm") end) end
       return
     end
 
     if record.type == "headers" then
-      response_head = build_head_from_record(record)
-      is_event_stream = wants_stream and EventStream.is_response(response_head.status, response_head.headers)
-      if is_event_stream then
-        emit_stream_update()
+      if is_grpc then
+        response_head = build_grpc_head_from_record(record)
+      else
+        response_head = build_head_from_record(record)
+        is_event_stream = wants_stream and EventStream.is_response(response_head.status, response_head.headers)
+        if is_event_stream then
+          emit_stream_update()
+        end
       end
     elseif record.type == "chunk" then
       local data = record.data or ""
@@ -452,6 +646,50 @@ function M.execute(request, on_complete, on_stream)
         local total_ms = (timing and tonumber(timing.total_ms)) or duration_ms
         local headers_ms = timing and tonumber(timing.headers_ms)
 
+        if is_grpc then
+          local grpc_status = end_record and tonumber(end_record.grpc_status)
+          local grpc_status_name = (end_record and type(end_record.grpc_status_name) == "string" and end_record.grpc_status_name ~= "" and end_record.grpc_status_name)
+            or (grpc_status ~= nil and Grpc.code_name(grpc_status))
+            or "UNKNOWN"
+          local grpc_message = Sensitive.sanitize_grpc_message(
+            end_record and end_record.grpc_message or "",
+            request.secret_values
+          )
+          local trailers = decode_v2_metadata(end_record and end_record.trailers)
+          local initial_metadata = response_head and response_head.initial_metadata or {}
+          local merged_headers = Grpc.build_effective_headers(initial_metadata, trailers)
+
+          local res = {
+            protocol = "grpc",
+            status = grpc_status or 2,
+            status_text = grpc_status_name,
+            grpc_status = grpc_status or 2,
+            grpc_status_name = grpc_status_name,
+            grpc_message = grpc_message,
+            http_status = response_head and response_head.http_status or nil,
+            http_version = response_head and response_head.http_version or nil,
+            initial_metadata = initial_metadata,
+            trailers = trailers,
+            headers = merged_headers,
+            cookies = {},
+            body = body,
+            duration_ms = total_ms,
+            secret_values = request.secret_values,
+            stats = {
+              http_code = response_head and response_head.http_status or nil,
+              grpc_status = grpc_status or 2,
+              http_version = response_head and response_head.http_version or nil,
+              size_download = total_bytes,
+              time_starttransfer = headers_ms and (headers_ms / 1000) or nil,
+              time_total = total_ms / 1000,
+            },
+            verbose = stderr_text,
+            temp_files = {},
+          }
+          res.raw_headers = Grpc.format_raw_headers(res, true)
+          return res
+        end
+
         local res = vim.tbl_extend("force", response_head, {
           body = body,
           duration_ms = total_ms,
@@ -485,6 +723,10 @@ function M.execute(request, on_complete, on_stream)
 
       if end_record then
         if end_record.state == "closed" and response_head then
+          if is_grpc and tonumber(end_record.grpc_status) == nil then
+            on_complete(nil, "Malformed v2 gRPC end record: missing 'grpc_status'")
+            return
+          end
           on_complete(finalize_response("closed"), nil)
           return
         elseif end_record.state == "cancelled" then
@@ -499,10 +741,13 @@ function M.execute(request, on_complete, on_stream)
             on_complete(finalize_response("error"), nil)
           else
             local err_msg = end_record.message
+            if (not err_msg or err_msg == "") and end_record.code == "feature_unavailable" then
+              err_msg = "This nuntio binary was built without gRPC support."
+            end
             if not err_msg or err_msg == "" then
               err_msg = stderr_text ~= "" and stderr_text or "Native transport error"
             end
-            on_complete(nil, err_msg)
+            on_complete(nil, Sensitive.redact_text(err_msg, request.secret_values))
           end
           return
         end
@@ -514,7 +759,7 @@ function M.execute(request, on_complete, on_stream)
       else
         local err_msg = stderr_text ~= "" and stderr_text
           or string.format("Native transport interrupted (exit code %d)", completed.code)
-        on_complete(nil, err_msg)
+        on_complete(nil, Sensitive.redact_text(err_msg, request.secret_values))
       end
     end)
   end)
