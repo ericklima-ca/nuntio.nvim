@@ -4,9 +4,13 @@ use bytes::Bytes;
 use tokio::sync::watch;
 
 use crate::curl::{CurlResponseStream, CurlTransport};
+use crate::grpc::GrpcTransport;
 use crate::native::{NativeResponseStream, NativeTransport};
+use crate::protocol::Protocol;
 use crate::resolver::ResolvedRequest;
-use crate::transport::{CompletionState, ResponseHead, ResponseTiming, TransportError};
+use crate::transport::{
+    CompletionState, ResponseHead, ResponseTiming, TransportError, TransportErrorKind,
+};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -153,13 +157,16 @@ impl ResponseStream {
 
 #[derive(Debug, Clone)]
 enum TransportBackend {
-    Native(NativeTransport),
+    Native {
+        http: NativeTransport,
+        grpc: GrpcTransport,
+    },
     Curl(CurlTransport),
 }
 
 /// Reusable request executor decoupled from CLI output and terminal rendering.
 /// Exposes response headers separately from body consumption so finite HTTP,
-/// SSE streams, the Neovim stdio bridge, and the TUI share one execution path.
+/// SSE streams, unary gRPC, the Neovim stdio bridge, and the TUI share one execution path.
 #[derive(Debug, Clone)]
 pub struct Executor {
     backend: TransportBackend,
@@ -168,13 +175,25 @@ pub struct Executor {
 impl Executor {
     pub fn new() -> Result<Self, TransportError> {
         Ok(Self {
-            backend: TransportBackend::Native(NativeTransport::new()?),
+            backend: TransportBackend::Native {
+                http: NativeTransport::new()?,
+                grpc: GrpcTransport::new(),
+            },
         })
     }
 
     pub fn with_transport(transport: NativeTransport) -> Self {
         Self {
-            backend: TransportBackend::Native(transport),
+            backend: TransportBackend::Native {
+                http: transport,
+                grpc: GrpcTransport::new(),
+            },
+        }
+    }
+
+    pub fn with_native_and_grpc(http: NativeTransport, grpc: GrpcTransport) -> Self {
+        Self {
+            backend: TransportBackend::Native { http, grpc },
         }
     }
 
@@ -190,15 +209,23 @@ impl Executor {
         options: ExecuteOptions,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<ResponseStream, TransportError> {
-        match &self.backend {
-            TransportBackend::Native(native) => native
+        match (&self.backend, request.protocol()) {
+            (TransportBackend::Native { http, .. }, Protocol::Http) => http
                 .send(request, options, cancel_rx)
                 .await
                 .map(|s| ResponseStream::Native(Box::new(s))),
-            TransportBackend::Curl(curl) => curl
+            (TransportBackend::Native { grpc, .. }, Protocol::Grpc) => grpc
+                .send(request, options, cancel_rx)
+                .await
+                .map(|s| ResponseStream::Unary(Box::new(s))),
+            (TransportBackend::Curl(curl), Protocol::Http) => curl
                 .send(request, options, cancel_rx)
                 .await
                 .map(|s| ResponseStream::Curl(Box::new(s))),
+            (TransportBackend::Curl(_), Protocol::Grpc) => Err(TransportError::new(
+                TransportErrorKind::UnsupportedFeature,
+                "gRPC requests are not supported with --transport curl; use native transport",
+            )),
         }
     }
 }
