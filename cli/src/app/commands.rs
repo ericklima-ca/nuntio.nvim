@@ -481,10 +481,7 @@ pub fn run_history_command(
 
             for rec in rows {
                 let short_id = &rec.id[..rec.id.len().min(8)];
-                let status_str = rec
-                    .status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "-".to_string());
+                let status_str = rec.display_status();
                 let dur = rec
                     .total_ms
                     .map(|m| format!("{m}ms"))
@@ -543,6 +540,7 @@ pub fn run_history_command(
             if let Some(name) = &rec.request_name {
                 write_line(out, &format!("Request:        {name}"))?;
             }
+            write_line(out, &format!("Protocol:       {}", rec.protocol.as_str()))?;
             write_line(
                 out,
                 &format!("Endpoint:       {} {}", rec.method, rec.sanitized_url),
@@ -553,16 +551,32 @@ pub fn run_history_command(
             if let Some(done) = &rec.completed_at {
                 write_line(out, &format!("Completed:      {done}"))?;
             }
-            write_line(
-                out,
-                &format!(
-                    "Status:         {} ({})",
-                    rec.status
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    rec.http_version.as_deref().unwrap_or("-")
-                ),
-            )?;
+            if rec.protocol == crate::protocol::Protocol::Grpc {
+                write_line(out, &format!("Status:         {}", rec.display_status()))?;
+                if rec.status.is_some() || rec.http_version.is_some() {
+                    write_line(
+                        out,
+                        &format!(
+                            "HTTP Transport: {} ({})",
+                            rec.status
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                            rec.http_version.as_deref().unwrap_or("-")
+                        ),
+                    )?;
+                }
+            } else {
+                write_line(
+                    out,
+                    &format!(
+                        "Status:         {} ({})",
+                        rec.status
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        rec.http_version.as_deref().unwrap_or("-")
+                    ),
+                )?;
+            }
             write_line(
                 out,
                 &format!("State:          {}", rec.completion_state.as_str()),

@@ -18,7 +18,7 @@ use nuntio::app::paths::AppPaths;
 use nuntio::app::projects::unregistered_workspace_id;
 use nuntio::app::tty_prompt::{pick_request_interactive_tty, prompt_missing_vars_tty};
 use nuntio::app::workspace::compute_request_fingerprint;
-use nuntio::assertions::{AssertionSummary, AssertionTarget, run_assertions};
+use nuntio::assertions::{AssertionSummary, AssertionTarget, run_assertions_with_scrubber};
 use nuntio::chain::{
     ChainRecord, ChainStore, SemanticRequestKey, extract_exported_variables,
     resolve_dependency_order,
@@ -38,9 +38,12 @@ use nuntio::load::{
     run_load_test,
 };
 use nuntio::output::{
-    ResponseSummary, apply_redirect, write_body_response, write_json_from_buffered,
-    write_jsonl_response_with_capture, write_jsonl_transport_pre_header_failure, write_list,
+    ResponseSummary, apply_redirect, write_body_response, write_cli_jsonl_response_with_capture,
+    write_json_from_buffered, write_jsonl_transport_pre_header_failure,
+    write_jsonl_v2_transport_pre_header_failure, write_list,
 };
+use nuntio::protocol::Protocol;
+use nuntio::redact::redact_metadata_value;
 use nuntio::resolver::{
     ResolveContext, collect_prompt_specs, merge_variables, resolve_request_plan,
 };
@@ -355,6 +358,24 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         )));
     }
 
+    if mode == TransportMode::Curl {
+        for &idx in prereq_indices
+            .iter()
+            .chain(std::iter::once(&target_block_index))
+        {
+            let blk = &doc.blocks[idx];
+            if blk.protocol == Protocol::Grpc {
+                return Err(NuntioError::UnsupportedFeature {
+                    path: file_path.clone(),
+                    line: blk.icon_line,
+                    feature: "--transport curl".to_string(),
+                    detail: "gRPC requests require the native transport (--transport curl is not supported for gRPC)"
+                        .to_string(),
+                });
+            }
+        }
+    }
+
     let (cancel_handle, cancel_rx) = CancelHandle::new();
     let signal_task = spawn_cancel_listener(cancel_handle);
 
@@ -434,6 +455,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         let prereq_timing = prereq_stream.timing();
 
         if !prereq_plan.assertions.is_empty() {
+            let prereq_scrubber = prereq_plan.request.secret_scrubber();
             let target = AssertionTarget {
                 status: prereq_head.status,
                 duration_ms: prereq_timing.total_ms,
@@ -441,7 +463,11 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                 trailers: &prereq_head.trailers,
                 body: &prereq_body,
             };
-            let summary = run_assertions(&prereq_plan.assertions, &target);
+            let summary = run_assertions_with_scrubber(
+                &prereq_plan.assertions,
+                &target,
+                Some(&prereq_scrubber),
+            );
             if !summary.all_passed() {
                 signal_task.abort();
                 report_assertion_failures(&summary, Some(&prereq_label));
@@ -575,6 +601,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             request_id,
             request_fingerprint: fingerprint,
             request_name: selected.name.clone(),
+            protocol: resolved.protocol(),
             method: resolved.method_label().to_string(),
             sanitized_url: resolved.redacted_target(),
             environment: env_profile.clone(),
@@ -604,6 +631,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                         id: exec_id,
                         completed_at: Utc::now().to_rfc3339(),
                         status: None,
+                        grpc_status: None,
                         http_version: None,
                         headers_ms: None,
                         total_ms: Some(total_ms),
@@ -622,21 +650,25 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                 );
             }
             if args.output == OutputFormat::Jsonl {
-                write_jsonl_transport_pre_header_failure(&mut stdout, &err, Some(total_ms))?;
+                if resolved.protocol() == Protocol::Grpc {
+                    write_jsonl_v2_transport_pre_header_failure(&mut stdout, &err, Some(total_ms))?;
+                } else {
+                    write_jsonl_transport_pre_header_failure(&mut stdout, &err, Some(total_ms))?;
+                }
             }
             return Err(err.into());
         }
     };
 
     let head = stream.head().clone();
+    let req_scrubber = resolved.secret_scrubber();
     let resp_headers_opt = if effective.store_headers.value {
         Some(
-            head.headers
-                .iter()
+            head.all_metadata()
                 .map(|h| {
                     (
                         h.name.clone(),
-                        String::from_utf8_lossy(&h.value).into_owned(),
+                        redact_metadata_value(&h.name, &h.canonical_text(), Some(&req_scrubber)),
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -649,7 +681,12 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             resolved
                 .headers
                 .iter()
-                .map(|h| (h.name.clone(), h.value.clone()))
+                .map(|h| {
+                    (
+                        h.name.clone(),
+                        redact_metadata_value(&h.name, &h.value, Some(&req_scrubber)),
+                    )
+                })
                 .collect::<Vec<_>>(),
         )
     } else {
@@ -672,7 +709,14 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             } else {
                 None
             };
-            match write_jsonl_response_with_capture(&mut stream, &mut stdout, capture_opt).await {
+            match write_cli_jsonl_response_with_capture(
+                &mut stream,
+                &mut stdout,
+                capture_opt,
+                Some(&req_scrubber),
+            )
+            .await
+            {
                 Ok(summary) => {
                     if !plan.assertions.is_empty() {
                         let target = AssertionTarget {
@@ -682,7 +726,11 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                             trailers: &head.trailers,
                             body: &captured,
                         };
-                        assertions_summary = Some(run_assertions(&plan.assertions, &target));
+                        assertions_summary = Some(run_assertions_with_scrubber(
+                            &plan.assertions,
+                            &target,
+                            Some(&req_scrubber),
+                        ));
                     }
                     if let Some(redir) = &plan.redirect {
                         apply_redirect(redir, &captured)?;
@@ -713,7 +761,11 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                             trailers: &head.trailers,
                             body: &raw_body,
                         };
-                        assertions_summary = Some(run_assertions(&plan.assertions, &target));
+                        assertions_summary = Some(run_assertions_with_scrubber(
+                            &plan.assertions,
+                            &target,
+                            Some(&req_scrubber),
+                        ));
                     }
 
                     if let Some(redir) = &plan.redirect {
@@ -785,6 +837,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                 id: exec_id,
                 completed_at: Utc::now().to_rfc3339(),
                 status: head.http_status(),
+                grpc_status: head.grpc_status().map(|c| c.as_u16()),
                 http_version: if head.http_version.is_empty() {
                     None
                 } else {
@@ -808,6 +861,22 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
     }
 
     let summary = summary_res?;
+
+    // For non-OK gRPC responses in `--output body` mode, emit human-readable status and
+    // sanitized message to stderr without contaminating machine-readable stdout.
+    if args.output == OutputFormat::Body
+        && head.protocol == Protocol::Grpc
+        && !head.status.is_success()
+    {
+        match head.grpc_message() {
+            Some(msg) if !msg.is_empty() => {
+                let _ = writeln!(io::stderr(), "{}: {msg}", head.status.display_name());
+            }
+            _ => {
+                let _ = writeln!(io::stderr(), "{}", head.status.display_name());
+            }
+        }
+    }
 
     if let Some(ref assert_sum) = assertions_summary
         && !assert_sum.all_passed()

@@ -291,6 +291,7 @@ impl Theme {
             "DELETE" => self.method_delete,
             "HEAD" => self.method_head,
             "OPTIONS" => self.method_options,
+            "GRPC" => self.accent,
             "LOAD" => self.streaming,
             _ => self.muted,
         }

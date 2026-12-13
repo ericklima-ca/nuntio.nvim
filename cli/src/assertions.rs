@@ -4,6 +4,10 @@ use serde_json::Value;
 
 use crate::jsonpath::extract_value;
 use crate::protocol::{GrpcCode, Protocol, ResponseStatus};
+use crate::redact::{
+    SecretScrubber, is_sensitive_name, is_sensitive_path, looks_like_credential,
+    redact_metadata_value,
+};
 use crate::transport::ResponseHeader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -454,21 +458,44 @@ fn resolve_actual(
     parsed_json: Option<&Value>,
 ) -> ActualValue {
     match &assertion.subject {
-        AssertionSubject::Status => ActualValue::Number(f64::from(target.status.numeric_code())),
+        AssertionSubject::Status => match target.status {
+            ResponseStatus::Http(code) => ActualValue::Number(f64::from(code)),
+            ResponseStatus::Grpc(code) => match (&assertion.op, &assertion.expected) {
+                (AssertionOp::Eq | AssertionOp::Ne, Some(AssertionLiteral::String(_)))
+                | (AssertionOp::Contains | AssertionOp::NotContains | AssertionOp::Matches, _) => {
+                    ActualValue::Text(code.canonical_name().to_string())
+                }
+                _ => ActualValue::Number(f64::from(code.as_u16())),
+            },
+        },
         AssertionSubject::Duration => ActualValue::Number(target.duration_ms as f64),
-        AssertionSubject::Header(name) => {
-            let values: Vec<String> = target
-                .headers
-                .iter()
-                .filter(|h| h.name.eq_ignore_ascii_case(name))
-                .map(|h| String::from_utf8_lossy(&h.value).into_owned())
-                .collect();
-            if values.is_empty() {
-                ActualValue::Missing
-            } else {
-                ActualValue::Text(values.join(", "))
+        AssertionSubject::Header(name) => match target.status.protocol() {
+            Protocol::Http => {
+                let values: Vec<String> = target
+                    .headers
+                    .iter()
+                    .filter(|h| h.name.eq_ignore_ascii_case(name))
+                    .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+                    .collect();
+                if values.is_empty() {
+                    ActualValue::Missing
+                } else {
+                    ActualValue::Text(values.join(", "))
+                }
             }
-        }
+            Protocol::Grpc => {
+                // Initial metadata followed by trailers, case-insensitive last-value-wins,
+                // canonical base64 for binary `-bin` metadata.
+                target
+                    .trailers
+                    .iter()
+                    .rev()
+                    .chain(target.headers.iter().rev())
+                    .find(|h| h.name.eq_ignore_ascii_case(name))
+                    .map(|h| ActualValue::Text(h.canonical_text()))
+                    .unwrap_or(ActualValue::Missing)
+            }
+        },
         AssertionSubject::Body(None) => {
             ActualValue::Text(String::from_utf8_lossy(target.body).into_owned())
         }
@@ -482,53 +509,137 @@ fn resolve_actual(
     }
 }
 
-/// Evaluate a parsed assertion against an HTTP response.
+fn subject_is_sensitive(subject: &AssertionSubject) -> bool {
+    match subject {
+        AssertionSubject::Header(name) => is_sensitive_name(name),
+        AssertionSubject::Body(Some(path)) => is_sensitive_path(path),
+        _ => false,
+    }
+}
+
+fn sanitize_assertion_value(
+    value: Option<String>,
+    subject: &AssertionSubject,
+    scrubber: Option<&SecretScrubber>,
+) -> Option<String> {
+    let raw = value?;
+    if raw == "<missing>" {
+        return Some(raw);
+    }
+    if subject_is_sensitive(subject) {
+        return Some("<redacted>".to_string());
+    }
+    let unquoted = raw.trim_matches('"');
+    if let AssertionSubject::Header(name) = subject {
+        let redacted = redact_metadata_value(name, unquoted, scrubber);
+        if redacted == "<redacted>" {
+            return Some("<redacted>".to_string());
+        }
+    }
+    if looks_like_credential(unquoted) {
+        return Some("<redacted>".to_string());
+    }
+    match scrubber {
+        Some(s) if s.contains_secret(&raw) => Some(s.scrub(&raw)),
+        Some(s) => Some(s.scrub(&raw)),
+        None => {
+            let scrubbed = SecretScrubber::new().scrub(&raw);
+            Some(scrubbed)
+        }
+    }
+}
+
+fn sanitize_assertion_expr(
+    raw_expr: &str,
+    subject: Option<&AssertionSubject>,
+    scrubber: Option<&SecretScrubber>,
+) -> String {
+    let mut expr = match scrubber {
+        Some(s) => s.scrub(raw_expr),
+        None => SecretScrubber::new().scrub(raw_expr),
+    };
+    if let Some(subj) = subject
+        && subject_is_sensitive(subj)
+        && let Ok(parsed) = parse_assertion(raw_expr)
+        && let Some(exp_raw) = parsed.expected_raw
+        && !exp_raw.is_empty()
+        && exp_raw != "<redacted>"
+    {
+        expr = expr.replace(&exp_raw, "<redacted>");
+    }
+    expr
+}
+
+/// Evaluate a parsed assertion against an HTTP or gRPC response.
 pub fn evaluate_one(
     assertion: &ParsedAssertion,
     target: &AssertionTarget<'_>,
     parsed_json: Option<&Value>,
 ) -> AssertionResult {
+    evaluate_one_with_scrubber(assertion, target, parsed_json, None)
+}
+
+fn evaluate_one_with_scrubber(
+    assertion: &ParsedAssertion,
+    target: &AssertionTarget<'_>,
+    parsed_json: Option<&Value>,
+    scrubber: Option<&SecretScrubber>,
+) -> AssertionResult {
     let actual = resolve_actual(assertion, target, parsed_json);
     let expected_disp = assertion.expected.as_ref().map(AssertionLiteral::display);
+    let safe_expr = sanitize_assertion_expr(&assertion.raw, Some(&assertion.subject), scrubber);
+
+    let finish = |ok: bool,
+                  actual_opt: Option<String>,
+                  expected_opt: Option<String>,
+                  msg: Option<String>| {
+        AssertionResult {
+            expr: safe_expr.clone(),
+            ok,
+            actual: sanitize_assertion_value(actual_opt, &assertion.subject, scrubber),
+            expected: sanitize_assertion_value(expected_opt, &assertion.subject, scrubber),
+            message: msg.map(|m| match scrubber {
+                Some(s) => s.scrub(&m),
+                None => SecretScrubber::new().scrub(&m),
+            }),
+        }
+    };
 
     if assertion.op == AssertionOp::Exists {
         let ok = !actual.is_missing();
-        return AssertionResult {
-            expr: assertion.raw.clone(),
+        return finish(
             ok,
-            actual: Some(actual.display()),
-            expected: None,
-            message: if ok {
+            Some(actual.display()),
+            None,
+            if ok {
                 None
             } else {
                 Some("value does not exist".to_string())
             },
-        };
+        );
     }
 
     if assertion.op == AssertionOp::NotExists {
         let ok = actual.is_missing();
-        return AssertionResult {
-            expr: assertion.raw.clone(),
+        return finish(
             ok,
-            actual: Some(actual.display()),
-            expected: None,
-            message: if ok {
+            Some(actual.display()),
+            None,
+            if ok {
                 None
             } else {
                 Some("value exists".to_string())
             },
-        };
+        );
     }
 
     if actual.is_missing() {
-        return AssertionResult {
-            expr: assertion.raw.clone(),
-            ok: false,
-            actual: Some(actual.display()),
-            expected: expected_disp,
-            message: Some("value does not exist".to_string()),
-        };
+        return finish(
+            false,
+            Some(actual.display()),
+            expected_disp,
+            Some("value does not exist".to_string()),
+        );
     }
 
     let expected = assertion.expected.as_ref().expect("binary op has expected");
@@ -587,31 +698,40 @@ pub fn evaluate_one(
         AssertionOp::Exists | AssertionOp::NotExists => unreachable!(),
     };
 
-    AssertionResult {
-        expr: assertion.raw.clone(),
-        ok,
-        actual: Some(actual.display()),
-        expected: expected_disp,
-        message,
-    }
+    finish(ok, Some(actual.display()), expected_disp, message)
 }
 
 /// Evaluate all assertion expressions against a response.
 pub fn run_assertions(exprs: &[String], target: &AssertionTarget<'_>) -> AssertionSummary {
+    run_assertions_with_scrubber(exprs, target, None)
+}
+
+/// Evaluate all assertion expressions against a response, scrubbing any known sensitive
+/// values from assertion diagnostics (`expr`, `actual`, `expected`, `message`).
+pub fn run_assertions_with_scrubber(
+    exprs: &[String],
+    target: &AssertionTarget<'_>,
+    scrubber: Option<&SecretScrubber>,
+) -> AssertionSummary {
     let parsed_json: Option<Value> = std::str::from_utf8(target.body)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok());
 
     let mut summary = AssertionSummary::default();
     for raw in exprs {
-        let result = match parse_assertion(raw) {
-            Ok(parsed) => evaluate_one(&parsed, target, parsed_json.as_ref()),
+        let result = match parse_assertion_for_protocol(raw, target.status.protocol()) {
+            Ok(parsed) => {
+                evaluate_one_with_scrubber(&parsed, target, parsed_json.as_ref(), scrubber)
+            }
             Err(err) => AssertionResult {
-                expr: raw.trim().to_string(),
+                expr: sanitize_assertion_expr(raw.trim(), None, scrubber),
                 ok: false,
                 actual: None,
                 expected: None,
-                message: Some(format!("syntax error: {err}")),
+                message: Some(format!(
+                    "syntax error: {}",
+                    scrubber.map_or_else(|| err.clone(), |s| s.scrub(&err))
+                )),
             },
         };
         summary.total += 1;
@@ -672,5 +792,91 @@ mod tests {
         );
         assert_eq!(failing.failed, 2);
         assert_eq!(failing.passed, 0);
+    }
+
+    #[test]
+    fn evaluates_grpc_status_metadata_trailers_binary_empty_body_and_redacts_secrets() {
+        let headers = vec![
+            ResponseHeader::text("x-stage", b"initial"),
+            ResponseHeader::text("x-dup", b"first"),
+            ResponseHeader::text("x-dup", b"second"),
+            ResponseHeader::binary("x-bin-bin", b"\x01\x02\x03"),
+            ResponseHeader::text("authorization", b"Bearer sentinel-header-val-1"),
+        ];
+        let trailers = vec![ResponseHeader::text("x-stage", b"trailer")];
+        let body = br#"{"user":{"name":"Ada"},"secret_token":"sentinel-body-val-2"}"#;
+
+        let target = AssertionTarget {
+            status: ResponseStatus::Grpc(GrpcCode::Ok),
+            duration_ms: 45,
+            headers: &headers,
+            trailers: &trailers,
+            body,
+        };
+        let scrubber =
+            SecretScrubber::from_secrets(["sentinel-header-val-1", "sentinel-body-val-2"]);
+
+        let passing = run_assertions_with_scrubber(
+            &[
+                "status == OK".into(),
+                "status != NOT_FOUND".into(),
+                "status == 0".into(),
+                "status >= 0".into(),
+                "status < 5".into(),
+                "header x-stage == trailer".into(),
+                "header x-dup == second".into(),
+                "header x-bin-bin == AQID".into(),
+                "body $.user.name == \"Ada\"".into(),
+                "duration < 500".into(),
+            ],
+            &target,
+            Some(&scrubber),
+        );
+        assert_eq!(passing.failed, 0, "{:?}", passing.results);
+
+        // Symbolic ordering must fail cleanly
+        let bad_ord = run_assertions(&["status >= OK".into()], &target);
+        assert_eq!(bad_ord.failed, 1);
+
+        // Non-OK empty body semantics
+        let non_ok = AssertionTarget {
+            status: ResponseStatus::Grpc(GrpcCode::NotFound),
+            duration_ms: 10,
+            headers: &[],
+            trailers: &trailers,
+            body: b"",
+        };
+        let non_ok_sum = run_assertions(
+            &[
+                "status == NOT_FOUND".into(),
+                "status == 5".into(),
+                "status >= 5".into(),
+                "body $.user.name !exists".into(),
+            ],
+            &non_ok,
+        );
+        assert_eq!(non_ok_sum.failed, 0, "{:?}", non_ok_sum.results);
+        let missing_body_assert = run_assertions(&["body $.user.name exists".into()], &non_ok);
+        assert_eq!(missing_body_assert.failed, 1);
+
+        // Failing assertions against sensitive header & body path must NOT leak sentinels!
+        let sensitive_fail = run_assertions_with_scrubber(
+            &[
+                "header authorization == \"Bearer sentinel-expected-3\"".into(),
+                "body $.secret_token == \"sentinel-expected-4\"".into(),
+            ],
+            &target,
+            Some(&scrubber),
+        );
+        assert_eq!(sensitive_fail.failed, 2);
+        let json = serde_json::to_string(&sensitive_fail).unwrap();
+        for leaked in [
+            "sentinel-header-val-1",
+            "sentinel-body-val-2",
+            "sentinel-expected-3",
+            "sentinel-expected-4",
+        ] {
+            assert!(!json.contains(leaked), "assertion leaked {leaked}: {json}");
+        }
     }
 }

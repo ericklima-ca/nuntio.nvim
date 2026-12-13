@@ -16,7 +16,7 @@ use crate::app::history::{
 };
 use crate::app::overrides::{RequestOverride, apply_overrides_to_block};
 use crate::app::workspace::{WorkspaceDocument, WorkspaceRequest};
-use crate::assertions::{AssertionSummary, AssertionTarget, run_assertions};
+use crate::assertions::{AssertionSummary, AssertionTarget, run_assertions_with_scrubber};
 use crate::chain::{
     ChainRecord, ChainStore, ExportedVar, SemanticRequestKey, extract_exported_variables,
 };
@@ -425,6 +425,7 @@ impl ExecutionService {
                     request_id: prepared.snapshot.request_id.clone(),
                     request_fingerprint: prepared.snapshot.request_fingerprint.clone(),
                     request_name: prepared.snapshot.request_name.clone(),
+                    protocol: prepared.resolved.protocol(),
                     method: prepared.snapshot.method.clone(),
                     sanitized_url: prepared.snapshot.sanitized_url.clone(),
                     environment: prepared.snapshot.environment.clone(),
@@ -469,6 +470,7 @@ impl ExecutionService {
                             id: exec_id.clone(),
                             completed_at: Utc::now().to_rfc3339(),
                             status: None,
+                            grpc_status: None,
                             http_version: None,
                             headers_ms: None,
                             total_ms: Some(total_ms),
@@ -637,6 +639,7 @@ impl ExecutionService {
 
             if completion == ExecutionCompletion::Closed && !head.is_sse {
                 if !prepared.assertions.is_empty() {
+                    let scrubber = prepared.resolved.secret_scrubber();
                     let target = AssertionTarget {
                         status: head.status,
                         duration_ms: timing.total_ms,
@@ -644,7 +647,11 @@ impl ExecutionService {
                         trailers: &head.trailers,
                         body: &full_body,
                     };
-                    assertions_summary = Some(run_assertions(&prepared.assertions, &target));
+                    assertions_summary = Some(run_assertions_with_scrubber(
+                        &prepared.assertions,
+                        &target,
+                        Some(&scrubber),
+                    ));
                 }
 
                 let record = ChainRecord::from_completed_with_trailers(
@@ -716,10 +723,12 @@ impl ExecutionService {
                     None
                 };
 
+                let scrubber = prepared.resolved.secret_scrubber();
                 let finish = ExecutionFinishInput {
                     id: exec_id.clone(),
                     completed_at: Utc::now().to_rfc3339(),
                     status: head.http_status(),
+                    grpc_status: head.grpc_status().map(|c| c.as_u16()),
                     http_version: if head.http_version.is_empty() {
                         None
                     } else {
@@ -738,7 +747,16 @@ impl ExecutionService {
                                 .resolved
                                 .headers
                                 .iter()
-                                .map(|h| (h.name.clone(), h.value.clone()))
+                                .map(|h| {
+                                    (
+                                        h.name.clone(),
+                                        crate::redact::redact_metadata_value(
+                                            &h.name,
+                                            &h.value,
+                                            Some(&scrubber),
+                                        ),
+                                    )
+                                })
                                 .collect(),
                         )
                     } else {
@@ -746,12 +764,15 @@ impl ExecutionService {
                     },
                     response_headers: if prepared.store_headers {
                         Some(
-                            head.headers
-                                .iter()
+                            head.all_metadata()
                                 .map(|h| {
                                     (
                                         h.name.clone(),
-                                        String::from_utf8_lossy(&h.value).into_owned(),
+                                        crate::redact::redact_metadata_value(
+                                            &h.name,
+                                            &h.canonical_text(),
+                                            Some(&scrubber),
+                                        ),
                                     )
                                 })
                                 .collect(),

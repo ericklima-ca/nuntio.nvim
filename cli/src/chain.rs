@@ -9,7 +9,7 @@ use crate::document::{ParsedDocument, RequestBlock};
 use crate::error::NuntioError;
 use crate::index::{NameResolution, RequestIndex};
 use crate::jsonpath::extract_value;
-use crate::protocol::ResponseStatus;
+use crate::protocol::{Protocol, ResponseStatus};
 use crate::redact::is_sensitive_name;
 use crate::resolver::merge_variables;
 use crate::transport::ResponseHeader;
@@ -331,19 +331,38 @@ pub fn resolve_chain_expression(
 
     if target.starts_with("headers") {
         let hname = strip_header_selector(target);
-        let values: Vec<String> = record
-            .response_headers
-            .iter()
-            .filter(|h| h.name.eq_ignore_ascii_case(&hname))
-            .map(|h| String::from_utf8_lossy(&h.value).into_owned())
-            .collect();
-        if values.is_empty() {
-            return Err(ChainResolveError::MissingField {
-                expression: trimmed.to_string(),
-                detail: format!("response header '{hname}' not found on '{req_name}'"),
-            });
+        match record.status.protocol() {
+            Protocol::Http => {
+                let values: Vec<String> = record
+                    .response_headers
+                    .iter()
+                    .filter(|h| h.name.eq_ignore_ascii_case(&hname))
+                    .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+                    .collect();
+                if values.is_empty() {
+                    return Err(ChainResolveError::MissingField {
+                        expression: trimmed.to_string(),
+                        detail: format!("response header '{hname}' not found on '{req_name}'"),
+                    });
+                }
+                return Ok(values.join(", "));
+            }
+            Protocol::Grpc => {
+                if let Some(found) = record
+                    .response_trailers
+                    .iter()
+                    .rev()
+                    .chain(record.response_headers.iter().rev())
+                    .find(|h| h.name.eq_ignore_ascii_case(&hname))
+                {
+                    return Ok(found.canonical_text());
+                }
+                return Err(ChainResolveError::MissingField {
+                    expression: trimmed.to_string(),
+                    detail: format!("response metadata '{hname}' not found on '{req_name}'"),
+                });
+            }
         }
-        return Ok(values.join(", "));
     }
 
     if let Some(cookie_rest) = target.strip_prefix("cookies.") {
@@ -472,14 +491,29 @@ pub fn extract_exported_variables(
                 });
             }
         } else {
-            let vals: Vec<String> = record
-                .response_headers
-                .iter()
-                .filter(|h| h.name.eq_ignore_ascii_case(&spec.path))
-                .map(|h| String::from_utf8_lossy(&h.value).into_owned())
-                .collect();
-            if !vals.is_empty() {
-                let val = vals.join(", ");
+            let val_opt = match record.status.protocol() {
+                Protocol::Http => {
+                    let vals: Vec<String> = record
+                        .response_headers
+                        .iter()
+                        .filter(|h| h.name.eq_ignore_ascii_case(&spec.path))
+                        .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+                        .collect();
+                    if vals.is_empty() {
+                        None
+                    } else {
+                        Some(vals.join(", "))
+                    }
+                }
+                Protocol::Grpc => record
+                    .response_trailers
+                    .iter()
+                    .rev()
+                    .chain(record.response_headers.iter().rev())
+                    .find(|h| h.name.eq_ignore_ascii_case(&spec.path))
+                    .map(ResponseHeader::canonical_text),
+            };
+            if let Some(val) = val_opt {
                 let sensitive = is_sensitive_name(&spec.var_name) || is_sensitive_name(&spec.path);
                 extracted.push(ExportedVar {
                     name: spec.var_name,

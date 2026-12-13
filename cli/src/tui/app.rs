@@ -4616,6 +4616,13 @@ impl TuiApp {
             self.set_status("Select a request before executing", true);
             return Vec::new();
         };
+        if req.block.protocol == crate::protocol::Protocol::Grpc {
+            self.set_status(
+                "gRPC is currently available through nuntio run and the Neovim native transport.",
+                true,
+            );
+            return Vec::new();
+        }
         if is_load_block(&req.block) {
             self.open_confirm_load_test();
             return Vec::new();
@@ -4644,6 +4651,16 @@ impl TuiApp {
             &self.chain_store,
         ) {
             Ok(prereqs) if !prereqs.is_empty() => {
+                if prereqs
+                    .iter()
+                    .any(|&idx| doc.parsed.blocks[idx].protocol == crate::protocol::Protocol::Grpc)
+                {
+                    self.set_status(
+                        "gRPC is currently available through nuntio run and the Neovim native transport.",
+                        true,
+                    );
+                    return Vec::new();
+                }
                 // Principle 3.7: NEVER execute dependencies silently in TUI!
                 let prereq_labels: Vec<String> = prereqs
                     .iter()

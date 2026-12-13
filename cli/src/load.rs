@@ -774,6 +774,25 @@ pub fn prepare_load_test(
             ));
         }
 
+        // Preflight check: reject any scenario step targeting a GRPC request before starting load execution.
+        for sc in &scenarios {
+            for &step_idx in &sc.step_block_indices {
+                if let Some(step_block) = document.blocks.get(step_idx)
+                    && step_block.protocol == crate::protocol::Protocol::Grpc
+                {
+                    return Err(NuntioError::UnsupportedFeature {
+                        path: source_path.to_path_buf(),
+                        line: step_block.icon_line,
+                        feature: "nuntio load".to_string(),
+                        detail: format!(
+                            "gRPC load testing is not supported yet (scenario '{}' references GRPC request at line {})",
+                            sc.name, step_block.icon_line
+                        ),
+                    });
+                }
+            }
+        }
+
         let total_weight: usize = scenarios.iter().map(|s| s.weight).sum();
         let title = target_block
             .name
@@ -786,6 +805,14 @@ pub fn prepare_load_test(
             total_weight: total_weight.max(1),
         }
     } else {
+        if target_block.protocol == crate::protocol::Protocol::Grpc {
+            return Err(NuntioError::UnsupportedFeature {
+                path: source_path.to_path_buf(),
+                line: target_block.icon_line,
+                feature: "nuntio load".to_string(),
+                detail: "gRPC load testing is not supported yet.".to_string(),
+            });
+        }
         let idx = target_block_index.ok_or_else(|| {
             NuntioError::InvalidArgument("missing target request block index".to_string())
         })?;

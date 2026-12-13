@@ -294,14 +294,21 @@ pub fn render_history_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             } else {
                 theme.background
             };
-            let status_str = rec
-                .status
-                .map(|s| format!("{s:<3}"))
-                .unwrap_or_else(|| "---".into());
-            let status_color = rec
-                .status
-                .map(|s| theme.status_color(s))
-                .unwrap_or(theme.error);
+            let (status_str, status_color) = match rec.protocol {
+                crate::protocol::Protocol::Grpc => match rec.grpc_status {
+                    Some(0) => ("OK ".to_string(), theme.success),
+                    Some(c) => (format!("g{c:<2}"), theme.error),
+                    None => ("---".to_string(), theme.error),
+                },
+                crate::protocol::Protocol::Http => (
+                    rec.status
+                        .map(|s| format!("{s:<3}"))
+                        .unwrap_or_else(|| "---".into()),
+                    rec.status
+                        .map(|s| theme.status_color(s))
+                        .unwrap_or(theme.error),
+                ),
+            };
             let dur = rec
                 .total_ms
                 .map(|m| format!("{m:>5}ms"))
