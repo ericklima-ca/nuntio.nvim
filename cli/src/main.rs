@@ -85,6 +85,8 @@ async fn main() -> ExitCode {
         Command::Load(args) => run_load_command(args).await,
         // Machine stdio transport boundary must NEVER initialize app services or write history.
         Command::Transport(_args) => run_transport_stdio().await,
+        // Fast compile-time capability discovery without config, history, or network access.
+        Command::Capabilities(args) => run_capabilities(args.json),
         Command::Project(cmd) => {
             let mut stdout = io::stdout();
             AppContext::load_default().and_then(|ctx| run_project_command(&ctx, cmd, &mut stdout))
@@ -151,6 +153,37 @@ fn read_request_file(path: &Path) -> Result<(String, PathBuf, PathBuf), NuntioEr
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     Ok((content, parent_dir, canonical))
+}
+
+fn run_capabilities(as_json: bool) -> Result<(), NuntioError> {
+    let caps = nuntio::capabilities::current_capabilities();
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if as_json {
+        let serialized =
+            serde_json::to_string(&caps).map_err(|e| NuntioError::Output(e.to_string()))?;
+        writeln!(handle, "{serialized}").map_err(|e| NuntioError::Output(e.to_string()))?;
+    } else {
+        writeln!(handle, "protocols: {}", caps.protocols.join(", "))
+            .map_err(|e| NuntioError::Output(e.to_string()))?;
+        let versions: Vec<String> = caps
+            .stdio_versions
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        writeln!(handle, "stdio_versions: {}", versions.join(", "))
+            .map_err(|e| NuntioError::Output(e.to_string()))?;
+        writeln!(
+            handle,
+            "grpc: unary={} reflection={} streaming={}",
+            caps.features.grpc.unary, caps.features.grpc.reflection, caps.features.grpc.streaming
+        )
+        .map_err(|e| NuntioError::Output(e.to_string()))?;
+    }
+    handle
+        .flush()
+        .map_err(|e| NuntioError::Output(e.to_string()))?;
+    Ok(())
 }
 
 fn run_list(file: &Path) -> Result<(), NuntioError> {

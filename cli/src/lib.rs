@@ -1,5 +1,6 @@
 pub mod app;
 pub mod assertions;
+pub mod capabilities;
 pub mod chain;
 pub mod cli;
 pub mod cookies;
