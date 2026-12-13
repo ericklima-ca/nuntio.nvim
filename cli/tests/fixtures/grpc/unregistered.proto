@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package nuntio.test.hidden;
+
+message HiddenPayload {
+  string secret_note = 1;
+}

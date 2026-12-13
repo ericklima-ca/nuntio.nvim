@@ -10,6 +10,11 @@ repository = "https://github.com/ericklima-ca/nuntio.nvim"
 name = "nuntio"
 path = "src/main.rs"
 
+[[example]]
+name = "grpc_test_server"
+path = "examples/grpc_test_server.rs"
+required-features = ["grpc"]
+
 [features]
 default = ["grpc"]
 grpc = [

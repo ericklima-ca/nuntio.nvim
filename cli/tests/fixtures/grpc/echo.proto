@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package nuntio.test.v1;
+
+import "common.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service EchoService {
+  rpc SayHello (HelloRequest) returns (HelloReply);
+  rpc Echo (EchoRequest) returns (EchoReply);
+  rpc EmptyCall (google.protobuf.Empty) returns (google.protobuf.Empty);
+  rpc Fail (FailRequest) returns (FailReply);
+  rpc Slow (SlowRequest) returns (SlowReply);
+  rpc ServerStream (HelloRequest) returns (stream HelloReply);
+  rpc ClientStream (stream HelloRequest) returns (HelloReply);
+  rpc BidiStream (stream HelloRequest) returns (stream HelloReply);
+}
+
+message HelloRequest {
+  string name = 1;
+}
+
+message HelloReply {
+  string message = 1;
+  string request_id = 2;
+}
+
+message EchoRequest {
+  string text = 1;
+  int64 big_signed = 2;
+  uint64 big_unsigned = 3;
+  nuntio.test.common.StatusLevel level = 4;
+  bytes raw_bytes = 5;
+  nuntio.test.common.NestedDetail detail = 6;
+  repeated string tags = 7;
+  map<string, int32> scores = 8;
+  oneof choice {
+    string choice_text = 9;
+    int32 choice_number = 10;
+  }
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Duration ttl = 12;
+  google.protobuf.Any payload = 13;
+}
+
+message MetadataEntry {
+  string key = 1;
+  string value = 2;
+}
+
+message EchoReply {
+  string text = 1;
+  int64 big_signed = 2;
+  uint64 big_unsigned = 3;
+  nuntio.test.common.StatusLevel level = 4;
+  bytes raw_bytes = 5;
+  nuntio.test.common.NestedDetail detail = 6;
+  repeated string tags = 7;
+  map<string, int32> scores = 8;
+  oneof choice {
+    string choice_text = 9;
+    int32 choice_number = 10;
+  }
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Duration ttl = 12;
+  google.protobuf.Any payload = 13;
+  repeated MetadataEntry echoed_metadata = 14;
+  string auth_subject = 15;
+}
+
+message FailRequest {
+  uint32 code = 1;
+  string message = 2;
+  string trailer_key = 3;
+  string trailer_value = 4;
+}
+
+message FailReply {
+  string ok = 1;
+}
+
+message SlowRequest {
+  uint32 delay_ms = 1;
+  string label = 2;
+}
+
+message SlowReply {
+  string label = 1;
+  uint32 waited_ms = 2;
+}

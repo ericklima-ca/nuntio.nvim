@@ -1108,3 +1108,171 @@ describe("gRPC response presentation, chaining, and health checks", function()
     vim.fn.delete(tmp_dir, "rf")
   end)
 end)
+
+describe("gRPC Neovim native end-to-end integration", function()
+  local native_bin = vim.env.NUNTIO_NATIVE_BIN
+  local grpc_server_bin = vim.env.NUNTIO_GRPC_TEST_SERVER
+  if not native_bin or native_bin == "" or vim.fn.executable(native_bin) ~= 1 then
+    return
+  end
+  if not grpc_server_bin or grpc_server_bin == "" or vim.fn.executable(grpc_server_bin) ~= 1 then
+    return
+  end
+
+  local server_port = nil
+  local stdout_buf = ""
+  local srv_job = vim.system({ grpc_server_bin }, {
+    text = true,
+    stdout = function(_, chunk)
+      if not chunk then return end
+      stdout_buf = stdout_buf .. chunk
+      local p = stdout_buf:match("GRPC_TEST_SERVER_PORT=(%d+)")
+      if p then
+        server_port = tonumber(p)
+      end
+    end,
+  })
+  local ready = vim.wait(5000, function() return server_port ~= nil end, 10)
+  if not ready then
+    pcall(function() srv_job:kill("sigterm") end)
+    error("grpc_test_server failed to report readiness port")
+  end
+
+  local grpc_host = "127.0.0.1:" .. tostring(server_port)
+
+  local function with_live_native(fn)
+    Config.setup({ transport = "native", native_path = native_bin, auto_run_dependencies = true })
+    local orig_curl = Curl.execute
+    local curl_calls = 0
+    Curl.execute = function() curl_calls = curl_calls + 1; return 0 end
+    local ok, err = pcall(fn, function() return curl_calls end)
+    Curl.execute = orig_curl
+    Config.setup({})
+    if not ok then error(err, 0) end
+  end
+
+  it("executes unary gRPC, metadata/trailers, assertions, non-OK, chaining, streaming rejection, and cancellation live", function()
+    with_live_native(function(get_curl_calls)
+      Store.clear_history()
+      local buf = new_http_buf({
+        "@grpc_host = " .. grpc_host,
+        "",
+        "### 1. SayHello",
+        "# @name hello",
+        "# @assert status == OK",
+        "# @assert status == 0",
+        "# @assert header x-shared-meta == from-trailer",
+        "# @assert header x-trace-bin == AQID",
+        '# @assert body $.message == "Hello, Neovim!"',
+        "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/SayHello",
+        "x-request-id: nvim-e2e-1",
+        "",
+        '{"name":"Neovim"}',
+        "",
+        "### 2. Chained Echo",
+        "# @name chained_echo",
+        "# @assert status == OK",
+        '# @assert body $.text == "Hello, Neovim!"',
+        "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/Echo",
+        "x-from-prev: {{hello.response.headers.x-shared-meta}}",
+        "x-bin-bin: aGVsbG8=",
+        "",
+        '{"text":"{{hello.response.body.$.message}}","level":"ACTIVE"}',
+        "",
+        "### 3. Expected NOT_FOUND",
+        "# @name not_found",
+        "# @assert status == NOT_FOUND",
+        "# @assert status == 5",
+        "# @assert body $.message !exists",
+        "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/Fail",
+        "",
+        '{"code":5,"message":"record 99 missing"}',
+        "",
+        "### 4. Streaming rejected",
+        "# @name stream_rpc",
+        "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/ServerStream",
+        "",
+        "{}",
+        "",
+        "### 5. Slow call for cancellation",
+        "# @name slow_rpc",
+        "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/Slow",
+        "",
+        '{"delayMs":5000,"label":"cancel-me"}',
+      })
+      local blocks, doc_vars = Document.parse_document(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+
+      -- Chained Echo automatically runs SayHello first
+      local done1, ok1, resp1
+      Runner.run_block(blocks[2], doc_vars, buf, vim.uv.cwd(), nil, function(ok, resp)
+        done1, ok1, resp1 = true, ok, resp
+      end, blocks)
+      assert_true(vim.wait(5000, function() return done1 end, 20), "chained gRPC completed")
+      assert_eq(ok1, true)
+      assert_not_nil(resp1)
+      assert_eq(resp1.protocol, "grpc")
+      assert_eq(resp1.grpc_status, 0)
+      assert_eq(resp1.grpc_status_name, "OK")
+      assert_eq(resp1.json.text, "Hello, Neovim!")
+      assert_eq(resp1.json.level, "ACTIVE")
+      assert_eq(resp1.assertions.failed, 0)
+      assert_eq(resp1.assertions.passed, 2)
+
+      -- Completed non-OK NOT_FOUND response
+      local done2, ok2, resp2
+      Runner.run_block(blocks[3], doc_vars, buf, vim.uv.cwd(), nil, function(ok, resp)
+        done2, ok2, resp2 = true, ok, resp
+      end, blocks)
+      assert_true(vim.wait(5000, function() return done2 end, 20), "non-OK gRPC completed")
+      assert_eq(ok2, true)
+      assert_not_nil(resp2)
+      assert_eq(resp2.grpc_status, 5)
+      assert_eq(resp2.grpc_status_name, "NOT_FOUND")
+      assert_eq(resp2.body, "")
+      assert_eq(resp2.assertions.failed, 0)
+      assert_eq(resp2.assertions.passed, 3)
+
+      -- Streaming method rejected cleanly
+      local notifications = {}
+      local orig_notify = vim.notify
+      vim.notify = function(m) notifications[#notifications + 1] = tostring(m) end
+      local done3, ok3, resp3
+      Runner.run_block(blocks[4], doc_vars, buf, vim.uv.cwd(), nil, function(ok, resp)
+        done3, ok3, resp3 = true, ok, resp
+      end, blocks)
+      assert_true(vim.wait(5000, function() return done3 end, 20), "streaming rejection completed")
+      vim.notify = orig_notify
+      assert_eq(ok3, false)
+      assert_nil(resp3)
+      local combined_notif = table.concat(notifications, "\n")
+      assert_true(
+        combined_notif:find("Streaming gRPC methods are not supported yet.", 1, true) ~= nil,
+        combined_notif
+      )
+
+      -- Cancel an in-flight Slow gRPC call
+      local done4, ok4, resp4
+      Runner.run_block(blocks[5], doc_vars, buf, vim.uv.cwd(), nil, function(ok, resp)
+        done4, ok4, resp4 = true, ok, resp
+      end, blocks)
+      assert_true(vim.wait(2000, function() return next(Native.active_jobs) ~= nil end, 10), "slow job started")
+      Nuntio.cancel()
+      assert_true(vim.wait(5000, function() return done4 end, 20), "slow job cancelled")
+      assert_eq(ok4, false)
+      assert_nil(resp4)
+
+      -- Live capability discovery on the real native binary
+      local caps = Native.probe_capabilities(native_bin)
+      assert_true(caps.supported)
+      assert_eq(caps.data.features.grpc.unary, true)
+      assert_eq(caps.data.features.grpc.reflection, true)
+      assert_eq(caps.data.features.grpc.streaming, false)
+
+      assert_eq(get_curl_calls(), 0, "curl must never run for gRPC")
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end)
+  end)
+
+  pcall(function() srv_job:kill("sigterm") end)
+  pcall(function() srv_job:wait(2000) end)
+end)

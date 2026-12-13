@@ -63,11 +63,24 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked -- -D warnings
 
+      - name: Run Clippy (HTTP-only / no default features)
+        run: cargo clippy --manifest-path cli/Cargo.toml --no-default-features --locked -- -D warnings
+
       - name: Run Rust Tests
         run: cargo test --manifest-path cli/Cargo.toml --locked
 
+      - name: Run HTTP-only Feature-Disabled Validation
+        run: |
+          cargo build --manifest-path cli/Cargo.toml --no-default-features --locked
+          cargo test --manifest-path cli/Cargo.toml --no-default-features --lib --locked
+          cargo test --manifest-path cli/Cargo.toml --no-default-features --test grpc_tests --locked
+
       - name: Build Release Binary
         run: cargo build --manifest-path cli/Cargo.toml --release --locked
+
+      - name: Build gRPC Test Server Example (Linux)
+        if: runner.os == 'Linux'
+        run: cargo build --manifest-path cli/Cargo.toml --example grpc_test_server --locked
 
       - name: Setup Neovim for Native Backend Integration (Linux)
         if: runner.os == 'Linux'
@@ -80,4 +93,5 @@ jobs:
         if: runner.os == 'Linux'
         env:
           NUNTIO_NATIVE_BIN: ${{ github.workspace }}/cli/target/release/nuntio
+          NUNTIO_GRPC_TEST_SERVER: ${{ github.workspace }}/cli/target/debug/examples/grpc_test_server
         run: nvim --clean -u NONE -l tests/run_tests.lua

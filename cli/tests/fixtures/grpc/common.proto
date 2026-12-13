@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package nuntio.test.common;
+
+enum StatusLevel {
+  STATUS_LEVEL_UNSPECIFIED = 0;
+  ACTIVE = 1;
+  ARCHIVED = 2;
+}
+
+message NestedDetail {
+  string label = 1;
+  int64 counter = 2;
+}
+
+message ExtraPayload {
+  string tag = 1;
+  int32 priority = 2;
+}
