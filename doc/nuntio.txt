@@ -23,6 +23,7 @@ CONTENTS                                                     *nuntio-contents*
   18. Interactive JSON Explorer ............................. |nuntio-json-explorer|
   19. Automatic Assertion Generation ........................ |nuntio-generate-tests|
   20. Standalone CLI & Native Transport ..................... |nuntio-native|
+  21. Unary gRPC Requests (Beta) ............................ |nuntio-grpc|
 
 ==============================================================================
 1. OVERVIEW                                                  *nuntio-overview*
@@ -727,9 +728,153 @@ resolution, assertions, chaining, SSE view, and history):
       native_path = "nuntio",   -- binary on $PATH or absolute path
     })
 <
-- Run `:checkhealth nuntio` to verify the active transport and binary path.
+- Run `:checkhealth nuntio` to verify the active transport, binary path, and
+  compile-time capabilities (`nuntio capabilities --json`).
 - Requests with `# @curl-*`, `# @cookie-jar`, `HTTP/3`, or simplified
   multipart fail before sending in `native` mode and identify the incompatible
   option; Nuntio never silently falls back between backends.
+
+==============================================================================
+21. UNARY gRPC REQUESTS (BETA)                                 *nuntio-grpc*
+
+Nuntio supports first-class unary gRPC requests directly in `.http` and
+`.rest` documents using server reflection (`grpc.reflection.v1`, falling back
+to `v1alpha` strictly on `UNIMPLEMENTED`) and canonical protobuf JSON bodies.
+
+REQUIREMENTS & CONFIGURATION                              *nuntio-grpc-config*
+
+Unary gRPC requests require `transport = "native"` and a `nuntio` binary built
+with the default `grpc` feature: >lua
+    require("nuntio").setup({
+      transport = "native",
+      native_path = "nuntio",   -- executable on $PATH or absolute path
+    })
+<
+When `transport = "curl"` is active, running a `GRPC` request fails cleanly
+with `gRPC requires transport = "native" and the nuntio binary.` without
+silently switching transports or invoking `grpcurl`.
+
+DOCUMENT SYNTAX                                           *nuntio-grpc-syntax*
+>http
+    ### Say hello
+    # @name hello
+    # @assert status == OK
+    # @assert body $.message == "Hello, Ada!"
+    GRPC localhost:50051/helloworld.Greeter/SayHello
+    authorization: Bearer {{token}}
+    x-request-id: req-1
+    x-payload-bin: aGVsbG8=
+
+    {
+      "name": "Ada"
+    }
+<
+Supported targets:
+  - `host:port/package.Service/Method`         Plaintext HTTP/2 (explicit port)
+  - `[::1]:50051/package.Service/Method`       Plaintext IPv6 HTTP/2
+  - `grpc://host[:port]/package.Service/Method`  Plaintext HTTP/2 (default 80)
+  - `grpcs://host[:port]/package.Service/Method` TLS over HTTP/2 (default 443)
+  - `GRPC {{endpoint}}/{{service}}/{{method}}`   Variable-interpolated target
+
+- Services without a package (e.g. `Greeter/SayHello`) are accepted.
+- HTTP version suffixes, `?query`, `#fragment`, trailing `/`, unsupported
+  schemes, and embedded URL credentials are rejected before any connection.
+- Header lines represent gRPC metadata (ASCII lowercase keys, repeated keys
+  preserved, `-bin` binary keys encoded in canonical standard base64).
+  Reserved transport keys (`content-type`, `te`, `grpc-*`, `host`,
+  `:pseudo-headers`) cannot be overridden.
+- The body represents one protobuf message in canonical protobuf JSON mapping
+  (inline JSON or `< ./file.json`; absent/empty body defaults to `{}`).
+  Unknown protobuf fields are rejected.
+
+ASSERTIONS & CHAINING                                 *nuntio-grpc-assertions*
+
+- Status assertions support canonical gRPC names on `==` / `!=`
+  (`status == OK`, `status != NOT_FOUND`) and numeric codes `0..=16` on
+  equality and ordering (`status == 5`, `status >= 5`). Ordering comparisons
+  against symbolic names (`status >= OK`) are invalid.
+- `header <key>` checks initial metadata followed by trailers (trailers take
+  precedence, case-insensitive last-value-wins, canonical base64 for `-bin`).
+- Non-OK responses have an empty body (`body $.field !exists` passes).
+- Cross-protocol chaining works across HTTP -> gRPC, gRPC -> HTTP, and
+  gRPC -> gRPC via `{{req.response.body.$.path}}`,
+  `{{req.response.headers.key}}`, `{{req.response.status}}`,
+  `# @env-json-key`, and `# @env-header-key`.
+- Unasserted gRPC prerequisites require status `OK (0)`. Prerequisites with
+  explicit `# @assert` directives follow their assertion results.
+
+HEALTH DIAGNOSTICS                                        *nuntio-grpc-health*
+
+Run `:checkhealth nuntio` to inspect:
+  - Whether the native `nuntio` binary is available.
+  - Whether it supports `nuntio capabilities --json`.
+  - Whether unary gRPC execution and server reflection are compiled in.
+  - Whether stdio protocol v2 is supported.
+  - Whether the configured Neovim `transport` permits gRPC execution.
+
+Missing gRPC support or older v1-only binaries do not break HTTP workflows.
+
+UNSUPPORTED OPERATIONS                               *nuntio-grpc-limitations*
+
+- Streaming RPCs (server, client, bidirectional) are rejected before RPC
+  invocation (`Streaming gRPC methods are not supported yet.`).
+- Local `.proto` files, protosets, and import paths are not supported yet
+  (server reflection is required).
+- `:Nuntio curl` / `gY` (copy as cURL) reports:
+  `Copy as curl is not available for gRPC requests.`
+- `:Nuntio load` / `nuntio load` rejects GRPC requests (direct, scenario, and
+  load-mix) preflight.
+- HTTP-only directives (`# @curl-*`, `# @cookie-jar`, `# @no-cookie-jar`,
+  `# @openapi`, `# @load*`) are rejected on GRPC blocks (including inherited
+  from `### Shared`).
+
+STDIO PROTOCOL V2 CONTRACT                             *nuntio-grpc-stdio-v2*
+
+HTTP requests continue using stdio protocol v1 unchanged. Unary gRPC requests
+use `nuntio transport --stdio` with protocol v2 (JSON on stdin, JSONL on
+stdout):
+
+Request (stdin): >json
+    {
+      "version": 2,
+      "protocol": "grpc",
+      "target": {
+        "authority": "localhost:50051",
+        "security": "plaintext",
+        "service": "helloworld.Greeter",
+        "method": "SayHello"
+      },
+      "metadata": [
+        { "name": "authorization", "value": "Bearer ..." },
+        { "name": "x-payload-bin", "value": "AQID", "encoding": "base64" }
+      ],
+      "body": { "encoding": "base64", "data": "eyJuYW1lIjoiQWRhIn0=" },
+      "timeout_ms": 30000
+    }
+<
+Response records (stdout, one JSON object per line):
+  1. `headers`:
+     `{"version":2,"protocol":"grpc","type":"headers","http_status":200,`
+     `"http_version":"HTTP/2","initial_metadata":[...]}`
+  2. `chunk` (0 or more, omitted when body is empty or status is non-OK):
+     `{"version":2,"protocol":"grpc","type":"chunk","encoding":"base64",`
+     `"data":"..."}`
+  3. `end` (terminal record — carries final gRPC status and trailers):
+     - Completed (both OK and server-provided non-OK):
+       `{"version":2,"protocol":"grpc","type":"end","state":"closed",`
+       `"grpc_status":0,"grpc_status_name":"OK","grpc_message":"",`
+       `"trailers":[...],"body_bytes":24,"timing":{"headers_ms":5,"total_ms":12}}`
+     - Cancelled:
+       `{"version":2,"protocol":"grpc","type":"end","state":"cancelled",`
+       `"body_bytes":0,"timing":{"total_ms":40}}`
+     - Error (validation, `feature_unavailable`, reflection, TLS, transport):
+       `{"version":2,"protocol":"grpc","type":"end","state":"error",`
+       `"code":"...","message":"...","body_bytes":0,"timing":{"total_ms":4}}`
+
+Legacy binary compatibility:
+  If a v2 request is sent to an older v1-only `nuntio` binary that replies
+  with a v1 `end` error containing `"code": "unsupported_protocol_version"`,
+  `nuntio.nvim` surfaces `Update the nuntio binary to use gRPC.` All other
+  protocol version mismatches are rejected strictly.
 
 vim:tw=78:ts=8:ft=help:norl:
