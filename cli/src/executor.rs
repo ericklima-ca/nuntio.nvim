@@ -48,11 +48,65 @@ impl CancelHandle {
     }
 }
 
+/// Completed unary response adapter for protocols whose full response body and terminal
+/// status/trailers are resolved atomically (e.g., unary gRPC).
+#[derive(Debug)]
+pub struct UnaryResponseStream {
+    head: ResponseHead,
+    pending_body: Option<Bytes>,
+    body_bytes: u64,
+    timing: ResponseTiming,
+    state: CompletionState,
+}
+
+impl UnaryResponseStream {
+    pub fn new(head: ResponseHead, body: Bytes, timing: ResponseTiming) -> Self {
+        let pending_body = if body.is_empty() { None } else { Some(body) };
+        Self {
+            head,
+            pending_body,
+            body_bytes: 0,
+            timing,
+            state: CompletionState::Open,
+        }
+    }
+
+    pub fn head(&self) -> &ResponseHead {
+        &self.head
+    }
+
+    pub fn body_bytes(&self) -> u64 {
+        self.body_bytes
+    }
+
+    pub fn state(&self) -> CompletionState {
+        self.state
+    }
+
+    pub fn timing(&self) -> ResponseTiming {
+        self.timing
+    }
+
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
+        if self.state != CompletionState::Open {
+            return Ok(None);
+        }
+        if let Some(bytes) = self.pending_body.take() {
+            self.body_bytes = self.body_bytes.saturating_add(bytes.len() as u64);
+            Ok(Some(bytes))
+        } else {
+            self.state = CompletionState::Closed;
+            Ok(None)
+        }
+    }
+}
+
 /// Transport-independent response stream exposing response headers separately from
 /// incremental body chunk consumption.
 pub enum ResponseStream {
     Native(Box<NativeResponseStream>),
     Curl(Box<CurlResponseStream>),
+    Unary(Box<UnaryResponseStream>),
 }
 
 impl ResponseStream {
@@ -60,6 +114,7 @@ impl ResponseStream {
         match self {
             Self::Native(s) => s.head(),
             Self::Curl(s) => s.head(),
+            Self::Unary(s) => s.head(),
         }
     }
 
@@ -67,6 +122,7 @@ impl ResponseStream {
         match self {
             Self::Native(s) => s.body_bytes(),
             Self::Curl(s) => s.body_bytes(),
+            Self::Unary(s) => s.body_bytes(),
         }
     }
 
@@ -74,6 +130,7 @@ impl ResponseStream {
         match self {
             Self::Native(s) => s.state(),
             Self::Curl(s) => s.state(),
+            Self::Unary(s) => s.state(),
         }
     }
 
@@ -81,6 +138,7 @@ impl ResponseStream {
         match self {
             Self::Native(s) => s.timing(),
             Self::Curl(s) => s.timing(),
+            Self::Unary(s) => s.timing(),
         }
     }
 
@@ -88,6 +146,7 @@ impl ResponseStream {
         match self {
             Self::Native(s) => s.next_chunk().await,
             Self::Curl(s) => s.next_chunk().await,
+            Self::Unary(s) => s.next_chunk().await,
         }
     }
 }
@@ -141,5 +200,40 @@ impl Executor {
                 .await
                 .map(|s| ResponseStream::Curl(Box::new(s))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::GrpcCode;
+
+    #[tokio::test]
+    async fn unary_response_stream_emits_body_once_and_closes() {
+        let head = ResponseHead::grpc(
+            GrpcCode::Ok,
+            String::new(),
+            Some(200),
+            Some("HTTP/2".to_string()),
+            Vec::new(),
+            Vec::new(),
+            5,
+        );
+        let timing = ResponseTiming {
+            headers_ms: 5,
+            total_ms: 9,
+        };
+        let mut stream = ResponseStream::Unary(Box::new(UnaryResponseStream::new(
+            head,
+            Bytes::from_static(br#"{"message":"hi"}"#),
+            timing,
+        )));
+
+        let first = stream.next_chunk().await.unwrap().unwrap();
+        assert_eq!(&first[..], br#"{"message":"hi"}"#);
+        assert_eq!(stream.body_bytes(), 16);
+        assert!(stream.next_chunk().await.unwrap().is_none());
+        assert_eq!(stream.state(), CompletionState::Closed);
+        assert_eq!(stream.timing(), timing);
     }
 }

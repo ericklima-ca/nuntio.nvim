@@ -451,14 +451,14 @@ mod tests {
     fn round_trips_netscape_cookies_and_matches_requests() {
         let mut jar = CookieJar::new();
         let headers = vec![
-            ResponseHeader {
-                name: "set-cookie".into(),
-                value: b"session_id=abc123; Path=/api; HttpOnly; Secure; Max-Age=3600".to_vec(),
-            },
-            ResponseHeader {
-                name: "set-cookie".into(),
-                value: b"theme=dark; Domain=.example.com; Path=/".to_vec(),
-            },
+            ResponseHeader::text(
+                "set-cookie",
+                b"session_id=abc123; Path=/api; HttpOnly; Secure; Max-Age=3600".to_vec(),
+            ),
+            ResponseHeader::text(
+                "set-cookie",
+                b"theme=dark; Domain=.example.com; Path=/".to_vec(),
+            ),
         ];
         assert_eq!(
             jar.apply_response_headers_at(
@@ -496,10 +496,10 @@ mod tests {
     #[test]
     fn rejects_cross_domain_set_cookie_and_honors_max_age_zero_delete() {
         let mut jar = CookieJar::new();
-        let evil = vec![ResponseHeader {
-            name: "set-cookie".into(),
-            value: b"hijack=1; Domain=other.com".to_vec(),
-        }];
+        let evil = vec![ResponseHeader::text(
+            "set-cookie",
+            b"hijack=1; Domain=other.com".to_vec(),
+        )];
         assert_eq!(
             jar.apply_response_headers_at("https://api.example.com/", &evil, 1_700_000_000),
             0
@@ -508,19 +508,19 @@ mod tests {
 
         jar.apply_response_headers_at(
             "https://api.example.com/",
-            &[ResponseHeader {
-                name: "set-cookie".into(),
-                value: b"tok=live; Path=/".to_vec(),
-            }],
+            &[ResponseHeader::text(
+                "set-cookie",
+                b"tok=live; Path=/".to_vec(),
+            )],
             1_700_000_000,
         );
         assert_eq!(jar.cookies.len(), 1);
         jar.apply_response_headers_at(
             "https://api.example.com/",
-            &[ResponseHeader {
-                name: "set-cookie".into(),
-                value: b"tok=; Path=/; Max-Age=0".to_vec(),
-            }],
+            &[ResponseHeader::text(
+                "set-cookie",
+                b"tok=; Path=/; Max-Age=0".to_vec(),
+            )],
             1_700_000_010,
         );
         assert!(jar.cookies.is_empty());

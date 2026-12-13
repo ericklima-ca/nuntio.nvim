@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::jsonpath::extract_value;
+use crate::protocol::ResponseStatus;
 use crate::transport::ResponseHeader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,11 +139,12 @@ impl AssertionSummary {
     }
 }
 
-/// Snapshot of a completed HTTP response passed into assertion evaluation.
+/// Snapshot of a completed response passed into assertion evaluation.
 pub struct AssertionTarget<'a> {
-    pub status: u16,
+    pub status: ResponseStatus,
     pub duration_ms: u64,
     pub headers: &'a [ResponseHeader],
+    pub trailers: &'a [ResponseHeader],
     pub body: &'a [u8],
 }
 
@@ -399,7 +401,7 @@ fn resolve_actual(
     parsed_json: Option<&Value>,
 ) -> ActualValue {
     match &assertion.subject {
-        AssertionSubject::Status => ActualValue::Number(f64::from(target.status)),
+        AssertionSubject::Status => ActualValue::Number(f64::from(target.status.numeric_code())),
         AssertionSubject::Duration => ActualValue::Number(target.duration_ms as f64),
         AssertionSubject::Header(name) => {
             let values: Vec<String> = target
@@ -577,21 +579,16 @@ mod tests {
     #[test]
     fn evaluates_status_header_jsonpath_array_contains_regex_and_duration() {
         let headers = vec![
-            ResponseHeader {
-                name: "Content-Type".into(),
-                value: b"application/json; charset=utf-8".to_vec(),
-            },
-            ResponseHeader {
-                name: "X-Custom".into(),
-                value: b"shopper-42".to_vec(),
-            },
+            ResponseHeader::text("Content-Type", b"application/json; charset=utf-8".to_vec()),
+            ResponseHeader::text("X-Custom", b"shopper-42".to_vec()),
         ];
         let body =
             br#"{"id":42,"name":"Alex","active":true,"deleted":null,"tags":["admin","ops"]}"#;
         let target = AssertionTarget {
-            status: 201,
+            status: ResponseStatus::Http(201),
             duration_ms: 120,
             headers: &headers,
+            trailers: &[],
             body,
         };
 

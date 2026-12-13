@@ -9,6 +9,7 @@ use crate::document::{ParsedDocument, RequestBlock};
 use crate::error::NuntioError;
 use crate::index::{NameResolution, RequestIndex};
 use crate::jsonpath::extract_value;
+use crate::protocol::ResponseStatus;
 use crate::redact::is_sensitive_name;
 use crate::resolver::merge_variables;
 use crate::transport::ResponseHeader;
@@ -51,8 +52,9 @@ pub struct ChainRecord {
     pub request_url: String,
     pub request_headers: Vec<(String, String)>,
     pub request_body: Vec<u8>,
-    pub status: u16,
+    pub status: ResponseStatus,
     pub response_headers: Vec<ResponseHeader>,
+    pub response_trailers: Vec<ResponseHeader>,
     pub response_body: Vec<u8>,
     pub response_json: Option<Value>,
     pub cookies: BTreeMap<String, ParsedCookie>,
@@ -64,8 +66,31 @@ impl ChainRecord {
         request_url: String,
         request_headers: Vec<(String, String)>,
         request_body: Vec<u8>,
-        status: u16,
+        status: ResponseStatus,
         response_headers: Vec<ResponseHeader>,
+        response_body: Vec<u8>,
+    ) -> Self {
+        Self::from_completed_with_trailers(
+            request_method,
+            request_url,
+            request_headers,
+            request_body,
+            status,
+            response_headers,
+            Vec::new(),
+            response_body,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_completed_with_trailers(
+        request_method: String,
+        request_url: String,
+        request_headers: Vec<(String, String)>,
+        request_body: Vec<u8>,
+        status: ResponseStatus,
+        response_headers: Vec<ResponseHeader>,
+        response_trailers: Vec<ResponseHeader>,
         response_body: Vec<u8>,
     ) -> Self {
         let response_json = std::str::from_utf8(&response_body)
@@ -79,6 +104,7 @@ impl ChainRecord {
             request_body,
             status,
             response_headers,
+            response_trailers,
             response_body,
             response_json,
             cookies,
@@ -268,7 +294,10 @@ pub fn resolve_chain_expression(
 
     // part == "response"
     if target == "status" {
-        return Ok(record.status.to_string());
+        return Ok(match record.status {
+            ResponseStatus::Http(code) => code.to_string(),
+            ResponseStatus::Grpc(code) => code.canonical_name().to_string(),
+        });
     }
 
     if target.starts_with("body") {
@@ -876,16 +905,10 @@ Authorization: Bearer {{token_exchange.response.body.$.access}}
             "https://example.com/login".into(),
             vec![("X-Req".into(), "42".into())],
             b"{}".to_vec(),
-            200,
+            ResponseStatus::Http(200),
             vec![
-                ResponseHeader {
-                    name: "Server".into(),
-                    value: b"nginx/1.25".to_vec(),
-                },
-                ResponseHeader {
-                    name: "Set-Cookie".into(),
-                    value: b"sid=abc123; Path=/; HttpOnly".to_vec(),
-                },
+                ResponseHeader::text("Server", b"nginx/1.25".to_vec()),
+                ResponseHeader::text("Set-Cookie", b"sid=abc123; Path=/; HttpOnly".to_vec()),
             ],
             br#"{"data":{"token":"tok_99"}}"#.to_vec(),
         );

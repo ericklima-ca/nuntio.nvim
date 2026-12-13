@@ -239,16 +239,16 @@ pub fn parse_stdio_request(
         enforce_timeout_on_sse: req.explicit_timeout.unwrap_or(false),
     };
 
-    let resolved = ResolvedRequest {
-        name: None,
+    let resolved = ResolvedRequest::http(
+        None,
         method,
-        url: req.url,
+        req.url,
         http_version,
         headers,
         body,
-        curl_flags: Vec::new(),
-        cookie_jar: None,
-    };
+        Vec::new(),
+        None,
+    );
 
     Ok((resolved, options))
 }

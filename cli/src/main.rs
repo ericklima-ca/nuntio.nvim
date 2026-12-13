@@ -41,7 +41,6 @@ use nuntio::output::{
     ResponseSummary, apply_redirect, write_body_response, write_json_from_buffered,
     write_jsonl_response_with_capture, write_jsonl_transport_pre_header_failure, write_list,
 };
-use nuntio::redact::redact_url;
 use nuntio::resolver::{
     ResolveContext, collect_prompt_specs, merge_variables, resolve_request_plan,
 };
@@ -439,6 +438,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                 status: prereq_head.status,
                 duration_ms: prereq_timing.total_ms,
                 headers: &prereq_head.headers,
+                trailers: &prereq_head.trailers,
                 body: &prereq_body,
             };
             let summary = run_assertions(&prereq_plan.assertions, &target);
@@ -451,15 +451,30 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                     total: summary.total,
                 });
             }
-        } else if (400..=599).contains(&prereq_head.status) {
+        } else if prereq_head.status.is_dependency_failure() {
             signal_task.abort();
-            let _ = writeln!(
-                io::stderr(),
-                "prerequisite '{}' failed with HTTP {}; aborting chain",
-                prereq_label,
-                prereq_head.status
-            );
-            return Err(NuntioError::HttpStatus(prereq_head.status));
+            match prereq_head.status {
+                nuntio::protocol::ResponseStatus::Http(code) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "prerequisite '{}' failed with HTTP {code}; aborting chain",
+                        prereq_label,
+                    );
+                }
+                nuntio::protocol::ResponseStatus::Grpc(code) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "prerequisite '{}' failed with gRPC {} ({}); aborting chain",
+                        prereq_label,
+                        code.canonical_name(),
+                        code.as_u16()
+                    );
+                }
+            }
+            return Err(NuntioError::status_error(
+                prereq_head.status,
+                prereq_head.grpc_message().map(str::to_string),
+            ));
         }
 
         if let Some(redir) = &prereq_plan.redirect
@@ -469,9 +484,9 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             return Err(err);
         }
 
-        let record = ChainRecord::from_completed(
-            prereq_plan.request.method.clone(),
-            prereq_plan.request.url.clone(),
+        let record = ChainRecord::from_completed_with_trailers(
+            prereq_plan.request.method_label().to_string(),
+            prereq_plan.request.target_display(),
             prereq_plan
                 .request
                 .headers
@@ -481,6 +496,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             prereq_plan.request.body.clone(),
             prereq_head.status,
             prereq_head.headers,
+            prereq_head.trailers,
             prereq_body,
         );
         for exported in extract_exported_variables(&doc, prereq_block, &record) {
@@ -559,8 +575,8 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             request_id,
             request_fingerprint: fingerprint,
             request_name: selected.name.clone(),
-            method: resolved.method.clone(),
-            sanitized_url: redact_url(&resolved.url),
+            method: resolved.method_label().to_string(),
+            sanitized_url: resolved.redacted_target(),
             environment: env_profile.clone(),
             transport: match mode {
                 TransportMode::Native => "native".to_string(),
@@ -663,6 +679,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                             status: head.status,
                             duration_ms: summary.timing.total_ms,
                             headers: &head.headers,
+                            trailers: &head.trailers,
                             body: &captured,
                         };
                         assertions_summary = Some(run_assertions(&plan.assertions, &target));
@@ -693,6 +710,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                             status: head.status,
                             duration_ms: timing.total_ms,
                             headers: &head.headers,
+                            trailers: &head.trailers,
                             body: &raw_body,
                         };
                         assertions_summary = Some(run_assertions(&plan.assertions, &target));
@@ -766,8 +784,12 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             &ExecutionFinishInput {
                 id: exec_id,
                 completed_at: Utc::now().to_rfc3339(),
-                status: Some(head.status),
-                http_version: Some(head.http_version.clone()),
+                status: head.http_status(),
+                http_version: if head.http_version.is_empty() {
+                    None
+                } else {
+                    Some(head.http_version.clone())
+                },
                 headers_ms: Some(head.headers_ms),
                 total_ms: Some(timing.total_ms),
                 received_bytes: stream.body_bytes(),
@@ -798,8 +820,11 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         });
     }
 
-    if args.fail_on_http_error && (400..=599).contains(&summary.status) {
-        return Err(NuntioError::HttpStatus(summary.status));
+    if args.fail_on_http_error && summary.status.should_fail_on_status() {
+        return Err(NuntioError::status_error(
+            summary.status,
+            head.grpc_message().map(str::to_string),
+        ));
     }
 
     Ok(())
@@ -1102,7 +1127,7 @@ async fn execute_cli_load(
         });
     }
     if final_update.report.failed > 0 {
-        return Err(NuntioError::HttpStatus(500));
+        return Err(NuntioError::http_status(500));
     }
     Ok(())
 }

@@ -9,6 +9,7 @@ use crate::assertions::AssertionSummary;
 use crate::document::ParsedDocument;
 use crate::error::NuntioError;
 use crate::executor::ResponseStream;
+use crate::protocol::ResponseStatus;
 use crate::resolver::{ResolvedRedirect, ResolvedRequest};
 use crate::transport::{
     ResponseHead, ResponseHeader, ResponseTiming, TransportError, TransportErrorKind,
@@ -19,7 +20,7 @@ pub const STREAM_PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResponseSummary {
-    pub status: u16,
+    pub status: ResponseStatus,
     pub body_bytes: u64,
     pub timing: ResponseTiming,
 }
@@ -191,10 +192,10 @@ pub fn write_json_from_buffered<W: Write>(
         version: JSON_OUTPUT_VERSION,
         request: JsonRequestInfo {
             name: request.name.clone(),
-            method: request.method.clone(),
+            method: request.method_label().to_string(),
         },
         response: JsonResponseInfo {
-            status: head.status,
+            status: head.status.numeric_code(),
             http_version: head.http_version.clone(),
             headers,
             body,
@@ -360,7 +361,7 @@ pub async fn write_jsonl_response_with_capture<W: Write>(
     let headers_record = JsonlHeadersRecord {
         version: STREAM_PROTOCOL_VERSION,
         record_type: "headers",
-        status: head.status,
+        status: head.status.numeric_code(),
         http_version: head.http_version.clone(),
         headers: head.headers.iter().map(encode_header).collect(),
     };

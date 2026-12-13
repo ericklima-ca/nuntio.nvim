@@ -690,19 +690,19 @@ async fn executor_reuses_client_and_supports_cancellation_and_output_error() {
     .await;
 
     let executor = Executor::with_transport(NativeTransport::without_proxy().unwrap());
-    let fast_req = ResolvedRequest {
-        name: Some("fast".into()),
-        method: "GET".into(),
-        url: format!("http://{addr}/fast"),
-        http_version: None,
-        headers: vec![ResolvedHeader {
+    let fast_req = ResolvedRequest::http(
+        Some("fast".into()),
+        "GET",
+        format!("http://{addr}/fast"),
+        None,
+        vec![ResolvedHeader {
             name: "Accept".into(),
             value: "text/plain".into(),
         }],
-        body: Vec::new(),
-        curl_flags: Vec::new(),
-        cookie_jar: None,
-    };
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
 
     // Reuse executor across multiple requests
     for _ in 0..2 {
@@ -711,7 +711,10 @@ async fn executor_reuses_client_and_supports_cancellation_and_output_error() {
             .execute(&fast_req, ExecuteOptions::default(), rx)
             .await
             .unwrap();
-        assert_eq!(stream.head().status, 200);
+        assert_eq!(
+            stream.head().status,
+            nuntio::protocol::ResponseStatus::Http(200)
+        );
         let mut out = Vec::new();
         let summary = write_body_response(&mut stream, &mut out).await.unwrap();
         assert_eq!(out, b"hello");
@@ -719,10 +722,16 @@ async fn executor_reuses_client_and_supports_cancellation_and_output_error() {
     }
 
     // Cancellation maps to Cancelled -> exit code 130
-    let slow_req = ResolvedRequest {
-        url: format!("http://{addr}/slow"),
-        ..fast_req.clone()
-    };
+    let slow_req = ResolvedRequest::http(
+        Some("fast".into()),
+        "GET",
+        format!("http://{addr}/slow"),
+        None,
+        fast_req.headers.clone(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
     let (cancel, rx) = CancelHandle::new();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1227,16 +1236,16 @@ async fn executor_reuses_keep_alive_tcp_connection() {
     });
 
     let executor = Executor::with_transport(NativeTransport::without_proxy().unwrap());
-    let req = ResolvedRequest {
-        name: Some("pooled".into()),
-        method: "GET".into(),
-        url: format!("http://{addr}/pooled"),
-        http_version: None,
-        headers: Vec::new(),
-        body: Vec::new(),
-        curl_flags: Vec::new(),
-        cookie_jar: None,
-    };
+    let req = ResolvedRequest::http(
+        Some("pooled".into()),
+        "GET",
+        format!("http://{addr}/pooled"),
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
 
     for _ in 0..3 {
         let (_cancel, rx) = CancelHandle::new();

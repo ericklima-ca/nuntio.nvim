@@ -335,16 +335,16 @@ async fn sse_deadline_stays_open_by_default_but_honors_explicit_timeout_and_fini
     }];
 
     // 1. Default deadline (`enforce_timeout_on_sse = false`) allows established SSE past 150ms.
-    let late_req = ResolvedRequest {
-        name: None,
-        method: "GET".into(),
-        url: format!("http://{addr}/sse-late"),
-        http_version: None,
-        headers: sse_headers.clone(),
-        body: Vec::new(),
-        curl_flags: Vec::new(),
-        cookie_jar: None,
-    };
+    let late_req = ResolvedRequest::http(
+        None,
+        "GET",
+        format!("http://{addr}/sse-late"),
+        None,
+        sse_headers.clone(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
     let (_c, rx) = CancelHandle::new();
     let mut stream = executor
         .execute(
@@ -363,10 +363,16 @@ async fn sse_deadline_stays_open_by_default_but_honors_explicit_timeout_and_fini
     assert_eq!(summary.body_bytes, b"data: late\n\n".len() as u64);
 
     // 2. Default deadline STILL times out if SSE headers never arrive.
-    let stall_req = ResolvedRequest {
-        url: format!("http://{addr}/sse-stall-head"),
-        ..late_req.clone()
-    };
+    let stall_req = ResolvedRequest::http(
+        None,
+        "GET",
+        format!("http://{addr}/sse-stall-head"),
+        None,
+        sse_headers.clone(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
     let (_c, rx) = CancelHandle::new();
     let err = executor
         .execute(
@@ -418,10 +424,16 @@ async fn sse_deadline_stays_open_by_default_but_honors_explicit_timeout_and_fini
     assert_eq!(last["code"], "timeout");
 
     // 4. Ordinary JSON reply to an `Accept: text/event-stream` request follows finite rules.
-    let json_slow_req = ResolvedRequest {
-        url: format!("http://{addr}/json-slow"),
-        ..late_req.clone()
-    };
+    let json_slow_req = ResolvedRequest::http(
+        None,
+        "GET",
+        format!("http://{addr}/json-slow"),
+        None,
+        sse_headers.clone(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
     let (_c, rx) = CancelHandle::new();
     let mut slow_stream = executor
         .execute(
@@ -441,10 +453,16 @@ async fn sse_deadline_stays_open_by_default_but_honors_explicit_timeout_and_fini
         .unwrap_err();
     assert_eq!(json_err.exit_code(), exit_code::TRANSPORT_FAILURE);
 
-    let json_ok_req = ResolvedRequest {
-        url: format!("http://{addr}/json-ok"),
-        ..late_req
-    };
+    let json_ok_req = ResolvedRequest::http(
+        None,
+        "GET",
+        format!("http://{addr}/json-ok"),
+        None,
+        sse_headers,
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
     let (_c, rx) = CancelHandle::new();
     let mut ok_stream = executor
         .execute(&json_ok_req, ExecuteOptions::default(), rx)
@@ -893,16 +911,16 @@ async fn curl_transport_compatibility_reserved_flags_and_missing_executable() {
 
     // 5. Missing curl executable is treated as a setup error (exit code 2).
     let missing_exec = Executor::with_curl(CurlTransport::new("nuntio-nonexistent-curl-bin-999"));
-    let req = ResolvedRequest {
-        name: None,
-        method: "GET".into(),
-        url: format!("http://{addr}/final"),
-        http_version: None,
-        headers: Vec::new(),
-        body: Vec::new(),
-        curl_flags: Vec::new(),
-        cookie_jar: None,
-    };
+    let req = ResolvedRequest::http(
+        None,
+        "GET",
+        format!("http://{addr}/final"),
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
     let (_c, rx) = CancelHandle::new();
     let err = missing_exec
         .execute(&req, ExecuteOptions::default(), rx)
@@ -987,16 +1005,16 @@ async fn tls_verifies_certificates_and_negotiates_http2_over_alpn() {
         .build()
         .unwrap();
     let executor = Executor::with_transport(NativeTransport::from_client(client));
-    let req = ResolvedRequest {
-        name: Some("h2_check".into()),
-        method: "GET".into(),
-        url: format!("https://{addr}/h2"),
-        http_version: None,
-        headers: Vec::new(),
-        body: Vec::new(),
-        curl_flags: Vec::new(),
-        cookie_jar: None,
-    };
+    let req = ResolvedRequest::http(
+        Some("h2_check".into()),
+        "GET",
+        format!("https://{addr}/h2"),
+        None,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        None,
+    );
     let (_c, rx) = CancelHandle::new();
     let mut stream = executor
         .execute(&req, ExecuteOptions::default(), rx)

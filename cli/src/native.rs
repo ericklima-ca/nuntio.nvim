@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::cookies::CookieJar;
 use crate::executor::ExecuteOptions;
 use crate::redact::redact_url;
-use crate::resolver::ResolvedRequest;
+use crate::resolver::{ResolvedRequest, ResolvedTarget};
 use crate::sse::is_active_sse;
 use crate::transport::{
     CompletionState, ResponseHead, ResponseHeader, ResponseTiming, TransportError,
@@ -72,12 +72,26 @@ impl NativeTransport {
             ));
         }
 
-        let redacted_url = redact_url(&request.url);
+        let ResolvedTarget::Http {
+            method: method_str,
+            url,
+            http_version: req_http_version,
+            cookie_jar,
+            ..
+        } = &request.target
+        else {
+            return Err(TransportError::new(
+                TransportErrorKind::UnsupportedFeature,
+                "HTTP native transport cannot execute non-HTTP requests",
+            ));
+        };
 
-        let method = Method::from_bytes(request.method.as_bytes()).map_err(|e| {
+        let redacted_url = redact_url(url);
+
+        let method = Method::from_bytes(method_str.as_bytes()).map_err(|e| {
             TransportError::new(
                 TransportErrorKind::Transport,
-                format!("invalid HTTP method '{}': {e}", request.method),
+                format!("invalid HTTP method '{method_str}': {e}"),
             )
         })?;
 
@@ -107,9 +121,9 @@ impl NativeTransport {
 
         // Inject matching cookies from persistent cookie jar if configured
         let mut combined_cookies: Vec<String> = Vec::new();
-        if let Some(jar_path) = &request.cookie_jar
+        if let Some(jar_path) = cookie_jar
             && let Ok(jar) = CookieJar::load(jar_path)
-            && let Some(jar_hdr) = jar.matching_cookie_header(&request.url)
+            && let Some(jar_hdr) = jar.matching_cookie_header(url)
         {
             combined_cookies.push(jar_hdr);
         }
@@ -125,12 +139,9 @@ impl NativeTransport {
             header_map.insert(http::header::COOKIE, value);
         }
 
-        let mut builder = self
-            .client
-            .request(method, &request.url)
-            .headers(header_map);
+        let mut builder = self.client.request(method, url).headers(header_map);
 
-        if let Some(version) = request.http_version {
+        if let Some(version) = *req_http_version {
             builder = builder.version(version);
         }
 
@@ -172,19 +183,16 @@ impl NativeTransport {
         let headers: Vec<ResponseHeader> = response
             .headers()
             .iter()
-            .map(|(name, value)| ResponseHeader {
-                name: name.as_str().to_string(),
-                value: value.as_bytes().to_vec(),
-            })
+            .map(|(name, value)| ResponseHeader::text(name.as_str(), value.as_bytes().to_vec()))
             .collect();
 
         // Persist any `Set-Cookie` headers into the configured cookie jar
-        if let Some(jar_path) = &request.cookie_jar
+        if let Some(jar_path) = cookie_jar
             && headers
                 .iter()
                 .any(|h| h.name.eq_ignore_ascii_case("set-cookie"))
             && let Ok(mut jar) = CookieJar::load(jar_path)
-            && jar.apply_response_headers(&request.url, &headers) > 0
+            && jar.apply_response_headers(url, &headers) > 0
         {
             let _ = jar.save(jar_path);
         }
@@ -200,13 +208,7 @@ impl NativeTransport {
             Some(establishment_deadline)
         };
 
-        let head = ResponseHead {
-            status,
-            http_version,
-            headers,
-            headers_ms,
-            is_sse,
-        };
+        let head = ResponseHead::http(status, http_version, headers, headers_ms, is_sse);
 
         Ok(NativeResponseStream {
             response,

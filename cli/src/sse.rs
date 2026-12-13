@@ -77,10 +77,7 @@ mod tests {
     }
 
     fn resp_hdr(name: &str, value: &str) -> ResponseHeader {
-        ResponseHeader {
-            name: name.to_string(),
-            value: value.as_bytes().to_vec(),
-        }
+        ResponseHeader::text(name, value.as_bytes().to_vec())
     }
 
     #[test]

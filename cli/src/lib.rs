@@ -16,6 +16,7 @@ pub mod load;
 pub mod native;
 pub mod openapi;
 pub mod output;
+pub mod protocol;
 pub mod redact;
 pub mod resolver;
 pub mod sse;

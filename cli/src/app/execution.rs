@@ -25,7 +25,7 @@ use crate::document::{ParsedDocument, RequestBlock};
 use crate::error::NuntioError;
 use crate::executor::{CancelHandle, ExecuteOptions, Executor};
 use crate::output::apply_redirect;
-use crate::redact::{redact_header_value, redact_url};
+use crate::redact::redact_header_value;
 use crate::resolver::{ResolveContext, ResolvedRedirect, ResolvedRequest, resolve_request_plan};
 use crate::sse_parser::{SseEvent, SseParser};
 use crate::transport::{ResponseHead, ResponseHeader, TransportErrorKind, TransportMode};
@@ -296,8 +296,8 @@ pub fn prepare_execution_with_context(
         request_id: req.identity.stable_id.clone(),
         request_fingerprint: req.identity.semantic_fingerprint.clone(),
         request_name: req.block.name.clone().or_else(|| Some(req.label.clone())),
-        method: plan.request.method.clone(),
-        sanitized_url: redact_url(&plan.request.url),
+        method: plan.request.method_label().to_string(),
+        sanitized_url: plan.request.redacted_target(),
         sanitized_request_headers,
         environment: env_name.to_string(),
         transport: mode,
@@ -641,14 +641,15 @@ impl ExecutionService {
                         status: head.status,
                         duration_ms: timing.total_ms,
                         headers: &head.headers,
+                        trailers: &head.trailers,
                         body: &full_body,
                     };
                     assertions_summary = Some(run_assertions(&prepared.assertions, &target));
                 }
 
-                let record = ChainRecord::from_completed(
-                    prepared.resolved.method.clone(),
-                    prepared.resolved.url.clone(),
+                let record = ChainRecord::from_completed_with_trailers(
+                    prepared.resolved.method_label().to_string(),
+                    prepared.resolved.target_display(),
                     prepared
                         .resolved
                         .headers
@@ -658,6 +659,7 @@ impl ExecutionService {
                     prepared.resolved.body.clone(),
                     head.status,
                     head.headers.clone(),
+                    head.trailers.clone(),
                     full_body.clone(),
                 );
 
@@ -717,8 +719,12 @@ impl ExecutionService {
                 let finish = ExecutionFinishInput {
                     id: exec_id.clone(),
                     completed_at: Utc::now().to_rfc3339(),
-                    status: Some(head.status),
-                    http_version: Some(head.http_version.clone()),
+                    status: head.http_status(),
+                    http_version: if head.http_version.is_empty() {
+                        None
+                    } else {
+                        Some(head.http_version.clone())
+                    },
                     headers_ms: Some(head.headers_ms),
                     total_ms: Some(timing.total_ms),
                     received_bytes,

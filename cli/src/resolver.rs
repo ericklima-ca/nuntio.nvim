@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,11 @@ use crate::curl::validate_curl_flag;
 use crate::document::{BodyLine, ParsedDocument, RequestBlock};
 use crate::env::ResolvedEnv;
 use crate::error::NuntioError;
-use crate::redact::{redact_header_value, redact_url};
+use crate::protocol::{GrpcTarget, Protocol};
+use crate::redact::{
+    SecretScrubber, is_sensitive_name, looks_like_credential, redact_header_value,
+    redact_metadata_value, redact_target, redact_url,
+};
 use crate::transport::TransportMode;
 use crate::vars::{DEFAULT_MAX_DEPTH, VarIssue, interpolate_with_resolver};
 
@@ -31,25 +36,255 @@ pub struct CurlFlag {
     pub value: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Protocol-specific request target representation preventing inconsistent HTTP/gRPC states.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ResolvedTarget {
+    Http {
+        method: String,
+        url: String,
+        http_version: Option<Version>,
+        curl_flags: Vec<CurlFlag>,
+        cookie_jar: Option<PathBuf>,
+    },
+    Grpc(GrpcTarget),
+    /// Non-executable preview-only gRPC target (contains preview placeholders).
+    GrpcPreview(String),
+}
+
+impl ResolvedTarget {
+    pub fn protocol(&self) -> Protocol {
+        match self {
+            Self::Http { .. } => Protocol::Http,
+            Self::Grpc(_) | Self::GrpcPreview(_) => Protocol::Grpc,
+        }
+    }
+}
+
+impl fmt::Debug for ResolvedTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Http {
+                method,
+                url,
+                http_version,
+                curl_flags,
+                cookie_jar,
+            } => f
+                .debug_struct("Http")
+                .field("method", method)
+                .field("url", &redact_url(url))
+                .field("http_version", http_version)
+                .field("curl_flags_count", &curl_flags.len())
+                .field("has_cookie_jar", &cookie_jar.is_some())
+                .finish(),
+            Self::Grpc(target) => f.debug_tuple("Grpc").field(target).finish(),
+            Self::GrpcPreview(raw) => f
+                .debug_tuple("GrpcPreview")
+                .field(&redact_target(raw, None))
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedRequest {
     pub name: Option<String>,
-    pub method: String,
-    pub url: String,
-    pub http_version: Option<Version>,
+    pub target: ResolvedTarget,
     pub headers: Vec<ResolvedHeader>,
     pub body: Vec<u8>,
-    pub curl_flags: Vec<CurlFlag>,
-    pub cookie_jar: Option<PathBuf>,
+    /// Known sensitive values collected during resolution for scrubbing diagnostics and messages.
+    pub secret_values: Vec<String>,
+}
+
+impl fmt::Debug for ResolvedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let scrubber = self.secret_scrubber();
+        let redacted_headers: Vec<(&str, String)> = self
+            .headers
+            .iter()
+            .map(|h| {
+                (
+                    h.name.as_str(),
+                    redact_metadata_value(&h.name, &h.value, Some(&scrubber)),
+                )
+            })
+            .collect();
+        f.debug_struct("ResolvedRequest")
+            .field("name", &self.name)
+            .field("target", &self.target)
+            .field("headers", &redacted_headers)
+            .field("body_len", &self.body.len())
+            .field("secret_count", &self.secret_values.len())
+            .finish()
+    }
 }
 
 impl ResolvedRequest {
+    #[allow(clippy::too_many_arguments)]
+    pub fn http(
+        name: Option<String>,
+        method: impl Into<String>,
+        url: impl Into<String>,
+        http_version: Option<Version>,
+        headers: Vec<ResolvedHeader>,
+        body: Vec<u8>,
+        curl_flags: Vec<CurlFlag>,
+        cookie_jar: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            name,
+            target: ResolvedTarget::Http {
+                method: method.into(),
+                url: url.into(),
+                http_version,
+                curl_flags,
+                cookie_jar,
+            },
+            headers,
+            body,
+            secret_values: Vec::new(),
+        }
+    }
+
+    pub fn grpc(
+        name: Option<String>,
+        target: GrpcTarget,
+        metadata: Vec<ResolvedHeader>,
+        body: Vec<u8>,
+    ) -> Self {
+        Self {
+            name,
+            target: ResolvedTarget::Grpc(target),
+            headers: metadata,
+            body,
+            secret_values: Vec::new(),
+        }
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        self.target.protocol()
+    }
+
+    pub fn method_label(&self) -> &str {
+        match &self.target {
+            ResolvedTarget::Http { method, .. } => method.as_str(),
+            ResolvedTarget::Grpc(_) | ResolvedTarget::GrpcPreview(_) => "GRPC",
+        }
+    }
+
+    pub fn target_display(&self) -> String {
+        match &self.target {
+            ResolvedTarget::Http { url, .. } => url.clone(),
+            ResolvedTarget::Grpc(target) => target.canonical_display(),
+            ResolvedTarget::GrpcPreview(raw) => raw.clone(),
+        }
+    }
+
+    pub fn redacted_target(&self) -> String {
+        let scrubber = self.secret_scrubber();
+        match &self.target {
+            ResolvedTarget::Http { url, .. } => redact_target(url, Some(&scrubber)),
+            ResolvedTarget::Grpc(target) => target.canonical_display(),
+            ResolvedTarget::GrpcPreview(raw) => redact_target(raw, Some(&scrubber)),
+        }
+    }
+
+    pub fn http_method(&self) -> Option<&str> {
+        match &self.target {
+            ResolvedTarget::Http { method, .. } => Some(method.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn http_url(&self) -> Option<&str> {
+        match &self.target {
+            ResolvedTarget::Http { url, .. } => Some(url.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn http_version(&self) -> Option<Version> {
+        match &self.target {
+            ResolvedTarget::Http { http_version, .. } => *http_version,
+            _ => None,
+        }
+    }
+
+    pub fn curl_flags(&self) -> &[CurlFlag] {
+        match &self.target {
+            ResolvedTarget::Http { curl_flags, .. } => curl_flags.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn cookie_jar(&self) -> Option<&Path> {
+        match &self.target {
+            ResolvedTarget::Http { cookie_jar, .. } => cookie_jar.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Assign a default HTTP cookie jar path when this is an HTTP request without an explicit jar.
+    /// No-op for non-HTTP protocols.
+    pub fn set_http_cookie_jar_if_unset(&mut self, path: PathBuf) {
+        if let ResolvedTarget::Http { cookie_jar, .. } = &mut self.target
+            && cookie_jar.is_none()
+        {
+            *cookie_jar = Some(path);
+        }
+    }
+
+    pub fn grpc_target(&self) -> Option<&GrpcTarget> {
+        match &self.target {
+            ResolvedTarget::Grpc(target) => Some(target),
+            _ => None,
+        }
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .rev()
             .find(|h| h.name.eq_ignore_ascii_case(name))
             .map(|h| h.value.as_str())
+    }
+
+    /// Build a request-scoped `SecretScrubber` from explicitly tracked secret values
+    /// and any sensitive request headers/metadata (including binary `-bin` metadata).
+    pub fn secret_scrubber(&self) -> SecretScrubber {
+        let mut scrubber = SecretScrubber::new();
+        for secret in &self.secret_values {
+            scrubber.add_secret(secret);
+        }
+        for h in &self.headers {
+            let is_bin = h.name.to_ascii_lowercase().ends_with("-bin");
+            if is_sensitive_name(&h.name) || looks_like_credential(&h.value) {
+                if is_bin {
+                    scrubber.add_binary_secret(&h.value);
+                } else {
+                    scrubber.add_secret(&h.value);
+                }
+            } else if is_bin {
+                // Also inspect decoded `-bin` text in case it carries credentials.
+                let mut temp = SecretScrubber::new();
+                temp.add_binary_secret(&h.value);
+                if let Ok(decoded) = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    h.value.trim(),
+                )
+                .or_else(|_| {
+                    base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD_NO_PAD,
+                        h.value.trim(),
+                    )
+                }) && let Ok(text) = std::str::from_utf8(&decoded)
+                    && looks_like_credential(text)
+                {
+                    scrubber.add_binary_secret(&h.value);
+                }
+            }
+        }
+        scrubber
     }
 }
 
@@ -1199,32 +1434,38 @@ pub fn resolve_request_plan(
     }
 
     Ok(ResolvedExecutionPlan {
-        request: ResolvedRequest {
-            name: block.name.clone(),
-            method: method_upper,
-            url: resolved_url,
+        request: ResolvedRequest::http(
+            block.name.clone(),
+            method_upper,
+            resolved_url,
             http_version,
-            headers: final_headers,
-            body: body_bytes,
+            final_headers,
+            body_bytes,
             curl_flags,
             cookie_jar,
-        },
+        ),
         assertions,
         redirect,
         jq_filter,
     })
 }
 
-/// Format a resolved request as a POSIX-quoted `curl` command for clipboard copy.
+/// Format a resolved HTTP request as a POSIX-quoted `curl` command for clipboard copy.
 /// Masks sensitive URL credentials and header values when `redact_secrets` is true.
-pub fn format_as_curl(req: &ResolvedRequest, redact_secrets: bool) -> String {
-    let mut parts = vec!["curl".to_string(), "-X".to_string(), req.method.clone()];
-    let url = if redact_secrets {
-        redact_url(&req.url)
-    } else {
-        req.url.clone()
+/// Rejects gRPC requests cleanly.
+pub fn format_as_curl(req: &ResolvedRequest, redact_secrets: bool) -> Result<String, NuntioError> {
+    let ResolvedTarget::Http { method, url, .. } = &req.target else {
+        return Err(NuntioError::InvalidArgument(
+            "Copy as curl is not available for gRPC requests.".to_string(),
+        ));
     };
-    parts.push(shell_quote(&url));
+    let mut parts = vec!["curl".to_string(), "-X".to_string(), method.clone()];
+    let display_url = if redact_secrets {
+        redact_url(url)
+    } else {
+        url.clone()
+    };
+    parts.push(shell_quote(&display_url));
 
     for h in &req.headers {
         let val = if redact_secrets {
@@ -1245,7 +1486,7 @@ pub fn format_as_curl(req: &ResolvedRequest, redact_secrets: bool) -> String {
         }
     }
 
-    parts.join(" ")
+    Ok(parts.join(" "))
 }
 
 fn shell_quote(s: &str) -> String {
@@ -1261,4 +1502,66 @@ fn shell_quote(s: &str) -> String {
         return s.to_string();
     }
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::GrpcSecurity;
+
+    #[test]
+    fn resolved_request_debug_redacts_secrets_and_format_as_curl_rejects_grpc() {
+        let mut http_req = ResolvedRequest::http(
+            Some("secret_http".into()),
+            "POST",
+            "https://alice:sentinel-pass-1@api.example.com/v1?api_key=sentinel-key-2",
+            None,
+            vec![ResolvedHeader {
+                name: "Authorization".into(),
+                value: "Bearer sentinel-tok-3".into(),
+            }],
+            b"{\"password\":\"sentinel-body-4\"}".to_vec(),
+            Vec::new(),
+            None,
+        );
+        http_req.secret_values.push("sentinel-var-5".into());
+
+        let dbg = format!("{http_req:?}");
+        for s in [
+            "sentinel-pass-1",
+            "sentinel-key-2",
+            "sentinel-tok-3",
+            "sentinel-body-4",
+            "sentinel-var-5",
+        ] {
+            assert!(!dbg.contains(s), "Debug leaked secret {s}: {dbg}");
+        }
+
+        let curl_cmd = format_as_curl(&http_req, true).unwrap();
+        assert!(curl_cmd.starts_with("curl -X POST "));
+        assert!(!curl_cmd.contains("sentinel-pass-1"));
+        assert!(!curl_cmd.contains("sentinel-tok-3"));
+
+        let grpc_req = ResolvedRequest::grpc(
+            Some("hello".into()),
+            GrpcTarget {
+                authority: "localhost:50051".into(),
+                security: GrpcSecurity::Plaintext,
+                service: "helloworld.Greeter".into(),
+                method: "SayHello".into(),
+            },
+            vec![ResolvedHeader {
+                name: "authorization".into(),
+                value: "Bearer sentinel-grpc-6".into(),
+            }],
+            br#"{"name":"Ada"}"#.to_vec(),
+        );
+        let grpc_dbg = format!("{grpc_req:?}");
+        assert!(!grpc_dbg.contains("sentinel-grpc-6"));
+        let curl_err = format_as_curl(&grpc_req, true).unwrap_err();
+        assert_eq!(
+            curl_err.to_string(),
+            "Copy as curl is not available for gRPC requests."
+        );
+    }
 }

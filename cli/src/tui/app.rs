@@ -1723,10 +1723,11 @@ impl TuiApp {
         };
         match plan_result {
             Ok(plan) => {
+                let raw_target = plan.request.target_display();
                 let url = if self.req_reveal_secrets {
-                    plan.request.url.clone()
+                    raw_target
                 } else {
-                    redact_preview_url(&plan.request.url)
+                    redact_preview_url(&raw_target)
                 };
                 let headers = plan
                     .request
@@ -1765,7 +1766,7 @@ impl TuiApp {
                     )
                 });
                 Some(ResolvedPreview {
-                    method: plan.request.method,
+                    method: plan.request.method_label().to_string(),
                     url,
                     headers,
                     body_preview,
@@ -2113,8 +2114,12 @@ impl TuiApp {
                     Some(InspectedResponse::Live(id)) if id == &execution_id
                 );
                 if let Some(exec) = self.executions.get_mut(&execution_id) {
-                    exec.status = Some(head.status);
-                    exec.http_version = Some(head.http_version);
+                    exec.status = head.http_status();
+                    exec.http_version = if head.http_version.is_empty() {
+                        None
+                    } else {
+                        Some(head.http_version)
+                    };
                     exec.headers_ms = Some(head.headers_ms);
                     exec.response_headers = head.headers;
                     exec.is_sse = head.is_sse;
@@ -2129,7 +2134,21 @@ impl TuiApp {
                         self.response_tab = ResponseTab::Events;
                         self.set_status("SSE stream connected — waiting for events…", false);
                     } else {
-                        self.set_status(format!("HTTP {} received", head.status), false);
+                        match head.status {
+                            crate::protocol::ResponseStatus::Http(code) => {
+                                self.set_status(format!("HTTP {code} received"), false);
+                            }
+                            crate::protocol::ResponseStatus::Grpc(code) => {
+                                self.set_status(
+                                    format!(
+                                        "gRPC {} ({}) received",
+                                        code.canonical_name(),
+                                        code.as_u16()
+                                    ),
+                                    false,
+                                );
+                            }
+                        }
                     }
                 }
                 Vec::new()
@@ -4464,7 +4483,13 @@ impl TuiApp {
         };
 
         let redact = !self.req_reveal_secrets;
-        let curl_cmd = format_as_curl(&plan.request, redact);
+        let curl_cmd = match format_as_curl(&plan.request, redact) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                self.set_status(err.to_string(), true);
+                return Vec::new();
+            }
+        };
         vec![Effect::CopyToClipboard {
             label: if redact {
                 "cURL command (secrets redacted)".to_string()
@@ -4708,8 +4733,10 @@ impl TuiApp {
                 .parsed
                 .shared_block()
                 .is_some_and(|s| s.metadata.contains_key("no-cookie-jar"));
-        if prepared.resolved.cookie_jar.is_none() && !no_cookie_jar {
-            prepared.resolved.cookie_jar = Some(default_cookie_jar_path(&self.ctx.paths));
+        if !no_cookie_jar {
+            prepared
+                .resolved
+                .set_http_cookie_jar_if_unset(default_cookie_jar_path(&self.ctx.paths));
         }
 
         // Safety confirmation for protected environments or destructive methods (Section 30)
@@ -4818,8 +4845,10 @@ impl TuiApp {
                 .parsed
                 .shared_block()
                 .is_some_and(|s| s.metadata.contains_key("no-cookie-jar"));
-        if prepared.resolved.cookie_jar.is_none() && !no_cookie_jar {
-            prepared.resolved.cookie_jar = Some(default_cookie_jar_path(&self.ctx.paths));
+        if !no_cookie_jar {
+            prepared
+                .resolved
+                .set_http_cookie_jar_if_unset(default_cookie_jar_path(&self.ctx.paths));
         }
 
         if let Some(q) = &mut self.active_chain_queue {
