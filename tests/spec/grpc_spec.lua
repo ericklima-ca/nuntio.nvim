@@ -1109,6 +1109,153 @@ describe("gRPC response presentation, chaining, and health checks", function()
   end)
 end)
 
+describe("gRPC syntax highlighting (Tree-sitter extmarks and Vim syntax)", function()
+  local Dividers = require("nuntio.ui.dividers")
+  local Highlights = require("nuntio.ui.highlights")
+
+  it("applies high-priority Tree-sitter override extmarks for GRPC lines and metadata without bleeding into bodies", function()
+    Highlights.setup()
+    local method_hl = vim.api.nvim_get_hl(0, { name = "NuntioMethodGrpc", link = false })
+    assert_true(method_hl.nocombine == true, "NuntioMethodGrpc must set nocombine to prevent URL underline bleed")
+    assert_true(method_hl.bold == true, "NuntioMethodGrpc should be bold")
+    assert_nil(method_hl.bg, "NuntioMethodGrpc must stay foreground-only")
+
+    local reset_hl = vim.api.nvim_get_hl(0, { name = "NuntioSyntaxReset", link = false })
+    assert_true(reset_hl.nocombine == true, "NuntioSyntaxReset must set nocombine")
+    assert_nil(reset_hl.bg, "NuntioSyntaxReset must not force background")
+
+    local var_hl = vim.api.nvim_get_hl(0, { name = "NuntioVariable", link = false })
+    assert_true(var_hl.nocombine == true, "NuntioVariable must set nocombine")
+
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.bo[buf].filetype = "http"
+    local lines = {
+      "@grpc_host = localhost:50051",
+      "",
+      "### 1. Chained gRPC call",
+      "# @name chained_echo",
+      "# GRPC comment must not be highlighted as method",
+      "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/Echo",
+      "x-from-hello: {{hello.response.headers.x-shared-meta}}",
+      "custom.trace.id: trace-42",
+      "x-payload-bin: aGVsbG8=",
+      "",
+      "{",
+      '  "note": "GRPC inside JSON body"',
+      "}",
+      "",
+      "### 2. Scheme-less IPv6 target",
+      "  GRPC [::1]:50051/helloworld.Greeter/SayHello",
+      "",
+      "GRPC literal line inside body must not highlight as method",
+      "",
+      "### 3. Plain HTTP request",
+      "POST https://example.com/items",
+      "",
+      "GRPC inside HTTP body must not highlight as method",
+    }
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    Dividers.render(buf)
+
+    local ns = vim.api.nvim_create_namespace("nuntio_shared_headers")
+    local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+
+    local function find_mark(row, hl_group, expected_text)
+      for _, m in ipairs(marks) do
+        if m[2] == row and m[4].hl_group == hl_group then
+          local slice = lines[row + 1]:sub(m[3] + 1, m[4].end_col)
+          if expected_text == nil or slice == expected_text then
+            return m
+          end
+        end
+      end
+      return nil
+    end
+
+    -- Line 6 (row 5): GRPC {{grpc_host}}/nuntio.test.v1.EchoService/Echo
+    local m_verb = find_mark(5, "NuntioMethodGrpc", "GRPC")
+    assert_not_nil(m_verb, "GRPC verb highlighted with NuntioMethodGrpc")
+    assert_eq(m_verb[3], 0)
+    assert_eq(m_verb[4].end_col, 4)
+    assert_eq(m_verb[4].priority, 135)
+
+    local m_sep = find_mark(5, "NuntioSyntaxReset", " ")
+    assert_not_nil(m_sep, "space after GRPC resets Tree-sitter URL underline")
+    assert_eq(m_sep[3], 4)
+    assert_eq(m_sep[4].end_col, 5)
+
+    local m_target = find_mark(5, "NuntioUrl", "{{grpc_host}}/nuntio.test.v1.EchoService/Echo")
+    assert_not_nil(m_target, "full gRPC target highlighted with NuntioUrl")
+    assert_eq(m_target[4].priority, 130)
+
+    local m_var = find_mark(5, "NuntioVariable", "{{grpc_host}}")
+    assert_not_nil(m_var, "{{grpc_host}} highlighted with NuntioVariable above NuntioUrl")
+    assert_eq(m_var[4].priority, 140)
+
+    -- Line 7 (row 6): x-from-hello: {{hello.response.headers.x-shared-meta}}
+    assert_not_nil(find_mark(6, "NuntioHeaderKey", "x-from-hello"))
+    assert_not_nil(find_mark(6, "NuntioHeaderDelim", ":"))
+    assert_not_nil(find_mark(6, "NuntioVariable", "{{hello.response.headers.x-shared-meta}}"))
+
+    -- Line 8 (row 7): dotted gRPC metadata key
+    assert_not_nil(find_mark(7, "NuntioHeaderKey", "custom.trace.id"))
+    assert_not_nil(find_mark(7, "NuntioHeaderDelim", ":"))
+
+    -- Line 9 (row 8): binary -bin metadata key
+    assert_not_nil(find_mark(8, "NuntioHeaderKey", "x-payload-bin"))
+
+    -- Line 16 (row 15): indented GRPC with IPv6 target
+    assert_not_nil(find_mark(15, "NuntioSyntaxReset", "  "))
+    assert_not_nil(find_mark(15, "NuntioMethodGrpc", "GRPC"))
+    assert_not_nil(find_mark(15, "NuntioUrl", "[::1]:50051/helloworld.Greeter/SayHello"))
+
+    -- Comments and body lines must NOT receive NuntioMethodGrpc
+    assert_nil(find_mark(4, "NuntioMethodGrpc"), "comment line must not highlight GRPC")
+    assert_nil(find_mark(11, "NuntioMethodGrpc"), "JSON body line must not highlight GRPC")
+    assert_nil(find_mark(17, "NuntioMethodGrpc"), "gRPC body line must not highlight GRPC")
+    assert_nil(find_mark(22, "NuntioMethodGrpc"), "HTTP body line must not highlight GRPC")
+
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it("highlights GRPC method, full targets, variables, and dotted metadata in Vim regex syntax", function()
+    vim.cmd("syntax on")
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_set_current_buf(buf)
+    vim.bo[buf].filetype = "http"
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+      "GRPC localhost:50051/helloworld.Greeter/SayHello",
+      "GRPC [::1]:50051/helloworld.Greeter/SayHello",
+      "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/SayHello",
+      "custom.trace.id: abc-123",
+      "https://example.com/items",
+    })
+    vim.cmd("syntax sync fromstart")
+
+    local function syn_at(lnum, col)
+      return vim.fn.synIDattr(vim.fn.synID(lnum, col, 1), "name")
+    end
+
+    assert_eq(syn_at(1, 1), "httpMethodGrpc")
+    assert_eq(syn_at(1, 6), "httpGrpcTarget")
+    assert_eq(syn_at(1, 22), "httpGrpcTarget")
+
+    assert_eq(syn_at(2, 1), "httpMethodGrpc")
+    assert_eq(syn_at(2, 6), "httpGrpcTarget")
+
+    assert_eq(syn_at(3, 1), "httpMethodGrpc")
+    assert_eq(syn_at(3, 6), "httpVariable")
+    assert_eq(syn_at(3, 20), "httpGrpcTarget")
+
+    assert_eq(syn_at(4, 1), "httpHeaderName")
+    assert_eq(syn_at(4, 8), "httpHeaderName")
+
+    assert_eq(syn_at(5, 1), "httpUrl")
+
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+end)
+
 describe("gRPC Neovim native end-to-end integration", function()
   local native_bin = vim.env.NUNTIO_NATIVE_BIN
   local grpc_server_bin = vim.env.NUNTIO_GRPC_TEST_SERVER

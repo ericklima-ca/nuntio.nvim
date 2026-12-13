@@ -22,6 +22,9 @@ local function apply_highlights()
     vim.api.nvim_set_hl(0, name, opts)
   end
 
+  local special_hl = vim.api.nvim_get_hl(0, { name = "Special", link = false })
+  local normal_hl = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
+
   -- HTTP Methods (semantic links, compatible with dark/light/transparent themes)
   set_hl("NuntioMethodGet", { link = "DiagnosticOk" })
   set_hl("NuntioMethodPost", { link = "Function" })
@@ -30,7 +33,16 @@ local function apply_highlights()
   set_hl("NuntioMethodDelete", { link = "DiagnosticError" })
   set_hl("NuntioMethodHead", { link = "DiagnosticInfo" })
   set_hl("NuntioMethodOptions", { link = "Type" })
-  set_hl("NuntioMethodGrpc", { link = "Special" })
+  if special_hl.fg or special_hl.ctermfg then
+    set_hl("NuntioMethodGrpc", {
+      fg = special_hl.fg,
+      ctermfg = special_hl.ctermfg,
+      bold = true,
+      nocombine = true,
+    })
+  else
+    set_hl("NuntioMethodGrpc", { link = "Special" })
+  end
 
   -- HTTP Status Classes (distinct from assertion outcomes)
   set_hl("NuntioStatus1xx", { link = "DiagnosticInfo" })
@@ -68,7 +80,6 @@ local function apply_highlights()
 
   -- Document Decorations & Active/Displayed Indicators
   local title_hl = vim.api.nvim_get_hl(0, { name = "Title", link = false })
-  local special_hl = vim.api.nvim_get_hl(0, { name = "Special", link = false })
   local cl_hl = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false })
 
   set_hl("NuntioBannerUrl", { link = "Comment" })
@@ -136,10 +147,42 @@ local function apply_highlights()
     set_hl("NuntioHeaderDelim", { link = "Delimiter" })
   end
 
+  if normal_hl.fg or normal_hl.ctermfg then
+    set_hl("NuntioSyntaxReset", {
+      fg = normal_hl.fg,
+      ctermfg = normal_hl.ctermfg,
+      nocombine = true,
+    })
+  else
+    set_hl("NuntioSyntaxReset", { nocombine = true })
+  end
+
+  local u_hl = vim.api.nvim_get_hl(0, { name = "@string.special.url", link = false })
+  if not u_hl.fg and not u_hl.ctermfg then
+    u_hl = vim.api.nvim_get_hl(0, { name = "Underlined", link = false })
+  end
+
   set_hl("NuntioDocVar", { link = "Identifier" })
   set_hl("NuntioMetadataTag", { link = "SpecialComment" })
-  set_hl("NuntioVariable", { link = "Special" })
-  set_hl("NuntioUrl", { link = "Underlined" })
+  if special_hl.fg or special_hl.ctermfg then
+    set_hl("NuntioVariable", {
+      fg = special_hl.fg,
+      ctermfg = special_hl.ctermfg,
+      nocombine = true,
+    })
+  else
+    set_hl("NuntioVariable", { link = "Special" })
+  end
+  if u_hl.fg or u_hl.ctermfg then
+    set_hl("NuntioUrl", {
+      fg = u_hl.fg,
+      ctermfg = u_hl.ctermfg,
+      underline = u_hl.underline ~= false,
+      nocombine = true,
+    })
+  else
+    set_hl("NuntioUrl", { link = "Underlined" })
+  end
   set_hl("NuntioOperator", { link = "Operator" })
 
   -- Shared Configuration Block (foreground-only, no full-line background)

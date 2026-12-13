@@ -45,7 +45,7 @@ syn match httpSharedKeyword "\<[Ss]hared\(\s\+each\)\?\>" contained
 
 " Template Variables: {{var}}, {{$uuid}}, etc.
 " penetrates into JSON strings, headers, URLs, and doc variables
-syn match httpVariable "{{.\{-}}}" containedin=@JSON,jsonString,jsonKeyword,httpUrl,httpHeader,httpDocVar,httpMetadata
+syn match httpVariable "{{.\{-}}}" containedin=@JSON,jsonString,jsonKeyword,httpUrl,httpGrpcTarget,httpHeader,httpDocVar,httpMetadata
 
 " HTTP Methods (with distinct per-method colors)
 syn keyword httpMethodGet GET containedin=httpUrl
@@ -57,19 +57,20 @@ syn keyword httpMethodHead HEAD containedin=httpUrl
 syn keyword httpMethodOptions OPTIONS containedin=httpUrl
 syn keyword httpMethodConnect CONNECT containedin=httpUrl
 syn keyword httpMethodTrace TRACE containedin=httpUrl
-syn keyword httpMethodGrpc GRPC containedin=httpUrl
+syn keyword httpMethodGrpc GRPC containedin=httpUrl nextgroup=httpGrpcTarget skipwhite
 
 " HTTP Version
 syn match httpVersion "HTTP\/[0-9]\+\(\.[0-9]\+\)\?"
 
 " URLs and Query Parameters
 syn match httpUrl "\(\(https\?\|grpcs\?\):\/\/\|\/\|}}\zs\/\)[^ \t\r\n]*" contains=httpVariable,httpQueryKey,httpQueryDelimiter
+syn match httpGrpcTarget "\%({{.\{-}}}\|[^ \t\r\n]\)\+" contained contains=httpVariable
 syn match httpQueryDelimiter "[?&=]" contained
 syn match httpQueryKey "[?&]\zs[a-zA-Z0-9_\-]\+" contained
 
-" Headers: Header-Name: value
-syn match httpHeader "^[A-Za-z0-9_\-]\+\s*:" contains=httpHeaderName
-syn match httpHeaderName "^[A-Za-z0-9_\-]\+" contained
+" Headers / gRPC metadata: Header-Name: value (allows dotted gRPC metadata keys)
+syn match httpHeader "^[A-Za-z0-9_.\-]\+\s*:\(\/\/\)\@!" contains=httpHeaderName
+syn match httpHeaderName "^[A-Za-z0-9_.\-]\+" contained
 
 " Simplified Multipart Form Fields: key = value or file = < ./path; type=...
 syn match httpFormParam ";\s*type=[a-zA-Z0-9_\-\.\/]\+" contains=httpFormTypeKey
@@ -121,6 +122,7 @@ hi def link httpMetadataTag NuntioMetadataTag
 hi def link httpVariable NuntioVariable
 hi def link httpHeaderName NuntioHeaderKey
 hi def link httpUrl NuntioUrl
+hi def link httpGrpcTarget NuntioUrl
 hi def link httpQueryDelimiter Delimiter
 hi def link httpQueryKey Identifier
 hi def link httpFormParam Type
