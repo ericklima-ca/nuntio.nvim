@@ -10,6 +10,7 @@ pub mod duration;
 pub mod env;
 pub mod error;
 pub mod executor;
+pub mod grpc;
 pub mod index;
 pub mod jsonpath;
 pub mod load;

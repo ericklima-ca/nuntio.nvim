@@ -1,4 +1,6 @@
 local Env = require("nuntio.env")
+local Grpc = require("nuntio.grpc")
+local Sensitive = require("nuntio.sensitive")
 local Utils = require("nuntio.utils")
 local Vars = require("nuntio.parser.vars")
 
@@ -8,7 +10,10 @@ local function append_errors(target, errors)
   for _, err in ipairs(errors or {}) do
     local found = false
     for _, existing in ipairs(target) do
-      if existing.expression == err.expression then
+      if err.expression and existing.expression == err.expression then
+        found = true
+        break
+      elseif not err.expression and existing.message == err.message and existing.kind == err.kind then
         found = true
         break
       end
@@ -36,11 +41,15 @@ local function unresolved_request_references(text)
   return refs
 end
 
-local function validate_interpolated_fields(url, headers, body, raw_body)
+local function validate_interpolated_fields(url, headers, body, raw_body, metadata_entries)
   local errors = unresolved_request_references(url)
   for key, value in pairs(headers or {}) do
     append_errors(errors, unresolved_request_references(key))
     append_errors(errors, unresolved_request_references(value))
+  end
+  for _, entry in ipairs(metadata_entries or {}) do
+    append_errors(errors, unresolved_request_references(entry.name))
+    append_errors(errors, unresolved_request_references(entry.value))
   end
   if not raw_body then append_errors(errors, unresolved_request_references(body)) end
   return errors
@@ -60,17 +69,22 @@ function M.validate_resolved(resolved)
     resolved.url,
     resolved.headers,
     resolved.validation_body or resolved.body,
-    resolved.raw_body
+    resolved.raw_body,
+    resolved.metadata_entries
   ))
   return #errors == 0, errors
 end
 
 ---@class NuntioResolvedRequest
 ---@field name? string
+---@field protocol "http"|"grpc"
 ---@field method string
 ---@field url string
+---@field grpc_target? { authority: string, security: "plaintext"|"tls", service: string, method: string }
 ---@field http_version? string
 ---@field headers table<string, string>
+---@field metadata_entries? { name: string, value: string, is_binary?: boolean }[]
+---@field secret_values? string[]
 ---@field body string
 ---@field metadata table<string, string[]>
 ---@field assertions string[] Interpolated `# @assert` expressions (shared block first)
@@ -137,46 +151,215 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   local chain = opts.chain
   local interpolation_errors = {}
 
+  local protocol = block.protocol or (block.method and block.method:upper() == "GRPC" and "grpc") or "http"
+
   local merged_vars = M.merge_variables(block, doc_vars, shared_block)
+  local secret_values = {}
+  local secret_seen = {}
+  local function track_secret(val)
+    if type(val) ~= "string" then return end
+    local trimmed = Utils.trim(val)
+    if #trimmed >= 3 and not secret_seen[trimmed] then
+      secret_seen[trimmed] = true
+      secret_values[#secret_values + 1] = trimmed
+    end
+  end
+  for k, v in pairs(merged_vars) do
+    if Sensitive.is_sensitive_name(k) or Sensitive.looks_like_credential(v) then
+      track_secret(v)
+    end
+  end
+  for k, v in pairs(env_vars or {}) do
+    if type(v) == "string" and (Sensitive.is_sensitive_name(k) or Sensitive.looks_like_credential(v)) then
+      track_secret(v)
+    end
+  end
+
+  local function scrub_text(text)
+    local out = tostring(text or "")
+    for _, s in ipairs(secret_values) do
+      if out:find(s, 1, true) then
+        out = out:gsub(vim.pesc(s), "<redacted>")
+      end
+    end
+    return out
+  end
+
   local function interpolate(text)
     local value, errors = Vars.interpolate(text, merged_vars, env_vars, dynamic, nil, chain, opts.request_ctx)
     append_errors(interpolation_errors, errors)
     return value
   end
 
-  -- Interpolate URL
+  local extra_errors = {}
+
+  -- Interpolate URL / gRPC target
   local resolved_url = interpolate(block.url)
-  -- Escape unencoded spaces in URL for curl compatibility
-  resolved_url = resolved_url:gsub(" ", "%%20")
-
-  -- Merge headers case-insensitively: default_headers -> shared_headers -> block_headers
-  local raw_headers = {}
-  local header_case_map = {} -- lowercase -> original key
-
-  local function add_headers(src)
-    for k, v in pairs(src or {}) do
-      local lk = k:lower()
-      local prev_key = header_case_map[lk]
-      if prev_key and prev_key ~= k then
-        raw_headers[prev_key] = nil
-      end
-      header_case_map[lk] = k
-      raw_headers[k] = v
+  local grpc_target = nil
+  if protocol == "grpc" then
+    if block.http_version and block.http_version ~= "" then
+      extra_errors[#extra_errors + 1] = {
+        kind = "grpc",
+        status = "invalid",
+        line = block.icon_line,
+        message = string.format(
+          "HTTP version suffix '%s' is not allowed on GRPC request lines",
+          block.http_version
+        ),
+      }
     end
+    for _, src in ipairs({ shared_block, block }) do
+      if src and src.metadata then
+        for k, _ in pairs(src.metadata) do
+          local ok, reason = Grpc.check_directive(k)
+          if not ok then
+            extra_errors[#extra_errors + 1] = {
+              kind = "grpc_directive",
+              status = "unsupported",
+              line = block.icon_line,
+              message = string.format("unsupported feature '# @%s': %s", k, reason),
+            }
+          end
+        end
+      end
+    end
+    if resolved_url:find("{{", 1, true) then
+      if #unresolved_request_references(resolved_url) == 0 then
+        extra_errors[#extra_errors + 1] = {
+          kind = "grpc_target",
+          status = "invalid",
+          line = block.icon_line,
+          message = "unresolved variable in gRPC target",
+        }
+      end
+    else
+      local parsed_target, target_err = Grpc.parse_target(resolved_url)
+      if target_err then
+        extra_errors[#extra_errors + 1] = {
+          kind = "grpc_target",
+          status = "invalid",
+          line = block.icon_line,
+          message = scrub_text(target_err),
+        }
+      else
+        grpc_target = parsed_target
+      end
+    end
+  else
+    -- Escape unencoded spaces in HTTP URL for curl compatibility
+    resolved_url = resolved_url:gsub(" ", "%%20")
   end
 
-  add_headers(default_headers)
-  if shared_block and shared_block.headers then
-    add_headers(shared_block.headers)
-  end
-  add_headers(block.headers)
-
-  -- Interpolate headers
+  -- Merge headers / gRPC metadata
   local resolved_headers = {}
-  for k, v in pairs(raw_headers) do
-    local hk = interpolate(k)
-    local hv = interpolate(v)
-    resolved_headers[hk] = hv
+  local metadata_entries = nil
+
+  if protocol == "grpc" then
+    local tiers = {}
+    local env_tier = {}
+    for k, v in pairs(default_headers or {}) do
+      env_tier[#env_tier + 1] = { name = k, value = v, line = nil }
+    end
+    table.sort(env_tier, function(a, b) return a.name < b.name end)
+    tiers[#tiers + 1] = env_tier
+
+    if shared_block then
+      local shared_tier = {}
+      if shared_block.headers_list and #shared_block.headers_list > 0 then
+        for _, h in ipairs(shared_block.headers_list) do
+          shared_tier[#shared_tier + 1] = { name = h.name, value = h.value, line = h.line }
+        end
+      else
+        for k, v in pairs(shared_block.headers or {}) do
+          shared_tier[#shared_tier + 1] = { name = k, value = v, line = shared_block.start_line }
+        end
+      end
+      tiers[#tiers + 1] = shared_tier
+    end
+
+    local block_tier = {}
+    if block.headers_list and #block.headers_list > 0 then
+      for _, h in ipairs(block.headers_list) do
+        block_tier[#block_tier + 1] = { name = h.name, value = h.value, line = h.line }
+      end
+    else
+      for k, v in pairs(block.headers or {}) do
+        block_tier[#block_tier + 1] = { name = k, value = v, line = block.icon_line }
+      end
+    end
+    tiers[#tiers + 1] = block_tier
+
+    local merged_list = {}
+    for _, tier in ipairs(tiers) do
+      local tier_resolved = {}
+      local tier_keys = {}
+      for _, h in ipairs(tier) do
+        local hk = interpolate(h.name)
+        local hv = interpolate(h.value)
+        local lk = Utils.trim(hk):lower()
+        tier_keys[lk] = true
+        tier_resolved[#tier_resolved + 1] = { name = hk, value = hv, line = h.line }
+      end
+      if next(tier_keys) ~= nil then
+        local kept = {}
+        for _, existing in ipairs(merged_list) do
+          if not tier_keys[Utils.trim(existing.name):lower()] then
+            kept[#kept + 1] = existing
+          end
+        end
+        for _, item in ipairs(tier_resolved) do
+          kept[#kept + 1] = item
+        end
+        merged_list = kept
+      end
+    end
+
+    metadata_entries = {}
+    for _, h in ipairs(merged_list) do
+      if Sensitive.is_sensitive_name(h.name) or Sensitive.looks_like_credential(h.value) then
+        track_secret(h.value)
+      end
+      local entry, err = Grpc.validate_metadata_entry(h.name, h.value)
+      if err then
+        extra_errors[#extra_errors + 1] = {
+          kind = "grpc_metadata",
+          status = "invalid",
+          line = h.line or block.icon_line,
+          message = scrub_text(err),
+        }
+      else
+        metadata_entries[#metadata_entries + 1] = entry
+        resolved_headers[entry.name] = entry.value
+      end
+    end
+  else
+    -- Merge HTTP headers case-insensitively: default_headers -> shared_headers -> block_headers
+    local raw_headers = {}
+    local header_case_map = {} -- lowercase -> original key
+
+    local function add_headers(src)
+      for k, v in pairs(src or {}) do
+        local lk = k:lower()
+        local prev_key = header_case_map[lk]
+        if prev_key and prev_key ~= k then
+          raw_headers[prev_key] = nil
+        end
+        header_case_map[lk] = k
+        raw_headers[k] = v
+      end
+    end
+
+    add_headers(default_headers)
+    if shared_block and shared_block.headers then
+      add_headers(shared_block.headers)
+    end
+    add_headers(block.headers)
+
+    for k, v in pairs(raw_headers) do
+      local hk = interpolate(k)
+      local hv = interpolate(v)
+      resolved_headers[hk] = hv
+    end
   end
 
   -- Resolve body
@@ -206,11 +389,20 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
         body_text = interpolate(file_content)
       end
     else
-      vim.notify("nuntio: could not read body file: " .. target_path, vim.log.levels.WARN)
+      if protocol == "grpc" then
+        extra_errors[#extra_errors + 1] = {
+          kind = "grpc_body_file",
+          status = "invalid",
+          line = block.icon_line,
+          message = "could not read gRPC body file: " .. target_path,
+        }
+      else
+        vim.notify("nuntio: could not read body file: " .. target_path, vim.log.levels.WARN)
+      end
     end
 
-    -- Infer Content-Type from file extension if not explicitly set
-    if not resolved_headers["Content-Type"] and not resolved_headers["content-type"] then
+    -- Infer Content-Type from file extension if not explicitly set (HTTP only)
+    if protocol == "http" and not resolved_headers["Content-Type"] and not resolved_headers["content-type"] then
       local ext = target_path:match("%.([%w]+)$")
       if ext then
         ext = ext:lower()
@@ -274,29 +466,50 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
     resolved_body = resolved_body:gsub(segment.marker, function() return segment.content end)
   end
   local validation_errors = vim.deepcopy(interpolation_errors)
+  append_errors(validation_errors, extra_errors)
   append_errors(validation_errors, validate_interpolated_fields(
     resolved_url,
     resolved_headers,
     validation_body,
-    raw_body
+    raw_body,
+    metadata_entries
   ))
 
-  -- Auto-infer Content-Type if missing and body exists
-  local has_content_type = false
-  for k, _ in pairs(resolved_headers) do
-    if k:lower() == "content-type" then
-      has_content_type = true
-      break
-    end
-  end
-
-  if not has_content_type and resolved_body ~= "" then
+  if protocol == "grpc" then
     local trimmed_body = Utils.trim(resolved_body)
-    if (trimmed_body:sub(1, 1) == "{" and trimmed_body:sub(-1) == "}") or
-       (trimmed_body:sub(1, 1) == "[" and trimmed_body:sub(-1) == "]") then
-      resolved_headers["Content-Type"] = "application/json"
-    elseif trimmed_body:find("=") and not trimmed_body:find("\n") then
-      resolved_headers["Content-Type"] = "application/x-www-form-urlencoded"
+    if trimmed_body == "" then
+      resolved_body = "{}"
+    elseif not trimmed_body:find("{{", 1, true) then
+      local ok, decode_err = pcall(vim.json.decode, trimmed_body)
+      if not ok then
+        append_errors(validation_errors, {
+          {
+            kind = "grpc_body",
+            status = "invalid",
+            line = block.icon_line,
+            message = "malformed JSON in gRPC request body: " .. scrub_text(tostring(decode_err)),
+          },
+        })
+      end
+    end
+  else
+    -- Auto-infer Content-Type if missing and body exists (HTTP only)
+    local has_content_type = false
+    for k, _ in pairs(resolved_headers) do
+      if k:lower() == "content-type" then
+        has_content_type = true
+        break
+      end
+    end
+
+    if not has_content_type and resolved_body ~= "" then
+      local trimmed_body = Utils.trim(resolved_body)
+      if (trimmed_body:sub(1, 1) == "{" and trimmed_body:sub(-1) == "}") or
+         (trimmed_body:sub(1, 1) == "[" and trimmed_body:sub(-1) == "]") then
+        resolved_headers["Content-Type"] = "application/json"
+      elseif trimmed_body:find("=") and not trimmed_body:find("\n") then
+        resolved_headers["Content-Type"] = "application/x-www-form-urlencoded"
+      end
     end
   end
 
@@ -314,10 +527,14 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
 
   return {
     name = block.name,
+    protocol = protocol,
     method = block.method:upper(),
     url = resolved_url,
+    grpc_target = grpc_target,
     http_version = block.http_version,
     headers = resolved_headers,
+    metadata_entries = metadata_entries,
+    secret_values = secret_values,
     body = resolved_body,
     validation_body = validation_body,
     raw_body = raw_body,

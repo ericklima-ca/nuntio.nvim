@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::jsonpath::extract_value;
-use crate::protocol::ResponseStatus;
+use crate::protocol::{GrpcCode, Protocol, ResponseStatus};
 use crate::transport::ResponseHeader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,6 +316,59 @@ pub fn parse_assertion(raw: &str) -> Result<ParsedAssertion, String> {
         expected: Some(expected),
         expected_raw: Some(rest.to_string()),
     })
+}
+
+/// Parse and validate a `# @assert` expression with protocol-aware rules.
+/// Preserves HTTP assertion syntax unchanged while validating gRPC status assertions
+/// (canonical names on `==`/`!=`, numeric codes only on ordering comparisons).
+pub fn parse_assertion_for_protocol(
+    raw: &str,
+    protocol: Protocol,
+) -> Result<ParsedAssertion, String> {
+    let parsed = parse_assertion(raw)?;
+    if protocol == Protocol::Grpc && parsed.subject == AssertionSubject::Status {
+        match parsed.op {
+            AssertionOp::Gt | AssertionOp::Lt | AssertionOp::Ge | AssertionOp::Le => {
+                match &parsed.expected {
+                    Some(AssertionLiteral::Number(n)) if n.fract() == 0.0 && *n >= 0.0 => {}
+                    Some(AssertionLiteral::String(s)) => {
+                        return Err(format!(
+                            "ordering comparison '{}' on gRPC status cannot use symbolic name '{s}'; use a numeric code (0..=16)",
+                            parsed.op.as_str()
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "ordering comparison '{}' on gRPC status requires a numeric code (0..=16)",
+                            parsed.op.as_str()
+                        ));
+                    }
+                }
+            }
+            AssertionOp::Eq | AssertionOp::Ne => match &parsed.expected {
+                Some(AssertionLiteral::Number(n)) if n.fract() == 0.0 && *n >= 0.0 => {}
+                Some(AssertionLiteral::String(s)) => {
+                    if GrpcCode::from_name(s).is_none() {
+                        return Err(format!(
+                            "invalid gRPC status name '{s}' (expected canonical name such as OK or NOT_FOUND, or a numeric code 0..=16)"
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(
+                        "gRPC status assertion requires a canonical status name (e.g. OK) or numeric code (0..=16)"
+                            .to_string(),
+                    );
+                }
+            },
+            AssertionOp::Exists
+            | AssertionOp::NotExists
+            | AssertionOp::Contains
+            | AssertionOp::NotContains
+            | AssertionOp::Matches => {}
+        }
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone)]

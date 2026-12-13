@@ -76,6 +76,7 @@ local test_files = {
   "tests/spec/curl_spec.lua",
   "tests/spec/curl_import_spec.lua",
   "tests/spec/native_transport_spec.lua",
+  "tests/spec/grpc_spec.lua",
   "tests/spec/ui_spec.lua",
   "tests/spec/ui_overhaul_spec.lua",
   "tests/spec/json_explorer_spec.lua",
