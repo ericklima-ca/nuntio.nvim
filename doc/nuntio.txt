@@ -831,6 +831,29 @@ ASSERTIONS & CHAINING                                 *nuntio-grpc-assertions*
 - Unasserted gRPC prerequisites require status `OK (0)`. Prerequisites with
   explicit `# @assert` directives follow their assertion results.
 
+REFLECTION & LOCAL-SCHEMA LSP COMPLETION                *nuntio-grpc-lsp*
+
+Nuntio's in-process LSP provides non-blocking completion and hover for `GRPC`
+blocks using `nuntio grpc introspect --stdio` (auth metadata is transmitted
+over stdin, never process `argv`):
+  - Target line: service names (`GRPC host:port/<service>/`) and method names
+    (`GRPC host:port/pkg.Service/<method>`) with unary methods sorted first.
+  - Request JSON body: canonical protobuf `json_name` fields, nested message
+    objects, enum value names, and canonical JSON placeholders (64-bit integer
+    strings, repeated arrays, maps, and Well-Known Types).
+  - Hover: RPC mode and input/output message field summaries on cached targets.
+
+Trust & caching policy (`opts.grpc.lsp_reflection`):
+  - Local `# @proto` / `# @protoset` schemas always introspect offline with
+    file mtime/size auto-invalidation.
+  - Loopback endpoints (`localhost`, `127.0.0.1`, `[::1]`) reflect
+    automatically in background when `trust_localhost = true` (default).
+  - Remote non-localhost endpoints never reflect on keystrokes unless
+    explicitly trusted with `:Nuntio grpc trust` / `:Nuntio grpc introspect`
+    (or `auto_reflect_remote = true`).
+  - Commands: `:Nuntio grpc introspect`, `:Nuntio grpc trust`,
+    `:Nuntio grpc status`, `:Nuntio grpc clear`.
+
 HEALTH DIAGNOSTICS                                        *nuntio-grpc-health*
 
 Run `:checkhealth nuntio` to inspect:
