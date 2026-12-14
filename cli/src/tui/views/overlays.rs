@@ -372,15 +372,14 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         };
                         let phase_color = if exec.phase.is_active() {
                             theme.streaming
-                        } else if exec.status.is_some_and(|s| s < 400) {
+                        } else if let Some(resp_status) = exec.response_status {
+                            theme.response_status_color(resp_status)
+                        } else if exec.is_success_status() {
                             theme.success
                         } else {
                             theme.error
                         };
-                        let status_or_phase = match exec.status {
-                            Some(code) if !exec.phase.is_active() => format!("{code:<9}"),
-                            _ => format!("{:<9}", exec.phase.label()),
-                        };
+                        let status_or_phase = exec.compact_status_badge();
                         let dur = if exec.phase.is_active() {
                             format_duration_clock(exec.elapsed_ms())
                         } else {

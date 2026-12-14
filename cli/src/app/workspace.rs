@@ -344,11 +344,95 @@ pub fn static_validate_request(
     mode: TransportMode,
 ) -> RequestValidationState {
     let shared = doc.shared_block();
-    let check_block = |b: &RequestBlock| -> Option<RequestValidationState> {
+    let is_grpc = block.protocol == crate::protocol::Protocol::Grpc;
+
+    if is_grpc && mode == TransportMode::Curl {
+        return RequestValidationState::Unsupported {
+            line: block.icon_line,
+            feature: "GRPC".to_string(),
+            detail: "gRPC requires native transport (unsupported with --transport curl)"
+                .to_string(),
+        };
+    }
+
+    if is_grpc
+        && let Some(ver) = &block.http_version
+        && !ver.is_empty()
+    {
+        return RequestValidationState::Unsupported {
+            line: block.icon_line,
+            feature: ver.clone(),
+            detail: "HTTP version suffix is not allowed on GRPC request lines".to_string(),
+        };
+    }
+
+    let check_block = |b: &RequestBlock, is_shared_src: bool| -> Option<RequestValidationState> {
         for (key, entries) in &b.metadata {
             let Some(first) = entries.first() else {
                 continue;
             };
+            if is_grpc {
+                if matches!(
+                    key.as_str(),
+                    "assert"
+                        | "prompt"
+                        | "secret"
+                        | "env-json-key"
+                        | "env-header-key"
+                        | "jq"
+                        | "proto"
+                        | "proto-import"
+                        | "protoset"
+                ) {
+                    if key == "assert" {
+                        for entry in entries {
+                            if !entry.value.contains("{{")
+                                && let Err(err) = crate::assertions::parse_assertion(&entry.value)
+                            {
+                                return Some(RequestValidationState::Warning {
+                                    message: format!(
+                                        "line {}: invalid # @assert: {err}",
+                                        entry.line
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let feature = format!("# @{key}");
+                let detail = match key.as_str() {
+                    "load" | "data" | "scenario" | "steps" | "think" | "load-mix" => {
+                        "load-testing directives are not supported for gRPC requests".to_string()
+                    }
+                    "cookie-jar" | "no-cookie-jar" => {
+                        format!("{feature} is an HTTP cookie directive and is unsupported for gRPC")
+                    }
+                    k if k.starts_with("curl-") => {
+                        format!("{feature} is a curl directive and is unsupported for gRPC")
+                    }
+                    _ => format!("directive '{feature}' is not supported for gRPC requests"),
+                };
+                return Some(RequestValidationState::Unsupported {
+                    line: first.line,
+                    feature,
+                    detail,
+                });
+            }
+
+            if matches!(key.as_str(), "proto" | "proto-import" | "protoset") {
+                if is_shared_src {
+                    // Shared gRPC schema directives are safely ignored by HTTP blocks in mixed documents.
+                    continue;
+                }
+                let feature = format!("# @{key}");
+                return Some(RequestValidationState::Unsupported {
+                    line: first.line,
+                    feature: feature.clone(),
+                    detail: format!("{feature} is gRPC-only and not supported for HTTP requests"),
+                });
+            }
+
             if matches!(
                 key.as_str(),
                 "no-cookie-jar"
@@ -408,11 +492,11 @@ pub fn static_validate_request(
     };
 
     if let Some(s) = shared
-        && let Some(err) = check_block(s)
+        && let Some(err) = check_block(s, true)
     {
         return err;
     }
-    if let Some(err) = check_block(block) {
+    if let Some(err) = check_block(block, false) {
         return err;
     }
 

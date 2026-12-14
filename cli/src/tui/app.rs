@@ -44,7 +44,8 @@ use crate::load::{
     PreparedLoadTest, format_duration_short, format_load_report, is_load_block,
     parse_load_duration_ms, prepare_load_test,
 };
-use crate::redact::{redact_header_value, redact_url};
+use crate::protocol::{GrpcSchemaConfig, Protocol, ResponseStatus};
+use crate::redact::{redact_metadata_value, redact_url};
 use crate::resolver::{
     PromptSpec, ResolveContext, collect_prompt_specs, format_as_curl, merge_variables,
     resolve_request_plan,
@@ -326,9 +327,11 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
 /// Non-mutating resolved request preview computed for the `Preview` tab.
 #[derive(Debug, Clone)]
 pub struct ResolvedPreview {
+    pub protocol: Protocol,
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    pub grpc_schema: Option<GrpcSchemaConfig>,
     pub body_preview: String,
     pub body_bytes: usize,
     pub assertions: Vec<String>,
@@ -338,6 +341,14 @@ pub struct ResolvedPreview {
     pub prompt_vars: Vec<PromptSpec>,
     pub load_banner: Option<String>,
     pub error: Option<String>,
+}
+
+/// One row rendered in the Response Headers / Metadata tab (supporting separated gRPC Initial Metadata & Trailers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataDisplayRow {
+    pub is_section_header: bool,
+    pub name: String,
+    pub value: String,
 }
 
 /// Explicitly approved multi-step request chain running sequentially in the TUI.
@@ -1362,10 +1373,12 @@ impl TuiApp {
         self.req_reveal_secrets = false;
 
         // Normalize RequestTab for the selected block (plan blocks don't have Params/Headers/Body/Preview;
-        // regular requests don't show the Load tab unless they carry load directives).
+        // gRPC blocks omit Params; regular requests don't show the Load tab unless they carry load directives).
         if let Some((_, req)) = self.selected_request() {
             let tabs = if req.block.is_plan {
                 &RequestTab::LOAD_PLAN[..]
+            } else if req.block.protocol == Protocol::Grpc {
+                &RequestTab::GRPC[..]
             } else if is_load_block(&req.block) {
                 &RequestTab::LOAD_HTTP[..]
             } else {
@@ -1406,8 +1419,25 @@ impl TuiApp {
     pub fn request_tabs_for_selected(&self) -> &'static [RequestTab] {
         match self.selected_request() {
             Some((_, req)) if req.block.is_plan => &RequestTab::LOAD_PLAN,
+            Some((_, req)) if req.block.protocol == Protocol::Grpc => &RequestTab::GRPC,
             Some((_, req)) if is_load_block(&req.block) => &RequestTab::LOAD_HTTP,
             _ => &RequestTab::ALL,
+        }
+    }
+
+    pub fn selected_request_is_grpc(&self) -> bool {
+        self.selected_request()
+            .is_some_and(|(_, req)| req.block.protocol == Protocol::Grpc)
+    }
+
+    pub fn current_inspected_is_grpc(&self) -> bool {
+        match &self.inspected_response {
+            Some(InspectedResponse::Live(id)) => {
+                self.executions.get(id).is_some_and(LiveExecution::is_grpc)
+            }
+            Some(InspectedResponse::Historical(detail)) => detail.record.protocol == Protocol::Grpc,
+            Some(InspectedResponse::LoadBenchmark(_)) => false,
+            None => self.selected_request_is_grpc(),
         }
     }
 
@@ -1698,12 +1728,12 @@ impl TuiApp {
             &doc.abs_path,
             &resolve_ctx,
         );
-        // When Native mode rejects `# @curl-*` or `HTTP/3`, still resolve the URL/headers in
+        // When Native mode rejects HTTP `# @curl-*` or `HTTP/3`, still resolve the URL/headers in
         // preview-only mode so the user can inspect the interpolated request without seeing a
-        // duplicate copy of the top `! UNSUPPORTED` banner.
+        // duplicate copy of the top `! UNSUPPORTED` banner. Never fall back to Curl for gRPC.
         let plan_result = match plan_result {
             Err(crate::error::NuntioError::UnsupportedFeature { .. })
-                if mode == TransportMode::Native =>
+                if mode == TransportMode::Native && final_block.protocol == Protocol::Http =>
             {
                 let curl_preview_ctx = ResolveContext {
                     mode: TransportMode::Curl,
@@ -1723,6 +1753,9 @@ impl TuiApp {
         };
         match plan_result {
             Ok(plan) => {
+                let protocol = plan.request.protocol();
+                let grpc_schema = plan.request.grpc_schema().cloned();
+                let scrubber = plan.request.secret_scrubber();
                 let raw_target = plan.request.target_display();
                 let url = if self.req_reveal_secrets {
                     raw_target
@@ -1737,7 +1770,7 @@ impl TuiApp {
                         let v = if self.req_reveal_secrets {
                             h.value.clone()
                         } else {
-                            redact_header_value(&h.name, &h.value)
+                            redact_metadata_value(&h.name, &h.value, Some(&scrubber))
                         };
                         (h.name.clone(), v)
                     })
@@ -1766,9 +1799,11 @@ impl TuiApp {
                     )
                 });
                 Some(ResolvedPreview {
+                    protocol,
                     method: plan.request.method_label().to_string(),
                     url,
                     headers,
+                    grpc_schema,
                     body_preview,
                     body_bytes,
                     assertions: plan.assertions,
@@ -1781,9 +1816,11 @@ impl TuiApp {
                 })
             }
             Err(err) => Some(ResolvedPreview {
+                protocol: eff_block.protocol,
                 method: eff_block.method,
                 url: eff_block.url,
                 headers: Vec::new(),
+                grpc_schema: None,
                 body_preview: String::new(),
                 body_bytes: 0,
                 assertions: Vec::new(),
@@ -2115,6 +2152,8 @@ impl TuiApp {
                 );
                 if let Some(exec) = self.executions.get_mut(&execution_id) {
                     exec.status = head.http_status();
+                    exec.response_status = Some(head.status);
+                    exec.grpc_message = head.grpc_message().map(str::to_string);
                     exec.http_version = if head.http_version.is_empty() {
                         None
                     } else {
@@ -2122,6 +2161,7 @@ impl TuiApp {
                     };
                     exec.headers_ms = Some(head.headers_ms);
                     exec.response_headers = head.headers;
+                    exec.response_trailers = head.trailers;
                     exec.is_sse = head.is_sse;
                     exec.phase = if head.is_sse {
                         ExecutionPhase::Streaming
@@ -2210,7 +2250,7 @@ impl TuiApp {
 
                 let status_text;
                 let mut is_err;
-                let exec_status;
+                let exec_response_status;
                 if let Some(exec) = self.executions.get_mut(&execution_id) {
                     exec.total_ms = Some(total_ms);
                     exec.received_bytes = received_bytes;
@@ -2226,18 +2266,41 @@ impl TuiApp {
                     exec.redirect_written = redirect_written.clone();
                     exec.jq_applied = jq_applied.clone();
                     exec.post_warnings = post_warnings.clone();
-                    exec_status = exec.status;
+                    exec_response_status = exec.response_status;
 
                     match completion {
                         ExecutionCompletion::Closed => {
                             exec.phase = ExecutionPhase::Completed;
                             exec.eligible_for_dependency = chain_entry.is_some();
-                            let mut parts = vec![format!(
-                                "Completed HTTP {} in {total_ms}ms ({received_bytes} B)",
-                                exec.status
-                                    .map(|s| s.to_string())
-                                    .unwrap_or_else(|| "-".into())
-                            )];
+                            let completed_headline = match exec.response_status {
+                                Some(ResponseStatus::Grpc(code)) => {
+                                    let mut base = format!(
+                                        "Completed {} in {total_ms}ms ({received_bytes} B)",
+                                        ResponseStatus::Grpc(code).display_name()
+                                    );
+                                    if let Some(msg) = exec
+                                        .grpc_message
+                                        .as_deref()
+                                        .filter(|m| !m.trim().is_empty())
+                                    {
+                                        base.push_str(": ");
+                                        base.push_str(&sanitize_terminal_inline(msg));
+                                    }
+                                    base
+                                }
+                                Some(ResponseStatus::Http(code)) => {
+                                    format!(
+                                        "Completed HTTP {code} in {total_ms}ms ({received_bytes} B)"
+                                    )
+                                }
+                                None => format!(
+                                    "Completed HTTP {} in {total_ms}ms ({received_bytes} B)",
+                                    exec.status
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| "-".into())
+                                ),
+                            };
+                            let mut parts = vec![completed_headline];
                             is_err = false;
                             if let Some(ref a) = assertions {
                                 if a.all_passed() {
@@ -2322,7 +2385,11 @@ impl TuiApp {
                     .and_then(|c| c.in_flight_exec_id.as_deref())
                     == Some(execution_id.as_str())
                 {
-                    return self.advance_active_chain(completion, exec_status, assertions.as_ref());
+                    return self.advance_active_chain(
+                        completion,
+                        exec_response_status,
+                        assertions.as_ref(),
+                    );
                 }
 
                 Vec::new()
@@ -2806,6 +2873,7 @@ impl TuiApp {
         // inner.y + 2..: tab content
         let tabs_y = rect.y + 2;
         let tabs_slice = self.request_tabs_for_selected();
+        let req_is_grpc = self.selected_request_is_grpc();
         if row == tabs_y && col > rect.x && col < rect.x + rect.width.saturating_sub(1) {
             let rel_x = (col - (rect.x + 1)) as usize;
             let mut cursor = 0usize;
@@ -2813,7 +2881,7 @@ impl TuiApp {
                 let w = if tab == RequestTab::Load && self.selected_load_override_count() > 0 {
                     5
                 } else {
-                    tab.title().len()
+                    tab.title_for(req_is_grpc).len()
                 };
                 if rel_x >= cursor && rel_x < cursor + w + 2 {
                     self.request_tab = tab;
@@ -2906,6 +2974,7 @@ impl TuiApp {
             return;
         }
         let has_events = self.current_inspected_live().is_some_and(|e| e.is_sse);
+        let resp_is_grpc = self.current_inspected_is_grpc();
         let tabs_slice: &[ResponseTab] = if has_events {
             &ResponseTab::WITH_SSE
         } else {
@@ -2924,7 +2993,7 @@ impl TuiApp {
                         format!("Tests ({} FAIL)", a.failed).len()
                     }
                 } else {
-                    tab.title().len()
+                    tab.title_for(resp_is_grpc).len()
                 };
                 if rel_x >= cursor && rel_x < cursor + label_len + 2 {
                     self.response_tab = tab;
@@ -4427,6 +4496,10 @@ impl TuiApp {
             self.set_status("Select a request to copy as cURL", true);
             return Vec::new();
         };
+        if req.block.protocol == Protocol::Grpc {
+            self.set_status("Copy as curl is not available for gRPC requests.", true);
+            return Vec::new();
+        }
         let eff_block = apply_overrides_to_block(&req.block, self.selected_override());
         let mut final_block = eff_block;
         if let Some(proj) = &self.active_project
@@ -4616,12 +4689,18 @@ impl TuiApp {
             self.set_status("Select a request before executing", true);
             return Vec::new();
         };
-        if req.block.protocol == crate::protocol::Protocol::Grpc {
-            self.set_status(
-                "gRPC is currently available through nuntio run and the Neovim native transport.",
-                true,
-            );
-            return Vec::new();
+        if req.block.protocol == Protocol::Grpc {
+            if is_load_block(&req.block) {
+                self.set_status("Load testing is not supported for gRPC requests.", true);
+                return Vec::new();
+            }
+            if self.effective_config.transport.value == TransportMode::Curl {
+                self.set_status(
+                    "gRPC requires native transport. Switch transport to Native (S -> t or :Switch transport).",
+                    true,
+                );
+                return Vec::new();
+            }
         }
         if is_load_block(&req.block) {
             self.open_confirm_load_test();
@@ -4651,12 +4730,13 @@ impl TuiApp {
             &self.chain_store,
         ) {
             Ok(prereqs) if !prereqs.is_empty() => {
-                if prereqs
-                    .iter()
-                    .any(|&idx| doc.parsed.blocks[idx].protocol == crate::protocol::Protocol::Grpc)
+                if self.effective_config.transport.value == TransportMode::Curl
+                    && prereqs
+                        .iter()
+                        .any(|&idx| doc.parsed.blocks[idx].protocol == Protocol::Grpc)
                 {
                     self.set_status(
-                        "gRPC is currently available through nuntio run and the Neovim native transport.",
+                        "gRPC prerequisite requires native transport. Switch transport to Native (S -> t or :Switch transport).",
                         true,
                     );
                     return Vec::new();
@@ -4877,7 +4957,7 @@ impl TuiApp {
     fn advance_active_chain(
         &mut self,
         completion: ExecutionCompletion,
-        status: Option<u16>,
+        response_status: Option<ResponseStatus>,
         assertions: Option<&AssertionSummary>,
     ) -> Vec<Effect> {
         let Some(mut chain) = self.active_chain_queue.take() else {
@@ -4891,16 +4971,22 @@ impl TuiApp {
             return Vec::new();
         }
 
-        // A prerequisite finished — verify eligibility & success before advancing!
+        // A prerequisite finished — verify protocol-aware eligibility & success before advancing!
         let prereq_failed = completion != ExecutionCompletion::Closed
             || assertions.is_some_and(|a| !a.all_passed())
-            || (assertions.is_none() && status.is_some_and(|s| (400..=599).contains(&s)));
+            || (assertions.is_none()
+                && response_status.is_some_and(ResponseStatus::is_dependency_failure));
         if prereq_failed {
             let step_desc = finished_idx
                 .map(|idx| format!("block #{idx}"))
                 .unwrap_or_else(|| "prerequisite".to_string());
+            let status_hint = response_status
+                .map(|s| format!(" ({})", s.display_name()))
+                .unwrap_or_default();
             self.set_status(
-                format!("Chain aborted: prerequisite ({step_desc}) failed or was cancelled"),
+                format!(
+                    "Chain aborted: prerequisite ({step_desc}) failed{status_hint} or was cancelled"
+                ),
                 true,
             );
             return Vec::new();
@@ -5060,11 +5146,18 @@ impl TuiApp {
                     }
                 }
                 ResponseTab::Headers => {
-                    let hdrs = self.current_response_headers_display();
-                    if let Some((name, val)) = hdrs.get(self.response_header_selected) {
+                    let rows = self.current_response_metadata_rows();
+                    if let Some(row) = rows.get(self.response_header_selected)
+                        && !row.is_section_header
+                    {
+                        let kind = if self.current_inspected_is_grpc() {
+                            "metadata"
+                        } else {
+                            "header"
+                        };
                         return vec![Effect::CopyToClipboard {
-                            label: format!("header '{name}'"),
-                            text: format!("{name}: {val}"),
+                            label: format!("{kind} '{}'", row.name),
+                            text: format!("{}: {}", row.name, row.value),
                         }];
                     }
                 }
@@ -5096,12 +5189,13 @@ impl TuiApp {
                 .map(|e| {
                     e.response_headers
                         .iter()
+                        .chain(e.response_trailers.iter())
                         .map(|h| {
-                            let raw = String::from_utf8_lossy(&h.value).into_owned();
+                            let raw = h.canonical_text();
                             let val = if self.response_reveal_secrets {
                                 raw
                             } else {
-                                redact_header_value(&h.name, &raw)
+                                redact_metadata_value(&h.name, &raw, None)
                             };
                             (h.name.clone(), val)
                         })
@@ -5115,6 +5209,66 @@ impl TuiApp {
                 .collect(),
             Some(InspectedResponse::LoadBenchmark(_)) | None => Vec::new(),
         }
+    }
+
+    /// Structured rows for the Response Headers / Metadata tab, preserving separation between
+    /// gRPC Initial Metadata and Trailers on live responses.
+    pub fn current_response_metadata_rows(&self) -> Vec<MetadataDisplayRow> {
+        if let Some(InspectedResponse::Live(id)) = &self.inspected_response
+            && let Some(e) = self.executions.get(id)
+            && e.is_grpc()
+        {
+            if e.response_headers.is_empty() && e.response_trailers.is_empty() {
+                return Vec::new();
+            }
+            let mut rows = Vec::new();
+            rows.push(MetadataDisplayRow {
+                is_section_header: true,
+                name: format!("── Initial Metadata ({}) ──", e.response_headers.len()),
+                value: String::new(),
+            });
+            for h in &e.response_headers {
+                let raw = h.canonical_text();
+                let value = if self.response_reveal_secrets {
+                    raw
+                } else {
+                    redact_metadata_value(&h.name, &raw, None)
+                };
+                rows.push(MetadataDisplayRow {
+                    is_section_header: false,
+                    name: h.name.clone(),
+                    value,
+                });
+            }
+            rows.push(MetadataDisplayRow {
+                is_section_header: true,
+                name: format!("── Trailers ({}) ──", e.response_trailers.len()),
+                value: String::new(),
+            });
+            for h in &e.response_trailers {
+                let raw = h.canonical_text();
+                let value = if self.response_reveal_secrets {
+                    raw
+                } else {
+                    redact_metadata_value(&h.name, &raw, None)
+                };
+                rows.push(MetadataDisplayRow {
+                    is_section_header: false,
+                    name: h.name.clone(),
+                    value,
+                });
+            }
+            return rows;
+        }
+
+        self.current_response_headers_display()
+            .into_iter()
+            .map(|(name, value)| MetadataDisplayRow {
+                is_section_header: false,
+                name,
+                value,
+            })
+            .collect()
     }
 
     pub fn visible_sse_event_count(&self) -> usize {
@@ -5178,7 +5332,9 @@ impl TuiApp {
                 &base_detail.record.id[..base_detail.record.id.len().min(8)],
                 base_detail.record.started_at
             ),
+            protocol: base_detail.record.protocol,
             status: base_detail.record.status,
+            grpc_status: base_detail.record.grpc_status,
             total_ms: base_detail.record.total_ms,
             headers: base_detail
                 .response_headers
@@ -5198,24 +5354,24 @@ impl TuiApp {
                         "live {}",
                         &live.snapshot.id[..live.snapshot.id.len().min(8)]
                     ),
+                    protocol: live.protocol(),
                     status: live.status,
+                    grpc_status: live.grpc_code().map(|c| c.as_u16()),
                     total_ms: live.total_ms,
                     headers: live
                         .response_headers
                         .iter()
-                        .map(|h| {
-                            (
-                                h.name.clone(),
-                                String::from_utf8_lossy(&h.value).into_owned(),
-                            )
-                        })
+                        .chain(live.response_trailers.iter())
+                        .map(|h| (h.name.clone(), h.canonical_text()))
                         .collect(),
                     body: Some(live.retained_body.clone()),
                 }
             }
             Some(InspectedResponse::Historical(curr)) => ResponseDiffSnapshot {
                 label: format!("hist {}", &curr.record.id[..curr.record.id.len().min(8)]),
+                protocol: curr.record.protocol,
                 status: curr.record.status,
+                grpc_status: curr.record.grpc_status,
                 total_ms: curr.record.total_ms,
                 headers: curr
                     .response_headers
@@ -5225,7 +5381,7 @@ impl TuiApp {
                 body: curr.response_payload.clone(),
             },
             Some(InspectedResponse::LoadBenchmark(_)) | None => {
-                self.set_status("No active HTTP response to compare against", true);
+                self.set_status("No active response to compare against", true);
                 return;
             }
         };
@@ -7232,6 +7388,10 @@ impl TuiApp {
             );
             return;
         };
+        if req.block.protocol == Protocol::Grpc {
+            self.set_status("Load testing is not supported for gRPC requests.", true);
+            return;
+        }
         let request_dir = doc
             .abs_path
             .parent()

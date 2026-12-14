@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::app::sanitize::sanitize_terminal_text;
-use crate::redact::redact_header_value;
+use crate::protocol::{GrpcCode, Protocol, ResponseStatus};
+use crate::redact::redact_metadata_value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffLineKind {
@@ -20,10 +21,30 @@ pub struct DiffLine {
 #[derive(Debug, Clone)]
 pub struct ResponseDiffSnapshot {
     pub label: String,
+    pub protocol: Protocol,
     pub status: Option<u16>,
+    pub grpc_status: Option<u16>,
     pub total_ms: Option<u64>,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+}
+
+impl ResponseDiffSnapshot {
+    fn status_display(&self) -> String {
+        match self.protocol {
+            Protocol::Grpc => self
+                .grpc_status
+                .map(|c| {
+                    ResponseStatus::Grpc(GrpcCode::from_u16(c).unwrap_or(GrpcCode::Unknown))
+                        .display_name()
+                })
+                .unwrap_or_else(|| "-".into()),
+            Protocol::Http => self
+                .status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "-".into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -53,39 +74,24 @@ pub fn compute_response_diff(
         text: format!("+++ {} (current)", sanitize_terminal_text(&right.label)),
     });
 
-    // Status comparison
-    if left.status != right.status {
+    // Status comparison (protocol-aware for HTTP and gRPC)
+    let left_status = left.status_display();
+    let right_status = right.status_display();
+    if left_status != right_status {
         lines.push(DiffLine {
             kind: DiffLineKind::Removed,
-            text: format!(
-                "- Status: {}",
-                left.status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "-".into())
-            ),
+            text: format!("- Status: {left_status}"),
         });
         lines.push(DiffLine {
             kind: DiffLineKind::Added,
-            text: format!(
-                "+ Status: {}",
-                right
-                    .status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "-".into())
-            ),
+            text: format!("+ Status: {right_status}"),
         });
         removed_count += 1;
         added_count += 1;
     } else {
         lines.push(DiffLine {
             kind: DiffLineKind::Context,
-            text: format!(
-                "  Status: {} (unchanged)",
-                right
-                    .status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "-".into())
-            ),
+            text: format!("  Status: {right_status} (unchanged)"),
         });
     }
 
@@ -104,24 +110,29 @@ pub fn compute_response_diff(
         ),
     });
 
-    // Sanitized header comparison
+    // Sanitized header / metadata comparison
+    let is_grpc = left.protocol == Protocol::Grpc || right.protocol == Protocol::Grpc;
     lines.push(DiffLine {
         kind: DiffLineKind::Header,
-        text: "== Headers (sanitized) ==".to_string(),
+        text: if is_grpc {
+            "== Metadata & Trailers (sanitized) ==".to_string()
+        } else {
+            "== Headers (sanitized) ==".to_string()
+        },
     });
     let mut left_hdrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (k, v) in &left.headers {
         left_hdrs
             .entry(k.to_ascii_lowercase())
             .or_default()
-            .push(sanitize_terminal_text(&redact_header_value(k, v)));
+            .push(sanitize_terminal_text(&redact_metadata_value(k, v, None)));
     }
     let mut right_hdrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (k, v) in &right.headers {
         right_hdrs
             .entry(k.to_ascii_lowercase())
             .or_default()
-            .push(sanitize_terminal_text(&redact_header_value(k, v)));
+            .push(sanitize_terminal_text(&redact_metadata_value(k, v, None)));
     }
 
     let mut all_keys: Vec<String> = left_hdrs.keys().chain(right_hdrs.keys()).cloned().collect();
@@ -302,7 +313,9 @@ mod tests {
     fn diffs_status_redacted_headers_and_json_body() {
         let base = ResponseDiffSnapshot {
             label: "exec-1".into(),
+            protocol: Protocol::Http,
             status: Some(200),
+            grpc_status: None,
             total_ms: Some(50),
             headers: vec![
                 ("Authorization".into(), "Bearer secret-1".into()),
@@ -312,7 +325,9 @@ mod tests {
         };
         let curr = ResponseDiffSnapshot {
             label: "exec-2".into(),
+            protocol: Protocol::Http,
             status: Some(201),
+            grpc_status: None,
             total_ms: Some(40),
             headers: vec![
                 ("Authorization".into(), "Bearer secret-2".into()),
@@ -336,5 +351,47 @@ mod tests {
         assert!(all.contains("+ x-version: 2"));
         assert!(all.contains("\"count\": 1"));
         assert!(all.contains("\"count\": 2"));
+    }
+
+    #[test]
+    fn diffs_grpc_status_and_redacted_metadata_without_http_status_confusion() {
+        let base = ResponseDiffSnapshot {
+            label: "grpc-1".into(),
+            protocol: Protocol::Grpc,
+            status: Some(200),
+            grpc_status: Some(0),
+            total_ms: Some(12),
+            headers: vec![
+                ("authorization".into(), "Bearer secret-grpc-token".into()),
+                ("x-trailer".into(), "alpha".into()),
+            ],
+            body: Some(br#"{"message":"Hello"}"#.to_vec()),
+        };
+        let curr = ResponseDiffSnapshot {
+            label: "grpc-2".into(),
+            protocol: Protocol::Grpc,
+            status: Some(200),
+            grpc_status: Some(5),
+            total_ms: Some(15),
+            headers: vec![
+                ("authorization".into(), "Bearer secret-grpc-token-2".into()),
+                ("x-trailer".into(), "beta".into()),
+            ],
+            body: Some(Vec::new()),
+        };
+
+        let diff = compute_response_diff(&base, &curr);
+        let all: String = diff
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("- Status: gRPC OK (0)"), "{all}");
+        assert!(all.contains("+ Status: gRPC NOT_FOUND (5)"), "{all}");
+        assert!(all.contains("Metadata & Trailers"), "{all}");
+        assert!(!all.contains("secret-grpc-token"), "{all}");
+        assert!(all.contains("- x-trailer: alpha"), "{all}");
+        assert!(all.contains("+ x-trailer: beta"), "{all}");
     }
 }

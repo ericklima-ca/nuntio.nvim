@@ -24,10 +24,9 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
     let (mut title, has_events) = match &app.inspected_response {
         Some(InspectedResponse::Live(id)) => {
             if let Some(exec) = app.executions.get(id) {
-                let status_part = match exec.status {
-                    Some(code) => format!("{code}"),
-                    None => exec.phase.label().to_string(),
-                };
+                let status_part = exec
+                    .display_status()
+                    .unwrap_or_else(|| exec.phase.label().to_string());
                 let time_part = if exec.phase.is_active() {
                     format_duration_clock(exec.elapsed_ms())
                 } else {
@@ -111,6 +110,7 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
+    let resp_is_grpc = app.current_inspected_is_grpc();
     let tab_titles: Vec<Line<'_>> = tabs_slice
         .iter()
         .map(|t| {
@@ -124,7 +124,7 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
                 };
                 Line::from(badge)
             } else {
-                Line::from(t.title())
+                Line::from(t.title_for(resp_is_grpc))
             }
         })
         .collect();
@@ -253,9 +253,39 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         return;
     }
 
-    // Optional info strip (search bar, filter indicator, truncation warning, JSONPath breadcrumb)
+    // Optional info strip (gRPC status banner, search bar, filter indicator, truncation warning, JSONPath breadcrumb)
     let searching = matches!(app.active_input, Some((InputPurpose::ResponseSearch, _)));
     let mut banners: Vec<Line<'_>> = Vec::new();
+    if let InspectedResponse::Live(id) = inspected
+        && let Some(exec) = app.executions.get(id)
+        && let Some(code) = exec.grpc_code()
+    {
+        let msg_opt = exec
+            .grpc_message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        if code != crate::protocol::GrpcCode::Ok || msg_opt.is_some() {
+            let status_color =
+                theme.response_status_color(crate::protocol::ResponseStatus::Grpc(code));
+            let mut spans = vec![Span::styled(
+                format!(
+                    " {} ",
+                    crate::protocol::ResponseStatus::Grpc(code).display_name()
+                ),
+                Style::default()
+                    .fg(status_color)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if let Some(msg) = msg_opt {
+                spans.push(Span::styled(
+                    format!("— {}", sanitize_terminal_inline(msg)),
+                    Style::default().fg(theme.foreground),
+                ));
+            }
+            banners.push(Line::from(spans));
+        }
+    }
     if searching {
         banners.push(Line::from(vec![
             Span::styled(
@@ -657,13 +687,21 @@ fn render_response_body_content(frame: &mut Frame<'_>, content_area: Rect, app: 
     };
 
     if raw_bytes.is_empty() {
-        let msg = if app
-            .current_inspected_live()
-            .is_some_and(|e| e.is_sse && e.phase == ExecutionPhase::Streaming)
-        {
-            "Connected to SSE stream — waiting for events…"
+        let msg = if let Some(exec) = app.current_inspected_live() {
+            if exec.is_sse && exec.phase == ExecutionPhase::Streaming {
+                "Connected to SSE stream — waiting for events…".to_string()
+            } else if let Some(code) = exec.grpc_code()
+                && code != crate::protocol::GrpcCode::Ok
+            {
+                format!(
+                    "(empty response body — {})",
+                    crate::protocol::ResponseStatus::Grpc(code).display_name()
+                )
+            } else {
+                "(empty response body)".to_string()
+            }
         } else {
-            "(empty response body)"
+            "(empty response body)".to_string()
         };
         frame.render_widget(
             Paragraph::new(msg).style(Style::default().fg(theme.muted)),
@@ -765,13 +803,24 @@ fn render_binary_preview_lines(
 
 fn render_response_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
-    let headers = app.current_response_headers_display();
-    if headers.is_empty() {
+    let rows = app.current_response_metadata_rows();
+    if rows.is_empty() {
+        let is_grpc = app.current_inspected_is_grpc();
         let msg = match &app.inspected_response {
             Some(InspectedResponse::Historical(d)) if !d.record.headers_retained => {
-                "Response headers were not retained (history.store_headers = false by default)."
+                if is_grpc {
+                    "Response metadata was not retained (history.store_headers = false by default)."
+                } else {
+                    "Response headers were not retained (history.store_headers = false by default)."
+                }
             }
-            _ => "No response headers available.",
+            _ => {
+                if is_grpc {
+                    "No response metadata or trailers available."
+                } else {
+                    "No response headers available."
+                }
+            }
         };
         frame.render_widget(
             Paragraph::new(msg).style(Style::default().fg(theme.muted)),
@@ -783,33 +832,42 @@ fn render_response_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
     let focused = app.focused_panel == Panel::Response;
     let sel = app
         .response_header_selected
-        .min(headers.len().saturating_sub(1));
+        .min(rows.len().saturating_sub(1));
     let vh = area.height as usize;
     let scroll = if vh > 0 && sel >= vh { sel - vh + 1 } else { 0 };
 
-    let items: Vec<ListItem<'_>> = headers
+    let items: Vec<ListItem<'_>> = rows
         .iter()
         .enumerate()
         .skip(scroll)
         .take(vh.max(1))
-        .map(|(i, (name, val))| {
+        .map(|(i, row)| {
             let is_sel = focused && i == sel;
             let bg = if is_sel {
                 theme.selection_background
             } else {
                 theme.background
             };
+            if row.is_section_header {
+                return ListItem::new(Line::from(Span::styled(
+                    format!(" {}", sanitize_terminal_inline(&row.name)),
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                )));
+            }
             ListItem::new(Line::from(vec![
                 Span::styled(
                     if is_sel { "> " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<24}", sanitize_terminal_inline(name)),
+                    format!("{:<24}", sanitize_terminal_inline(&row.name)),
                     Style::default().fg(theme.syntax_key).bg(bg),
                 ),
                 Span::styled(
-                    sanitize_terminal_inline(val),
+                    sanitize_terminal_inline(&row.value),
                     Style::default()
                         .fg(if is_sel {
                             theme.selection_foreground
@@ -831,8 +889,16 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let Some(exec) = app.executions.get(id) else {
                 return;
             };
-            vec![
+            let mut list = vec![
                 ("Execution ID", exec.snapshot.id.clone()),
+                (
+                    "Protocol",
+                    if exec.is_grpc() {
+                        "gRPC".to_string()
+                    } else {
+                        "HTTP".to_string()
+                    },
+                ),
                 (
                     "Endpoint",
                     format!("{} {}", exec.snapshot.method, exec.snapshot.sanitized_url),
@@ -840,12 +906,40 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 ("Environment", exec.snapshot.environment.clone()),
                 ("Transport", format!("{:?}", exec.snapshot.transport)),
                 ("State", exec.phase.label().to_string()),
-                (
+            ];
+            if exec.is_grpc() {
+                list.push((
+                    "gRPC Status",
+                    exec.display_status().unwrap_or_else(|| "-".into()),
+                ));
+                if let Some(msg) = exec
+                    .grpc_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    list.push(("gRPC Message", msg.to_string()));
+                }
+                if let Some(http_code) = exec.status {
+                    list.push(("HTTP Transport", http_code.to_string()));
+                }
+                list.push((
+                    "Metadata / Trailers",
+                    format!(
+                        "{} initial, {} trailers",
+                        exec.response_headers.len(),
+                        exec.response_trailers.len()
+                    ),
+                ));
+            } else {
+                list.push((
                     "HTTP Status",
                     exec.status
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "-".into()),
-                ),
+                ));
+            }
+            list.extend([
                 (
                     "HTTP Version",
                     exec.http_version.clone().unwrap_or_else(|| "-".into()),
@@ -878,7 +972,9 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                         }
                     ),
                 ),
-                (
+            ]);
+            if !exec.is_grpc() {
+                list.push((
                     "SSE stream",
                     if exec.is_sse {
                         format!(
@@ -889,7 +985,9 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     } else {
                         "no".into()
                     },
-                ),
+                ));
+            }
+            list.extend([
                 (
                     "Temporary overrides",
                     if exec.snapshot.had_overrides {
@@ -908,7 +1006,8 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                         "pending / disabled".into()
                     },
                 ),
-            ]
+            ]);
+            list
         }
         Some(InspectedResponse::Historical(detail)) => {
             let rec = &detail.record;
@@ -995,10 +1094,15 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
     let Some(summary) = app.current_inspected_assertions() else {
+        let example_assert = if app.current_inspected_is_grpc() {
+            "# @assert status == OK"
+        } else {
+            "# @assert status == 200"
+        };
         frame.render_widget(
-            Paragraph::new(
-                "No `# @assert` assertions evaluated for this response.\nAdd `# @assert status == 200` in your .http file to see pass/fail badges here.",
-            )
+            Paragraph::new(format!(
+                "No `# @assert` assertions evaluated for this response.\nAdd `{example_assert}` in your .http file to see pass/fail badges here."
+            ))
             .style(Style::default().fg(theme.muted))
             .wrap(Wrap { trim: false }),
             area,

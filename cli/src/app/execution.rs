@@ -25,7 +25,8 @@ use crate::document::{ParsedDocument, RequestBlock};
 use crate::error::NuntioError;
 use crate::executor::{CancelHandle, ExecuteOptions, Executor};
 use crate::output::apply_redirect;
-use crate::redact::redact_header_value;
+use crate::protocol::{GrpcCode, Protocol, ResponseStatus};
+use crate::redact::redact_metadata_value;
 use crate::resolver::{ResolveContext, ResolvedRedirect, ResolvedRequest, resolve_request_plan};
 use crate::sse_parser::{SseEvent, SseParser};
 use crate::transport::{ResponseHead, ResponseHeader, TransportErrorKind, TransportMode};
@@ -73,6 +74,7 @@ pub struct ExecutionSnapshot {
     pub request_id: String,
     pub request_fingerprint: String,
     pub request_name: Option<String>,
+    pub protocol: Protocol,
     pub method: String,
     pub sanitized_url: String,
     pub sanitized_request_headers: Vec<(String, String)>,
@@ -88,12 +90,18 @@ pub struct LiveExecution {
     pub snapshot: ExecutionSnapshot,
     pub phase: ExecutionPhase,
     pub started_instant: Instant,
+    /// Actual underlying HTTP status code when available (never synthesized for gRPC).
     pub status: Option<u16>,
+    /// Protocol-aware application status (`Http(u16)` or `Grpc(GrpcCode)`).
+    pub response_status: Option<ResponseStatus>,
+    /// Sanitized server-provided gRPC status message (when present).
+    pub grpc_message: Option<String>,
     pub http_version: Option<String>,
     pub headers_ms: Option<u64>,
     pub total_ms: Option<u64>,
     pub is_sse: bool,
     pub response_headers: Vec<ResponseHeader>,
+    pub response_trailers: Vec<ResponseHeader>,
     pub received_bytes: u64,
     pub retained_body: Vec<u8>,
     pub body_truncated: bool,
@@ -120,6 +128,53 @@ impl LiveExecution {
                 .as_millis()
                 .min(u64::MAX as u128) as u64
         })
+    }
+
+    pub fn protocol(&self) -> Protocol {
+        self.snapshot.protocol
+    }
+
+    pub fn is_grpc(&self) -> bool {
+        self.snapshot.protocol == Protocol::Grpc
+    }
+
+    pub fn grpc_code(&self) -> Option<GrpcCode> {
+        match self.response_status {
+            Some(ResponseStatus::Grpc(code)) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// Protocol-aware status string for response titles and stats (e.g. `200`, `gRPC OK (0)`).
+    pub fn display_status(&self) -> Option<String> {
+        match self.response_status {
+            Some(ResponseStatus::Http(code)) => Some(code.to_string()),
+            Some(status @ ResponseStatus::Grpc(_)) => Some(status.display_name()),
+            None => self.status.map(|s| s.to_string()),
+        }
+    }
+
+    /// Compact fixed-width status badge for execution lists.
+    pub fn compact_status_badge(&self) -> String {
+        if self.phase.is_active() {
+            return format!("{:<9}", self.phase.label());
+        }
+        match self.response_status {
+            Some(ResponseStatus::Http(code)) => format!("{code:<9}"),
+            Some(ResponseStatus::Grpc(GrpcCode::Ok)) => "gRPC OK  ".to_string(),
+            Some(ResponseStatus::Grpc(code)) => format!("gRPC {:<4}", code.as_u16()),
+            None => match self.status {
+                Some(code) => format!("{code:<9}"),
+                None => format!("{:<9}", self.phase.label()),
+            },
+        }
+    }
+
+    pub fn is_success_status(&self) -> bool {
+        match self.response_status {
+            Some(s) => s.is_success(),
+            None => self.status.is_some_and(|s| s < 400),
+        }
     }
 }
 
@@ -281,11 +336,35 @@ pub fn prepare_execution_with_context(
         &resolve_ctx,
     )?;
 
+    if plan.request.protocol() == Protocol::Grpc
+        && final_block
+            .metadata
+            .get("proto-import")
+            .is_some_and(|v| !v.is_empty())
+        && plan
+            .request
+            .grpc_schema()
+            .is_none_or(|s| s.proto_files.is_empty())
+    {
+        return Err(NuntioError::Resolution {
+            path: doc.abs_path.clone(),
+            line: Some(req.block.icon_line),
+            field: "# @proto-import".to_string(),
+            detail: "# @proto-import requires at least one .proto file (# @proto)".to_string(),
+        });
+    }
+
+    let scrubber = plan.request.secret_scrubber();
     let sanitized_request_headers = plan
         .request
         .headers
         .iter()
-        .map(|h| (h.name.clone(), redact_header_value(&h.name, &h.value)))
+        .map(|h| {
+            (
+                h.name.clone(),
+                redact_metadata_value(&h.name, &h.value, Some(&scrubber)),
+            )
+        })
         .collect();
 
     let snapshot = ExecutionSnapshot {
@@ -296,6 +375,7 @@ pub fn prepare_execution_with_context(
         request_id: req.identity.stable_id.clone(),
         request_fingerprint: req.identity.semantic_fingerprint.clone(),
         request_name: req.block.name.clone().or_else(|| Some(req.label.clone())),
+        protocol: plan.request.protocol(),
         method: plan.request.method_label().to_string(),
         sanitized_url: plan.request.redacted_target(),
         sanitized_request_headers,
@@ -381,11 +461,14 @@ impl ExecutionService {
             phase: ExecutionPhase::Connecting,
             started_instant: Instant::now(),
             status: None,
+            response_status: None,
+            grpc_message: None,
             http_version: None,
             headers_ms: None,
             total_ms: None,
             is_sse: false,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             received_bytes: 0,
             retained_body: Vec::new(),
             body_truncated: false,

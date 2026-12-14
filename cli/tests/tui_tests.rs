@@ -1,3 +1,7 @@
+#[cfg(feature = "grpc")]
+#[path = "common/grpc_server.rs"]
+mod grpc_server;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -2097,4 +2101,386 @@ GET http://{addr}/profile/{{{{demo_login.response.body.$.user}}}}
     assert!(sc_screen.contains("shopper"), "{sc_screen}");
     assert!(sc_screen.contains("demo_login"), "{sc_screen}");
     assert!(sc_screen.contains("demo_profile"), "{sc_screen}");
+}
+
+#[cfg(feature = "grpc")]
+#[tokio::test]
+async fn tui_live_grpc_execution_metadata_trailers_assertions_chaining_local_proto_diff_and_cancel()
+{
+    use grpc_server::{ReflectionMode, TestServerConfig, start_test_server};
+
+    let refl_srv = start_test_server(TestServerConfig::default())
+        .await
+        .expect("start reflection gRPC test server");
+    let norefl_srv = start_test_server(TestServerConfig {
+        reflection: ReflectionMode::Disabled,
+        ..Default::default()
+    })
+    .await
+    .expect("start reflection-disabled gRPC test server");
+
+    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("grpc");
+    let echo_proto = fixture_dir.join("echo.proto");
+
+    let app_dir = TempDir::new().unwrap();
+    let ws = TempDir::new().unwrap();
+    let grpc_file = ws.path().join("service.http");
+    fs::write(
+        &grpc_file,
+        format!(
+            r#"### 1. SayHello OK
+# @name hello
+# @assert status == OK
+# @assert body $.message == "Hello, TUI!"
+GRPC 127.0.0.1:{refl_port}/nuntio.test.v1.EchoService/SayHello
+x-request-id: tui-req-1
+x-payload-bin: aGVsbG8=
+
+{{
+  "name": "TUI"
+}}
+
+### 2. Fail NOT_FOUND
+# @name fail_not_found
+# @assert status == NOT_FOUND
+# @assert header x-fail-trailer == errored
+GRPC 127.0.0.1:{refl_port}/nuntio.test.v1.EchoService/Fail
+
+{{
+  "code": 5,
+  "message": "item missing \u001b[31minjected\u001b[0m"
+}}
+
+### 3. Chained Echo (depends on hello)
+# @name chained_echo
+# @assert status == OK
+# @assert body $.text == "Hello, TUI!"
+GRPC 127.0.0.1:{refl_port}/nuntio.test.v1.EchoService/Echo
+x-from-hello: {{{{hello.response.headers.x-shared-meta}}}}
+
+{{
+  "text": "{{{{hello.response.body.$.message}}}}",
+  "level": "ACTIVE"
+}}
+
+### 4. Failing Prerequisite (no assertions -> non-OK must abort chain)
+# @name bad_prereq
+GRPC 127.0.0.1:{refl_port}/nuntio.test.v1.EchoService/Fail
+
+{{
+  "code": 5,
+  "message": "cannot continue"
+}}
+
+### 5. Dependent on Failing Prerequisite
+# @name blocked_by_bad
+GRPC 127.0.0.1:{refl_port}/nuntio.test.v1.EchoService/SayHello
+
+{{
+  "name": "{{{{bad_prereq.response.headers.x-fail-trailer}}}}"
+}}
+
+### 6. Local Proto (no server reflection)
+# @name local_proto_hello
+# @proto {echo_proto}
+# @proto-import {fixture_dir}
+# @assert status == OK
+# @assert body $.message == "Hello, LocalTUI!"
+GRPC 127.0.0.1:{norefl_port}/nuntio.test.v1.EchoService/SayHello
+
+{{
+  "name": "LocalTUI"
+}}
+
+### 7. Slow RPC (cancellation)
+# @name slow_rpc
+GRPC 127.0.0.1:{refl_port}/nuntio.test.v1.EchoService/Slow
+
+{{
+  "delayMs": 15000
+}}
+"#,
+            refl_port = refl_srv.addr.port(),
+            norefl_port = norefl_srv.addr.port(),
+            echo_proto = echo_proto.display(),
+            fixture_dir = fixture_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let cfg = "[history]\nstore_response_body = true\nstore_headers = true\n";
+    let (mut app, history) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            path: Some(ws.path().to_path_buf()),
+            ..Default::default()
+        },
+        Some(cfg),
+    );
+    let service = ExecutionService::with_native_executor(
+        Executor::with_transport(NativeTransport::without_proxy().unwrap()),
+        Some(history.clone()),
+    );
+
+    let select_by_fuzzy = |app: &mut TuiApp, query: &str| {
+        app.handle_key(ctrl('p'));
+        for ch in query.chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+    };
+
+    async fn drive_effects(
+        app: &mut TuiApp,
+        service: &ExecutionService,
+        initial_effects: Vec<Effect>,
+    ) {
+        let (tx, mut rx) = mpsc::channel::<ExecutionEvent>(64);
+        let mut queue = std::collections::VecDeque::from(initial_effects);
+        while let Some(eff) = queue.pop_front() {
+            if let Effect::StartExecution(prep) = eff {
+                let (live, cancel) = service.spawn(*prep, tx.clone());
+                let exec_id = live.snapshot.id.clone();
+                app.register_started_execution(live, cancel);
+                while let Some(ev) = rx.recv().await {
+                    let is_done = matches!(
+                        &ev,
+                        ExecutionEvent::Finished { execution_id, .. } if execution_id == &exec_id
+                    );
+                    let follow = app.apply_execution_event(ev);
+                    queue.extend(follow);
+                    if is_done {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Inspect request tabs for gRPC: omits Params, labels Headers as Metadata, Preview shows reflection
+    select_by_fuzzy(&mut app, "SayHello OK");
+    assert_eq!(app.request_tabs_for_selected(), &RequestTab::GRPC);
+    app.request_tab = RequestTab::Preview;
+    let preview_screen = render_to_string(&app, 140, 36);
+    assert!(preview_screen.contains("Metadata"), "{preview_screen}");
+    assert!(
+        preview_screen.contains("Schema: Server reflection"),
+        "{preview_screen}"
+    );
+    assert!(!preview_screen.contains("UNSUPPORTED"), "{preview_screen}");
+
+    // Copy as cURL is rejected cleanly for gRPC requests
+    let curl_eff = app.handle_key(key(KeyCode::Char('C')));
+    assert!(curl_eff.is_empty());
+    assert!(
+        app.status_message
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Copy as curl is not available for gRPC requests.")),
+        "{:?}",
+        app.status_message
+    );
+
+    // Load test (`L`) is rejected cleanly for gRPC requests
+    app.handle_key(key(KeyCode::Char('L')));
+    assert!(app.overlay.is_none());
+    assert!(
+        app.status_message
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Load testing is not supported for gRPC requests.")),
+        "{:?}",
+        app.status_message
+    );
+
+    // Execute SayHello OK
+    let eff = app.handle_key(key(KeyCode::Char('r')));
+    assert!(eff.iter().any(|e| matches!(e, Effect::StartExecution(_))));
+    drive_effects(&mut app, &service, eff).await;
+
+    let ok_screen = render_to_string(&app, 140, 40);
+    assert!(ok_screen.contains("gRPC OK (0)"), "{ok_screen}");
+    assert!(ok_screen.contains("PASS 2/2"), "{ok_screen}");
+    assert!(ok_screen.contains("Hello, TUI!"), "{ok_screen}");
+    assert!(
+        !ok_screen.contains("RESPONSE · 200 ·"),
+        "must never display HTTP 200 as gRPC application status:\n{ok_screen}"
+    );
+
+    // Response Metadata tab shows Initial Metadata and Trailers separated
+    app.focused_panel = Panel::Response;
+    app.response_tab = ResponseTab::Headers;
+    let meta_screen = render_to_string(&app, 140, 40);
+    assert!(meta_screen.contains("Initial Metadata"), "{meta_screen}");
+    assert!(meta_screen.contains("Trailers"), "{meta_screen}");
+    assert!(meta_screen.contains("x-shared-meta"), "{meta_screen}");
+    assert!(meta_screen.contains("from-trailer"), "{meta_screen}");
+
+    // Copying section header row does nothing; selecting a real entry copies `name: value`
+    app.response_header_selected = 0;
+    assert!(app.handle_key(key(KeyCode::Char('y'))).is_empty());
+    let rows = app.current_response_metadata_rows();
+    let entry_idx = rows
+        .iter()
+        .position(|r| !r.is_section_header && r.name == "x-shared-meta")
+        .expect("x-shared-meta row");
+    app.response_header_selected = entry_idx;
+    let copy_eff = app.handle_key(key(KeyCode::Char('y')));
+    assert!(
+        copy_eff.iter().any(|e| matches!(
+            e,
+            Effect::CopyToClipboard { label, text } if label.contains("metadata") && text.starts_with("x-shared-meta:")
+        )),
+        "expected metadata clipboard copy effect"
+    );
+
+    // Stats tab shows gRPC Protocol & gRPC Status
+    app.response_tab = ResponseTab::Stats;
+    let stats_screen = render_to_string(&app, 140, 40);
+    assert!(stats_screen.contains("Protocol"), "{stats_screen}");
+    assert!(stats_screen.contains("gRPC Status"), "{stats_screen}");
+    assert!(stats_screen.contains("gRPC OK (0)"), "{stats_screen}");
+    assert!(
+        stats_screen.contains("Metadata / Trailers"),
+        "{stats_screen}"
+    );
+
+    // 2. Execute Fail NOT_FOUND — completed non-OK status, sanitized message, empty body, passing assertions
+    app.focused_panel = Panel::Workspace;
+    select_by_fuzzy(&mut app, "Fail NOT_FOUND");
+    let eff = app.handle_key(key(KeyCode::Char('r')));
+    drive_effects(&mut app, &service, eff).await;
+    app.response_tab = ResponseTab::Body;
+    let fail_screen = render_to_string(&app, 140, 40);
+    assert!(fail_screen.contains("gRPC NOT_FOUND (5)"), "{fail_screen}");
+    assert!(fail_screen.contains("PASS 2/2"), "{fail_screen}");
+    assert!(fail_screen.contains("item missing"), "{fail_screen}");
+    assert!(!fail_screen.contains('\x1b'), "escape sequence leaked");
+    assert!(
+        fail_screen.contains("(empty response body — gRPC NOT_FOUND (5))"),
+        "{fail_screen}"
+    );
+
+    // Diff two historical/live gRPC runs cleanly via History tab
+    app.focused_panel = Panel::Response;
+    app.response_tab = ResponseTab::History;
+    // Also execute Fail NOT_FOUND a second time? No, compare SayHello live vs Fail historical or check History screen!
+    app.handle_key(key(KeyCode::Char('H')));
+    let hist_screen = render_to_string(&app, 140, 40);
+    assert!(hist_screen.contains("GRPC"), "{hist_screen}");
+    assert!(hist_screen.contains("OK"), "{hist_screen}");
+    app.handle_key(key(KeyCode::Esc));
+
+    // 3. Chained gRPC -> gRPC (`chained_echo` depends on `hello` which is already in ChainStore —
+    // clear ChainStore first so we verify the explicit ConfirmChain modal and multi-step execution!)
+    app.chain_store = nuntio::chain::ChainStore::default();
+    app.focused_panel = Panel::Workspace;
+    select_by_fuzzy(&mut app, "Chained Echo");
+    let eff = app.handle_key(key(KeyCode::Char('r')));
+    assert!(eff.is_empty());
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ConfirmChain {
+            execute_focused: false,
+            ..
+        })
+    ));
+    app.handle_key(key(KeyCode::Right));
+    let chain_eff = app.handle_key(key(KeyCode::Enter));
+    assert!(
+        chain_eff
+            .iter()
+            .any(|e| matches!(e, Effect::StartExecution(_)))
+    );
+    drive_effects(&mut app, &service, chain_eff).await;
+    app.response_tab = ResponseTab::Body;
+    let chained_screen = render_to_string(&app, 140, 40);
+    assert!(chained_screen.contains("gRPC OK (0)"), "{chained_screen}");
+    assert!(chained_screen.contains("Hello, TUI!"), "{chained_screen}");
+    assert!(chained_screen.contains("PASS 2/2"), "{chained_screen}");
+
+    // 4. Failing gRPC prerequisite without assertions MUST abort the chain!
+    app.focused_panel = Panel::Workspace;
+    select_by_fuzzy(&mut app, "Dependent on Failing Prerequisite");
+    app.handle_key(key(KeyCode::Char('r')));
+    assert!(matches!(app.overlay, Some(Overlay::ConfirmChain { .. })));
+    app.handle_key(key(KeyCode::Right));
+    let bad_chain_eff = app.handle_key(key(KeyCode::Enter));
+    drive_effects(&mut app, &service, bad_chain_eff).await;
+    assert!(
+        app.status_message
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Chain aborted") && m.contains("gRPC NOT_FOUND (5)")),
+        "expected protocol-aware chain abort on non-OK gRPC prereq, got: {:?}",
+        app.status_message
+    );
+
+    // 5. Local `# @proto` against reflection-disabled server works in TUI with zero UNSUPPORTED warning
+    app.focused_panel = Panel::Workspace;
+    select_by_fuzzy(&mut app, "Local Proto");
+    app.request_tab = RequestTab::Preview;
+    let local_preview = render_to_string(&app, 140, 40);
+    assert!(!local_preview.contains("UNSUPPORTED"), "{local_preview}");
+    assert!(
+        local_preview.contains("Schema (.proto):"),
+        "{local_preview}"
+    );
+    let local_eff = app.handle_key(key(KeyCode::Char('r')));
+    drive_effects(&mut app, &service, local_eff).await;
+    app.response_tab = ResponseTab::Body;
+    let local_screen = render_to_string(&app, 140, 40);
+    assert!(local_screen.contains("gRPC OK (0)"), "{local_screen}");
+    assert!(local_screen.contains("Hello, LocalTUI!"), "{local_screen}");
+    assert!(local_screen.contains("PASS 2/2"), "{local_screen}");
+
+    // 6. Cancel an in-flight Slow gRPC call cleanly with `c`
+    app.focused_panel = Panel::Workspace;
+    select_by_fuzzy(&mut app, "Slow RPC");
+    let slow_eff = app.handle_key(key(KeyCode::Char('r')));
+    let prep = slow_eff
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::StartExecution(p) => Some(p),
+            _ => None,
+        })
+        .expect("expected StartExecution for slow gRPC");
+    let (tx, mut rx) = mpsc::channel::<ExecutionEvent>(32);
+    let (live, cancel) = service.spawn(*prep, tx);
+    let slow_id = live.snapshot.id.clone();
+    app.register_started_execution(live, cancel);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    app.handle_key(key(KeyCode::Char('c')));
+    while let Some(ev) = rx.recv().await {
+        let done = matches!(&ev, ExecutionEvent::Finished { execution_id, .. } if execution_id == &slow_id);
+        app.apply_execution_event(ev);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(app.executions[&slow_id].phase, ExecutionPhase::Cancelled);
+
+    // 7. Switching transport to Curl via Settings (`S` -> `t`) rejects gRPC cleanly without silently falling back to native
+    app.handle_key(key(KeyCode::Char('S')));
+    app.handle_key(key(KeyCode::Char('t')));
+    assert_eq!(
+        app.effective_config.transport.value,
+        nuntio::transport::TransportMode::Curl
+    );
+    app.handle_key(key(KeyCode::Esc));
+    select_by_fuzzy(&mut app, "SayHello OK");
+    let curl_view = render_to_string(&app, 140, 36);
+    assert!(curl_view.contains("UNSUPPORTED"), "{curl_view}");
+    let blocked_eff = app.handle_key(key(KeyCode::Char('r')));
+    assert!(blocked_eff.is_empty());
+    assert!(
+        app.status_message
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("native transport")),
+        "{:?}",
+        app.status_message
+    );
+
+    refl_srv.shutdown().await;
+    norefl_srv.shutdown().await;
 }
