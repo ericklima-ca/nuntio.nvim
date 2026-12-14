@@ -10,6 +10,11 @@
 #   nuntio run examples/grpc.http expected_not_found
 #   nuntio run examples/grpc.http chained_echo
 #   nuntio run examples/grpc.http admin_info
+#   nuntio run examples/grpc.http hello_local_proto
+#
+# Local .proto requests also work when reflection is disabled:
+#   cargo run --manifest-path cli/Cargo.toml --example grpc_test_server -- --port 50051 --reflection none
+#   nuntio run examples/grpc.http hello_local_proto
 #
 # In Neovim, enable the native transport first:
 #   require("nuntio").setup({ transport = "native" })
@@ -92,4 +97,16 @@ GRPC {{grpc_host}}/nuntio.test.admin.AdminService/GetInfo
 
 {
   "component": "greeter"
+}
+
+### 6. Local .proto schema (works even when server reflection is disabled)
+# @name hello_local_proto
+# @proto ../cli/tests/fixtures/grpc/echo.proto
+# @proto-import ../cli/tests/fixtures/grpc
+# @assert status == OK
+# @assert body $.message == "Hello, LocalProto!"
+GRPC {{grpc_host}}/nuntio.test.v1.EchoService/SayHello
+
+{
+  "name": "LocalProto"
 }

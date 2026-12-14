@@ -18,11 +18,13 @@ At the same time, introducing full streaming RPCs, local `.proto` import graphs,
   - gRPC treats `OK (0)` as success and any non-OK canonical code (`1..=16`) as a completed RPC response (failing dependency gates when unasserted, and exiting with code `4` under `--fail-on-http-error`).
   - Underlying HTTP transport status and HTTP/2 version are stored separately when available rather than replacing application-level gRPC status.
 
-### 2. Initial Beta Scope: Unary, Reflection-Based RPCs
+### 2. Unary Scope: Server Reflection and Local `.proto` / Protoset Schemas
 - Support unary plaintext (`host:port/Service/Method`, `grpc://...`) and TLS (`grpcs://...`) RPCs over HTTP/2.
-- Require server reflection (`grpc.reflection.v1`, falling back to `grpc.reflection.v1alpha` strictly on `UNIMPLEMENTED`, never on authentication, TLS, connection, or timeout failures).
-- Inspect the reflected `MethodDescriptor` before invoking the RPC and reject client-streaming, server-streaming, and bidirectional-streaming methods with exit code `2` (`"Streaming gRPC methods are not supported yet."`).
-- Defer local `.proto` / protoset loading and streaming RPCs to later iterations.
+- Support two schema sources sharing the same `prost-reflect` `DescriptorPool` and dynamic codec:
+  1. **Local `.proto` and binary protoset (`FileDescriptorSet`) files** via repeatable `# @proto`, `# @proto-import`, and `# @protoset` directives (per-request or `### Shared`), CLI `--proto` / `--proto-import` / `--protoset`, and optional stdio v2 `schema` fields. `.proto` files are compiled in pure Rust using `protox` (zero external `protoc` dependency), cached in memory with file-stat invalidation (including transitive imports), and validated before opening any network connection. When local schemas are configured, server reflection is bypassed completely (no silent fallback).
+  2. **Server reflection** (default when no local schema is configured): `grpc.reflection.v1`, falling back to `grpc.reflection.v1alpha` strictly on `UNIMPLEMENTED`, never on authentication, TLS, connection, or timeout failures.
+- Inspect the resolved `MethodDescriptor` before invoking the RPC and reject client-streaming, server-streaming, and bidirectional-streaming methods with exit code `2` (`"Streaming gRPC methods are not supported yet."`).
+- Defer streaming RPCs to later iterations.
 
 ### 3. Dynamic Protobuf Serialization (`prost-reflect`)
 - Use `prost_reflect::DescriptorPool` and `prost_reflect::DynamicMessage` to serialize request JSON and deserialize protobuf responses dynamically without code generation or system `protoc`.
@@ -85,8 +87,7 @@ At the same time, introducing full streaming RPCs, local `.proto` import graphs,
 - Unary gRPC requests share Nuntio's `.http` document model, environment layering, assertions, cross-protocol chaining, history, and Neovim UX with zero external `grpcurl` or `protoc` dependencies.
 - Existing HTTP workflows, HTTP v1 stdio contracts, and HTTP-only builds remain backward-compatible.
 - Known limitations in this Beta iteration:
-  - Server reflection is required (no local `.proto` or protoset loading yet).
   - Unary RPCs only (streaming RPCs are rejected before RPC invocation).
   - Neovim requires `transport = "native"` and an up-to-date `nuntio` binary; `curl` transport, copy-as-curl, load testing, and TUI execution are not supported for gRPC.
-  - Reflection descriptor cache lifetime in Neovim is bounded to each one-shot `nuntio transport --stdio` invocation.
-- Deferred capabilities for future iterations: local `.proto` / protoset files, server/client/bidirectional streaming, gRPC load testing, reflection-driven LSP completion, dedicated TUI gRPC views, mutual TLS / client certificates, custom compression, and gRPC-Web.
+  - Reflection and local-schema cache lifetimes in Neovim are bounded to each one-shot `nuntio transport --stdio` invocation.
+- Deferred capabilities for future iterations: server/client/bidirectional streaming, gRPC load testing, schema/reflection-driven LSP completion, dedicated TUI gRPC views, mutual TLS / client certificates, custom compression, and gRPC-Web.

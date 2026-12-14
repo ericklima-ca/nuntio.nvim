@@ -77,7 +77,7 @@ M.methods = {
     name = "GRPC",
     insert_text = "GRPC ",
     detail = "Unary gRPC request",
-    doc = "**GRPC** invokes a unary gRPC method using server reflection and canonical protobuf JSON.\n\n- **Targets**: `host:port/package.Service/Method`, `grpc://...`, `grpcs://...`\n- **Transport**: Requires `transport = \"native\"` and the `nuntio` binary",
+    doc = "**GRPC** invokes a unary gRPC method using server reflection or local `# @proto` / `# @protoset` schemas with canonical protobuf JSON.\n\n- **Targets**: `host:port/package.Service/Method`, `grpc://...`, `grpcs://...`\n- **Transport**: Requires `transport = \"native\"` and the `nuntio` binary",
   },
 }
 
@@ -374,7 +374,7 @@ M.request_snippets = {
   {
     name = "req:grpc",
     detail = "Unary gRPC request",
-    doc = "Unary gRPC request using server reflection and canonical protobuf JSON.",
+    doc = "Unary gRPC request using server reflection or local `# @proto` / `# @protoset` schemas and canonical protobuf JSON.",
     template = "### <<1:gRPC request>>\n# @name <<2:request_name>>\n# @assert status == OK\nGRPC <<3:localhost:50051>>/<<4:package.Service>>/<<5:Method>>\n# authorization: Bearer {{token}}\n\n{\n}\n",
   },
 }
@@ -468,6 +468,24 @@ M.directives = {
     insert_text = "@openapi ",
     detail = "Attach OpenAPI / Swagger specification",
     doc = "# @openapi <path_or_url>\n\nAttaches an OpenAPI 3.x or Swagger 2.0 specification (`.json`, `.yaml`, `.yml`, or live `https://.../openapi.json` URL) to this buffer for `:Nuntio endpoints`, schema-aware completions, hover docs, and request validation.",
+  },
+  {
+    name = "@proto",
+    insert_text = "@proto ",
+    detail = "Local .proto schema for gRPC",
+    doc = "# @proto <path>\n\nCompiles a local `.proto` file in pure Rust (no external `protoc` required) for unary gRPC requests in this block or `### Shared`. Repeatable. When configured, disables server reflection.",
+  },
+  {
+    name = "@proto-import",
+    insert_text = "@proto-import ",
+    detail = "Import search path for # @proto",
+    doc = "# @proto-import <dir>\n\nAdds an import search directory for compiling `# @proto` files. Repeatable; supports `### Shared` inheritance.",
+  },
+  {
+    name = "@protoset",
+    insert_text = "@protoset ",
+    detail = "Compiled protobuf protoset for gRPC",
+    doc = "# @protoset <path>\n\nLoads a precompiled binary protobuf `FileDescriptorSet` (`.pb` / `.protoset`) for unary gRPC requests in this block or `### Shared`. Repeatable. When configured, disables server reflection.",
   },
   {
     name = "@assert",

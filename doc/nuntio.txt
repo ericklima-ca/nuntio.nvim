@@ -739,7 +739,9 @@ resolution, assertions, chaining, SSE view, and history):
 
 Nuntio supports first-class unary gRPC requests directly in `.http` and
 `.rest` documents using server reflection (`grpc.reflection.v1`, falling back
-to `v1alpha` strictly on `UNIMPLEMENTED`) and canonical protobuf JSON bodies.
+to `v1alpha` strictly on `UNIMPLEMENTED`) or local `# @proto` / `# @protoset`
+schemas (compiled in pure Rust via `protox`, no system `protoc` required) and
+canonical protobuf JSON bodies.
 
 REQUIREMENTS & CONFIGURATION                              *nuntio-grpc-config*
 
@@ -787,6 +789,32 @@ Supported targets:
   (inline JSON or `< ./file.json`; absent/empty body defaults to `{}`).
   Unknown protobuf fields are rejected.
 
+LOCAL .PROTO & PROTOSET SCHEMAS                         *nuntio-grpc-schemas*
+
+For gRPC servers with reflection disabled, specify local protobuf schemas per
+request or in `### Shared` (or via CLI `--proto` / `--proto-import` /
+`--protoset`): >http
+    ### Say hello (no server reflection)
+    # @name hello_local
+    # @proto ./proto/echo.proto
+    # @proto-import ./proto
+    # @protoset ./proto/extra_types.pb
+    # @assert status == OK
+    GRPC localhost:50051/nuntio.test.v1.EchoService/SayHello
+
+    {
+      "name": "Ada"
+    }
+<
+- Directives are repeatable, support `{{var}}` interpolation, and resolve
+  relative to the `.http` file directory.
+- When any local `# @proto` or `# @protoset` is configured, Nuntio resolves
+  descriptors exclusively from the local schema (no silent reflection
+  fallback) and validates requests before opening a network connection.
+- `# @proto`, `# @proto-import`, and `# @protoset` declared directly on an
+  HTTP request are rejected; when declared in `### Shared`, HTTP blocks ignore
+  them so mixed HTTP/gRPC files work seamlessly.
+
 ASSERTIONS & CHAINING                                 *nuntio-grpc-assertions*
 
 - Status assertions support canonical gRPC names on `==` / `!=`
@@ -808,7 +836,8 @@ HEALTH DIAGNOSTICS                                        *nuntio-grpc-health*
 Run `:checkhealth nuntio` to inspect:
   - Whether the native `nuntio` binary is available.
   - Whether it supports `nuntio capabilities --json`.
-  - Whether unary gRPC execution and server reflection are compiled in.
+  - Whether unary gRPC execution, server reflection, and local `.proto` /
+    protoset support are compiled in.
   - Whether stdio protocol v2 is supported.
   - Whether the configured Neovim `transport` permits gRPC execution.
 
@@ -818,8 +847,6 @@ UNSUPPORTED OPERATIONS                               *nuntio-grpc-limitations*
 
 - Streaming RPCs (server, client, bidirectional) are rejected before RPC
   invocation (`Streaming gRPC methods are not supported yet.`).
-- Local `.proto` files, protosets, and import paths are not supported yet
-  (server reflection is required).
 - `:Nuntio curl` / `gY` (copy as cURL) reports:
   `Copy as curl is not available for gRPC requests.`
 - `:Nuntio load` / `nuntio load` rejects GRPC requests (direct, scenario, and
@@ -849,9 +876,15 @@ Request (stdin): >json
         { "name": "x-payload-bin", "value": "AQID", "encoding": "base64" }
       ],
       "body": { "encoding": "base64", "data": "eyJuYW1lIjoiQWRhIn0=" },
-      "timeout_ms": 30000
+      "timeout_ms": 30000,
+      "schema": {
+        "proto_files": ["/abs/path/to/echo.proto"],
+        "import_paths": ["/abs/path/to/proto"],
+        "protoset_files": ["/abs/path/to/extra.pb"]
+      }
     }
 <
+Note: `schema` is optional and omitted when using server reflection.
 Response records (stdout, one JSON object per line):
   1. `headers`:
      `{"version":2,"protocol":"grpc","type":"headers","http_status":200,`

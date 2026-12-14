@@ -42,7 +42,7 @@ use nuntio::output::{
     write_json_from_buffered, write_jsonl_transport_pre_header_failure,
     write_jsonl_v2_transport_pre_header_failure, write_list,
 };
-use nuntio::protocol::Protocol;
+use nuntio::protocol::{GrpcSchemaConfig, Protocol};
 use nuntio::redact::redact_metadata_value;
 use nuntio::resolver::{
     ResolveContext, collect_prompt_specs, merge_variables, resolve_request_plan,
@@ -391,6 +391,26 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         )));
     }
 
+    let has_cli_grpc_schema = !args.proto_files.is_empty()
+        || !args.proto_imports.is_empty()
+        || !args.protoset_files.is_empty();
+    let cli_grpc_schema = GrpcSchemaConfig {
+        proto_files: args.proto_files.clone(),
+        import_paths: args.proto_imports.clone(),
+        protoset_files: args.protoset_files.clone(),
+    };
+    let has_any_grpc = prereq_indices
+        .iter()
+        .chain(std::iter::once(&target_block_index))
+        .any(|&idx| doc.blocks[idx].protocol == Protocol::Grpc);
+
+    if has_cli_grpc_schema && !has_any_grpc {
+        return Err(NuntioError::InvalidArgument(
+            "--proto, --proto-import, and --protoset can only be used with gRPC requests"
+                .to_string(),
+        ));
+    }
+
     if mode == TransportMode::Curl {
         for &idx in prereq_indices
             .iter()
@@ -453,13 +473,26 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             },
             preview_mode: false,
         };
-        let prereq_plan = match resolve_request_plan(&doc, prereq_block, &env, &file_path, &ctx) {
+        let mut prereq_plan = match resolve_request_plan(&doc, prereq_block, &env, &file_path, &ctx)
+        {
             Ok(p) => p,
             Err(err) => {
                 signal_task.abort();
                 return Err(err);
             }
         };
+        if has_cli_grpc_schema {
+            prereq_plan.request.merge_grpc_schema(&cli_grpc_schema);
+        }
+        if let Err(err) = validate_effective_grpc_schema(
+            &prereq_plan.request,
+            prereq_block,
+            &args.proto_imports,
+            &file_path,
+        ) {
+            signal_task.abort();
+            return Err(err);
+        }
 
         let mut prereq_stream = match executor
             .execute(&prereq_plan.request, options, cancel_rx.clone())
@@ -589,13 +622,22 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         },
         preview_mode: false,
     };
-    let plan = match resolve_request_plan(&doc, selected, &env, &file_path, &resolve_ctx) {
+    let mut plan = match resolve_request_plan(&doc, selected, &env, &file_path, &resolve_ctx) {
         Ok(p) => p,
         Err(err) => {
             signal_task.abort();
             return Err(err);
         }
     };
+    if has_cli_grpc_schema {
+        plan.request.merge_grpc_schema(&cli_grpc_schema);
+    }
+    if let Err(err) =
+        validate_effective_grpc_schema(&plan.request, selected, &args.proto_imports, &file_path)
+    {
+        signal_task.abort();
+        return Err(err);
+    }
     let resolved = &plan.request;
 
     // Optional lazy metadata-only history recording (never creates config/state/cache dirs;
@@ -1230,6 +1272,39 @@ async fn execute_cli_load(
     }
     if final_update.report.failed > 0 {
         return Err(NuntioError::http_status(500));
+    }
+    Ok(())
+}
+
+fn validate_effective_grpc_schema(
+    request: &nuntio::resolver::ResolvedRequest,
+    block: &nuntio::document::RequestBlock,
+    cli_proto_imports: &[PathBuf],
+    source_path: &Path,
+) -> Result<(), NuntioError> {
+    let Some(schema) = request.grpc_schema() else {
+        return Ok(());
+    };
+    if !schema.proto_files.is_empty() {
+        return Ok(());
+    }
+    if let Some(first) = block
+        .metadata
+        .get("proto-import")
+        .and_then(|entries| entries.first())
+    {
+        return Err(NuntioError::Resolution {
+            path: source_path.to_path_buf(),
+            line: Some(first.line),
+            field: "# @proto-import".to_string(),
+            detail: "# @proto-import requires at least one .proto file (# @proto or --proto)"
+                .to_string(),
+        });
+    }
+    if !cli_proto_imports.is_empty() {
+        return Err(NuntioError::InvalidArgument(
+            "--proto-import requires at least one .proto file (# @proto or --proto)".to_string(),
+        ));
     }
     Ok(())
 }

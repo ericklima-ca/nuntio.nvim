@@ -75,6 +75,8 @@ async fn feature_disabled_capabilities_and_cli_exit_code_2() {
     assert_eq!(caps["stdio_versions"], serde_json::json!([1]));
     assert_eq!(caps["features"]["grpc"]["unary"], false);
     assert_eq!(caps["features"]["grpc"]["reflection"], false);
+    assert_eq!(caps["features"]["grpc"]["proto_files"], false);
+    assert_eq!(caps["features"]["grpc"]["protoset"], false);
     assert_eq!(caps["features"]["grpc"]["streaming"], false);
 
     // 2. GRPC syntax remains recognized by `nuntio list`
@@ -157,9 +159,10 @@ mod enabled {
     use nuntio::executor::{CancelHandle, ExecuteOptions, Executor};
     use nuntio::grpc::{GrpcTransport, parse_grpc_target};
     use nuntio::native::NativeTransport;
-    use nuntio::protocol::{GrpcCode, Protocol, ResponseStatus};
+    use nuntio::protocol::{GrpcCode, GrpcSchemaConfig, Protocol, ResponseStatus};
     use nuntio::resolver::{ResolvedHeader, ResolvedRequest, resolve_request};
     use nuntio::transport::TransportErrorKind;
+    use prost::Message as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -456,7 +459,9 @@ x-bin-bin: AQID
         assert_eq!(err.kind, TransportErrorKind::Reflection);
         assert!(
             err.message
-                .contains("gRPC server reflection is required in this version of Nuntio."),
+                .contains("gRPC server reflection is unavailable")
+                && err.message.contains("# @proto")
+                && err.message.contains("# @protoset"),
             "unexpected error: {}",
             err.message
         );
@@ -1805,6 +1810,437 @@ GRPC {addr}/nuntio.test.v1.EchoService/Echo
         assert_eq!(out_raw.status.code(), Some(exit_code::OK as i32));
         let raw_json: serde_json::Value = serde_json::from_slice(&out_raw.stdout).unwrap();
         assert_eq!(raw_json["text"], format!("app-response-data-{sentinel}"));
+
+        srv.shutdown().await;
+    }
+
+    // ------------------------------------------------------------------------
+    // Local `.proto` and binary protoset support (reflection-disabled server)
+    // ------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn local_proto_and_protoset_execute_against_reflection_disabled_server_cli_and_stdio() {
+        let srv = start_test_server(TestServerConfig {
+            reflection: ReflectionMode::Disabled,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let fixture_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("grpc");
+        let echo_proto = fixture_dir.join("echo.proto");
+        let admin_proto = fixture_dir.join("extra.proto");
+
+        // Compile fixture protos to a precompiled binary protoset (.pb) in pure Rust
+        let fds = protox::compile([&echo_proto, &admin_proto], [&fixture_dir]).unwrap();
+        let protoset_path = tmp.path().join("services.pb");
+        fs::write(&protoset_path, fds.encode_to_vec()).unwrap();
+
+        // 0. Capabilities advertise proto_files and protoset
+        let cap_out = run_cli(&["capabilities", "--json"], &tmp, None).await;
+        assert_eq!(cap_out.status.code(), Some(exit_code::OK as i32));
+        let caps: serde_json::Value = serde_json::from_slice(&cap_out.stdout).unwrap();
+        assert_eq!(caps["features"]["grpc"]["proto_files"], true);
+        assert_eq!(caps["features"]["grpc"]["protoset"], true);
+
+        // 1. Direct Executor execution with local `.proto` + import dir (zero reflection!)
+        let executor = Executor::new().unwrap();
+        let (_cancel, rx) = CancelHandle::new();
+        let proto_req = ResolvedRequest::grpc_with_schema(
+            Some("hello_proto".into()),
+            parse_grpc_target(&format!("{}/{}/SayHello", srv.addr, ECHO_SERVICE_NAME)).unwrap(),
+            GrpcSchemaConfig {
+                proto_files: vec![echo_proto.clone()],
+                import_paths: vec![fixture_dir.clone()],
+                protoset_files: vec![],
+            },
+            vec![],
+            br#"{"name":"ProtoAda"}"#.to_vec(),
+        );
+        let mut s_proto = executor
+            .execute(&proto_req, ExecuteOptions::default(), rx.clone())
+            .await
+            .unwrap();
+        let body_proto = collect_stream_body(&mut s_proto).await.unwrap();
+        let json_proto: serde_json::Value = serde_json::from_slice(&body_proto).unwrap();
+        assert_eq!(json_proto["message"], "Hello, ProtoAda!");
+        assert_eq!(srv.stats.reflection_v1_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(srv.stats.reflection_v1alpha_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Direct Executor execution with binary `.protoset` (including nested AdminService!)
+        let pset_req = ResolvedRequest::grpc_with_schema(
+            Some("admin_pset".into()),
+            parse_grpc_target(&format!("{}/{}/GetInfo", srv.addr, ADMIN_SERVICE_NAME)).unwrap(),
+            GrpcSchemaConfig {
+                proto_files: vec![],
+                import_paths: vec![],
+                protoset_files: vec![protoset_path.clone()],
+            },
+            vec![],
+            br#"{"component":"protoset-core"}"#.to_vec(),
+        );
+        let mut s_pset = executor
+            .execute(&pset_req, ExecuteOptions::default(), rx.clone())
+            .await
+            .unwrap();
+        let body_pset = collect_stream_body(&mut s_pset).await.unwrap();
+        let json_pset: serde_json::Value = serde_json::from_slice(&body_pset).unwrap();
+        assert_eq!(json_pset["component"], "protoset-core");
+        assert_eq!(json_pset["detail"]["label"], "admin:protoset-core");
+
+        // 3. CLI `nuntio run` with `# @proto` / `# @proto-import` (including ### Shared + chaining)
+        //    and `# @protoset` against the reflection-disabled server
+        let http_doc = tmp.path().join("local_schemas.http");
+        let echo_proto_str = echo_proto.to_string_lossy().replace('\\', "/");
+        let admin_proto_str = admin_proto.to_string_lossy().replace('\\', "/");
+        let fixture_dir_str = fixture_dir.to_string_lossy().replace('\\', "/");
+        let protoset_str = protoset_path.to_string_lossy().replace('\\', "/");
+        fs::write(
+            &http_doc,
+            format!(
+                r#"@grpc_host = {addr}
+
+### Shared
+# @proto {echo_proto_str}
+# @proto-import {fixture_dir_str}
+
+### 1. Hello via shared @proto
+# @name hello_local
+# @assert status == OK
+# @assert body $.message == "Hello, Local!"
+GRPC {{{{grpc_host}}}}/{ECHO_SERVICE_NAME}/SayHello
+
+{{"name": "Local"}}
+
+### 2. Chained Admin via block @proto + shared @proto-import
+# @name admin_chained
+# @proto {admin_proto_str}
+# @assert status == OK
+# @assert body $.detail.label == "admin:Hello, Local!"
+GRPC {{{{grpc_host}}}}/{ADMIN_SERVICE_NAME}/GetInfo
+
+{{"component": "{{{{hello_local.response.body.$.message}}}}"}}
+
+### 3. Streaming rejected offline via local @proto
+# @name stream_local
+GRPC 127.0.0.1:1/{ECHO_SERVICE_NAME}/ServerStream
+
+{{}}
+"#,
+                addr = srv.addr,
+            ),
+        )
+        .unwrap();
+
+        let doc_str = http_doc.to_str().unwrap();
+        let out_chain = run_cli(
+            &["run", doc_str, "admin_chained", "--no-history"],
+            &tmp,
+            None,
+        )
+        .await;
+        assert_eq!(
+            out_chain.status.code(),
+            Some(exit_code::OK as i32),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_chain.stderr)
+        );
+        let out_json: serde_json::Value = serde_json::from_slice(&out_chain.stdout).unwrap();
+        assert_eq!(out_json["detail"]["label"], "admin:Hello, Local!");
+
+        // Streaming method is rejected offline BEFORE attempting to connect to 127.0.0.1:1 -> exit code 2!
+        let out_stream = run_cli(
+            &["run", doc_str, "stream_local", "--no-history"],
+            &tmp,
+            None,
+        )
+        .await;
+        assert_eq!(
+            out_stream.status.code(),
+            Some(exit_code::INVALID_INPUT as i32)
+        );
+        assert!(
+            String::from_utf8_lossy(&out_stream.stderr)
+                .contains("Streaming gRPC methods are not supported yet.")
+        );
+
+        // 4. Plain .http file (no directives) executed with CLI `--proto` / `--proto-import` and `--protoset`
+        let plain_doc = tmp.path().join("plain_grpc.http");
+        fs::write(
+            &plain_doc,
+            format!(
+                r#"### Plain Hello
+# @name plain_hello
+# @assert status == OK
+GRPC {addr}/{ECHO_SERVICE_NAME}/SayHello
+
+{{"name": "CliFlag"}}
+
+### Plain HTTP
+# @name plain_http
+GET http://127.0.0.1:1/unused
+"#,
+                addr = srv.addr,
+            ),
+        )
+        .unwrap();
+        let plain_str = plain_doc.to_str().unwrap();
+
+        // Fails without reflection or local schema -> exit code 3 (reflection failure)
+        let out_no_schema = run_cli(
+            &["run", plain_str, "plain_hello", "--no-history"],
+            &tmp,
+            None,
+        )
+        .await;
+        assert_eq!(
+            out_no_schema.status.code(),
+            Some(exit_code::TRANSPORT_FAILURE as i32)
+        );
+
+        // Succeeds with CLI `--proto` + `--proto-import`
+        let out_cli_proto = run_cli(
+            &[
+                "run",
+                plain_str,
+                "plain_hello",
+                "--proto",
+                echo_proto.to_str().unwrap(),
+                "--proto-import",
+                fixture_dir.to_str().unwrap(),
+                "--no-history",
+            ],
+            &tmp,
+            None,
+        )
+        .await;
+        assert_eq!(
+            out_cli_proto.status.code(),
+            Some(exit_code::OK as i32),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_cli_proto.stderr)
+        );
+        let j1: serde_json::Value = serde_json::from_slice(&out_cli_proto.stdout).unwrap();
+        assert_eq!(j1["message"], "Hello, CliFlag!");
+
+        // Succeeds with CLI `--protoset`
+        let out_cli_pset = run_cli(
+            &[
+                "run",
+                plain_str,
+                "plain_hello",
+                "--protoset",
+                protoset_path.to_str().unwrap(),
+                "--no-history",
+            ],
+            &tmp,
+            None,
+        )
+        .await;
+        assert_eq!(out_cli_pset.status.code(), Some(exit_code::OK as i32));
+        let j2: serde_json::Value = serde_json::from_slice(&out_cli_pset.stdout).unwrap();
+        assert_eq!(j2["message"], "Hello, CliFlag!");
+
+        // CLI `--proto` on an HTTP-only request fails with exit code 2
+        let out_http_flag = run_cli(
+            &[
+                "run",
+                plain_str,
+                "plain_http",
+                "--proto",
+                echo_proto.to_str().unwrap(),
+                "--no-history",
+            ],
+            &tmp,
+            None,
+        )
+        .await;
+        assert_eq!(
+            out_http_flag.status.code(),
+            Some(exit_code::INVALID_INPUT as i32)
+        );
+
+        // CLI `--proto-import` without `--proto` or `# @proto` fails with exit code 2
+        let out_orphan_import = run_cli(
+            &[
+                "run",
+                plain_str,
+                "plain_hello",
+                "--proto-import",
+                fixture_dir.to_str().unwrap(),
+                "--no-history",
+            ],
+            &tmp,
+            None,
+        )
+        .await;
+        assert_eq!(
+            out_orphan_import.status.code(),
+            Some(exit_code::INVALID_INPUT as i32)
+        );
+
+        // 5. Stdio v2 with `schema` (both `.proto` and `.protoset`) works against reflection-disabled server
+        let stdio_proto_req = serde_json::json!({
+            "version": 2,
+            "protocol": "grpc",
+            "target": {
+                "authority": srv.addr.to_string(),
+                "security": "plaintext",
+                "service": ECHO_SERVICE_NAME,
+                "method": "SayHello"
+            },
+            "metadata": [],
+            "body": { "encoding": "base64", "data": STANDARD.encode(r#"{"name":"StdioProto"}"#) },
+            "timeout_ms": 5000,
+            "schema": {
+                "proto_files": [echo_proto_str],
+                "import_paths": [fixture_dir_str],
+                "protoset_files": []
+            }
+        });
+        let stdio_out = run_cli(
+            &["transport", "--stdio"],
+            &tmp,
+            Some(stdio_proto_req.to_string().as_bytes()),
+        )
+        .await;
+        assert_eq!(
+            stdio_out.status.code(),
+            Some(exit_code::OK as i32),
+            "stderr: {}",
+            String::from_utf8_lossy(&stdio_out.stderr)
+        );
+        let recs: Vec<serde_json::Value> = String::from_utf8_lossy(&stdio_out.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs[2]["grpc_status"], 0);
+        let chunk_bytes = STANDARD.decode(recs[1]["data"].as_str().unwrap()).unwrap();
+        let chunk_json: serde_json::Value = serde_json::from_slice(&chunk_bytes).unwrap();
+        assert_eq!(chunk_json["message"], "Hello, StdioProto!");
+
+        let stdio_pset_req = serde_json::json!({
+            "version": 2,
+            "protocol": "grpc",
+            "target": {
+                "authority": srv.addr.to_string(),
+                "security": "plaintext",
+                "service": ADMIN_SERVICE_NAME,
+                "method": "GetInfo"
+            },
+            "body": { "encoding": "base64", "data": STANDARD.encode(r#"{"component":"stdio-pb"}"#) },
+            "schema": {
+                "protoset_files": [protoset_str]
+            }
+        });
+        let stdio_pset_out = run_cli(
+            &["transport", "--stdio"],
+            &tmp,
+            Some(stdio_pset_req.to_string().as_bytes()),
+        )
+        .await;
+        assert_eq!(stdio_pset_out.status.code(), Some(exit_code::OK as i32));
+        let pset_recs: Vec<serde_json::Value> = String::from_utf8_lossy(&stdio_pset_out.stdout)
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(pset_recs[2]["grpc_status"], 0);
+        let pset_chunk = STANDARD
+            .decode(pset_recs[1]["data"].as_str().unwrap())
+            .unwrap();
+        let pset_json: serde_json::Value = serde_json::from_slice(&pset_chunk).unwrap();
+        assert_eq!(pset_json["detail"]["label"], "admin:stdio-pb");
+
+        // 6. Missing .proto file, missing service in local schema, and missing Any type fail with exit 2
+        let missing_proto = tmp.path().join("missing.proto");
+        let out_missing = run_cli(
+            &[
+                "run",
+                plain_str,
+                "plain_hello",
+                "--proto",
+                missing_proto.to_str().unwrap(),
+                "--no-history",
+            ],
+            &tmp,
+            None,
+        )
+        .await;
+        assert_eq!(
+            out_missing.status.code(),
+            Some(exit_code::INVALID_INPUT as i32)
+        );
+
+        let missing_svc_req = ResolvedRequest::grpc_with_schema(
+            Some("wrong_svc".into()),
+            parse_grpc_target(&format!("{}/unknown.Svc/Call", srv.addr)).unwrap(),
+            GrpcSchemaConfig {
+                proto_files: vec![echo_proto.clone()],
+                import_paths: vec![fixture_dir.clone()],
+                protoset_files: vec![],
+            },
+            vec![],
+            b"{}".to_vec(),
+        );
+        let svc_err = executor
+            .execute(&missing_svc_req, ExecuteOptions::default(), rx.clone())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(svc_err.kind, TransportErrorKind::InvalidInput);
+        assert!(svc_err.message.contains("local protobuf schema"));
+
+        // Response containing an `Any` type absent from local schema fails cleanly without calling reflection
+        let any_missing_req = ResolvedRequest::grpc_with_schema(
+            Some("any_missing".into()),
+            parse_grpc_target(&format!("{}/{}/Echo", srv.addr, ECHO_SERVICE_NAME)).unwrap(),
+            GrpcSchemaConfig {
+                proto_files: vec![echo_proto.clone()],
+                import_paths: vec![fixture_dir.clone()],
+                protoset_files: vec![],
+            },
+            vec![],
+            br#"{"text":"__return_unknown_any__"}"#.to_vec(),
+        );
+        let any_err = executor
+            .execute(&any_missing_req, ExecuteOptions::default(), rx.clone())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(any_err.kind, TransportErrorKind::InvalidInput);
+        assert!(any_err.message.contains("local protobuf schema"));
+        assert_eq!(srv.stats.reflection_v1_calls.load(Ordering::SeqCst), 0);
+
+        // Including the extra `.proto` defining `HiddenPayload` resolves the embedded `Any` locally!
+        let unregistered_proto = fixture_dir.join("unregistered.proto");
+        let any_present_req = ResolvedRequest::grpc_with_schema(
+            Some("any_present".into()),
+            parse_grpc_target(&format!("{}/{}/Echo", srv.addr, ECHO_SERVICE_NAME)).unwrap(),
+            GrpcSchemaConfig {
+                proto_files: vec![echo_proto, unregistered_proto],
+                import_paths: vec![fixture_dir],
+                protoset_files: vec![],
+            },
+            vec![],
+            br#"{"text":"__return_unknown_any__"}"#.to_vec(),
+        );
+        let mut s_any = executor
+            .execute(&any_present_req, ExecuteOptions::default(), rx)
+            .await
+            .unwrap();
+        let any_body = collect_stream_body(&mut s_any).await.unwrap();
+        let any_json: serde_json::Value = serde_json::from_slice(&any_body).unwrap();
+        assert_eq!(
+            any_json["payload"]["@type"],
+            "type.googleapis.com/nuntio.test.hidden.HiddenPayload"
+        );
+        assert_eq!(any_json["payload"]["secretNote"], "test");
+        assert_eq!(srv.stats.reflection_v1_calls.load(Ordering::SeqCst), 0);
 
         srv.shutdown().await;
     }

@@ -25,6 +25,8 @@
 //! - `metadata`: optional `[{ "name": string, "value": string, "encoding"?: "utf8" | "base64" }]`
 //! - `body`: optional `{ "encoding": "utf8" | "base64", "data": string }` (absent/empty => `{}`)
 //! - `timeout_ms`: optional positive integer milliseconds
+//! - `schema`: optional `{ "proto_files"?: string[], "import_paths"?: string[], "protoset_files"?: string[] }`
+//!   (when `proto_files` or `protoset_files` is non-empty, resolves descriptors locally without server reflection)
 //!
 //! Responses on `stdout` (JSONL):
 //! 1. `{"version":2,"protocol":"grpc","type":"headers","http_status"?:200,"http_version"?:"HTTP/2","initial_metadata":[...]}`
@@ -40,6 +42,7 @@
 //!      `{"version":2,"protocol":"grpc","type":"end","state":"error","code":"...","message":"...","body_bytes":0,"timing":{...}}`
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -57,7 +60,7 @@ use crate::output::{
     write_jsonl_response, write_jsonl_transport_pre_header_failure,
     write_jsonl_v2_pre_header_error, write_jsonl_v2_transport_pre_header_failure,
 };
-use crate::protocol::Protocol;
+use crate::protocol::{GrpcSchemaConfig, Protocol};
 use crate::redact::redact_url;
 use crate::resolver::{ResolvedHeader, ResolvedRequest};
 
@@ -93,6 +96,19 @@ pub struct StdioGrpcRequestV2 {
     pub body: Option<StdioBody>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub schema: Option<StdioGrpcSchema>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StdioGrpcSchema {
+    #[serde(default)]
+    pub proto_files: Vec<String>,
+    #[serde(default)]
+    pub import_paths: Vec<String>,
+    #[serde(default)]
+    pub protoset_files: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -489,7 +505,47 @@ fn parse_v2_grpc_request(
         enforce_timeout_on_sse: true,
     };
 
-    let resolved = ResolvedRequest::grpc(None, target, metadata, body);
+    let mut schema = GrpcSchemaConfig::default();
+    if let Some(raw_schema) = req.schema {
+        for p in raw_schema.proto_files {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                return Err(StdioParseError::v2(
+                    "invalid_request",
+                    "schema.proto_files entries cannot be empty",
+                ));
+            }
+            schema.proto_files.push(PathBuf::from(trimmed));
+        }
+        for p in raw_schema.import_paths {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                return Err(StdioParseError::v2(
+                    "invalid_request",
+                    "schema.import_paths entries cannot be empty",
+                ));
+            }
+            schema.import_paths.push(PathBuf::from(trimmed));
+        }
+        for p in raw_schema.protoset_files {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                return Err(StdioParseError::v2(
+                    "invalid_request",
+                    "schema.protoset_files entries cannot be empty",
+                ));
+            }
+            schema.protoset_files.push(PathBuf::from(trimmed));
+        }
+        if schema.proto_files.is_empty() && !schema.import_paths.is_empty() {
+            return Err(StdioParseError::v2(
+                "invalid_request",
+                "schema.import_paths requires at least one entry in schema.proto_files",
+            ));
+        }
+    }
+
+    let resolved = ResolvedRequest::grpc_with_schema(None, target, schema, metadata, body);
     Ok((resolved, options))
 }
 
@@ -707,5 +763,34 @@ mod tests {
         let meta_err = parse_stdio_request(bad_meta).unwrap_err();
         assert_eq!(meta_err.response_version, 2);
         assert!(!meta_err.message.contains("sentinel-bad"));
+
+        // v2 request with optional local `schema` parses cleanly
+        let with_schema = r#"{
+            "version": 2,
+            "protocol": "grpc",
+            "target": {"authority": "localhost:50051", "security": "plaintext", "service": "pkg.Svc", "method": "Call"},
+            "schema": {
+                "proto_files": ["/tmp/echo.proto"],
+                "import_paths": ["/tmp/proto"],
+                "protoset_files": ["/tmp/extra.pb"]
+            }
+        }"#;
+        let (schema_req, _) = parse_stdio_request(with_schema).unwrap();
+        let sc = schema_req.grpc_schema().unwrap();
+        assert_eq!(sc.proto_files, vec![PathBuf::from("/tmp/echo.proto")]);
+        assert_eq!(sc.import_paths, vec![PathBuf::from("/tmp/proto")]);
+        assert_eq!(sc.protoset_files, vec![PathBuf::from("/tmp/extra.pb")]);
+
+        // `schema.import_paths` without `schema.proto_files` rejected with v2 error
+        let bad_imports = r#"{
+            "version": 2,
+            "protocol": "grpc",
+            "target": {"authority": "localhost:50051", "security": "plaintext", "service": "pkg.Svc", "method": "Call"},
+            "schema": { "import_paths": ["/tmp/proto"] }
+        }"#;
+        let imp_err = parse_stdio_request(bad_imports).unwrap_err();
+        assert_eq!(imp_err.response_version, 2);
+        assert_eq!(imp_err.code, "invalid_request");
+        assert!(imp_err.message.contains("proto_files"));
     }
 }
