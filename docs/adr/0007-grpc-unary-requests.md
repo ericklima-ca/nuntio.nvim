@@ -31,7 +31,11 @@ At the same time, introducing full streaming RPCs, local `.proto` import graphs,
 
 ### 4. Trailer-Preserving Direct `Channel` Execution
 - Rather than calling Tonic's high-level `Grpc::unary()` (which merges trailers into initial metadata, collapses transport errors into `tonic::Status`, discards underlying HTTP status/version, and does not enforce unary cardinality > 1), execute unary RPCs directly over `tonic::transport::Channel` using `tower_service::Service` and `http_body_util::BodyExt::frame()`.
-- This preserves initial metadata and trailing metadata as separate ordered lists (including repeated keys and `-bin` binary entries), captures actual HTTP status/version when present, enforces strict unary response cardinality (exactly one message on `OK`, rejecting `0` or `>1` messages as protocol errors while accepting valid empty 0-byte protobuf messages `{}`), and returns empty bodies for non-OK responses.
+- Enforce strict gRPC-over-HTTP/2 response validation before accepting a completed response:
+  - Require HTTP status `200` and a single `content-type` of `application/grpc` or `application/grpc+proto` (with optional media-type parameters).
+  - Validate `grpc-encoding` (rejecting duplicates, non-ASCII values, or unsupported encodings).
+  - Reject duplicate or non-digit `grpc-status` headers, Trailers-Only responses carrying DATA or trailing HEADERS frames, and unary cardinality violations (`0` or `>1` messages on `OK`, while accepting valid empty 0-byte protobuf messages `{}`).
+- Preserve initial metadata and trailing metadata as separate ordered lists (including repeated keys and `-bin` binary entries), split proxy-coalesced comma-separated `-bin` metadata values per RFC 7540 / gRPC over HTTP/2 into individual binary entries, capture actual HTTP status/version when present, and return empty bodies for non-OK responses.
 
 ### 5. Transport Error vs. Completed RPC Classification
 - Classify outcomes using execution phase, locally controlled deadlines/cancellation, transport error sources, and the presence of a server-emitted `grpc-status` trailer/header:
@@ -44,7 +48,8 @@ At the same time, introducing full streaming RPCs, local `.proto` import graphs,
 
 ### 6. In-Memory Reflection Caching
 - Cache discovered `DescriptorPool` state in memory per `GrpcTransport` instance, keyed by `(normalized_authority, GrpcSecurity, AuthContextId)`.
-- Compute `AuthContextId` using a 32-byte random process-local salt hashed over auth-relevant metadata (`authorization`, `cookie`, `*token*`, `*key*`, `*secret*`, `*auth*`) so raw credentials are never stored in cache keys or printed in debug output.
+- Drive reflection metadata forwarding and `AuthContextId` computation from the exact same metadata subset (`reflection_context_metadata`), hashing all forwarded non-ephemeral metadata (including arbitrary custom authentication or tenant-scoping headers and binary identity metadata) with a 32-byte random process-local salt so raw credentials are never stored in cache keys or printed in debug output, and custom auth headers can never cause cross-context descriptor reuse.
+- Exclude only well-known ephemeral per-request tracing/correlation keys (`x-request-id`, `x-correlation-id`, `traceparent`, B3 headers, etc.) unless their values look like credentials or match a tracked secret.
 - Use per-key async mutexes so the global cache map lock is never held across network I/O, enabling incremental multi-service discovery on the same endpoint without duplicating reflection calls.
 - Never persist descriptors or auth context identifiers to disk. Under Neovim's one-request-per-process stdio model, caching naturally scopes to a single subprocess invocation rather than introducing a background daemon.
 
@@ -67,8 +72,8 @@ At the same time, introducing full streaming RPCs, local `.proto` import graphs,
 - Never persist arbitrary server `grpc-message` values by default, and redact sensitive request/response metadata even when `store_headers = true`.
 
 ### 10. Security, Redaction, and Raw-vs-Display Separation
-- Reuse and extend `cli/src/redact.rs` and `lua/nuntio/sensitive.lua` with request-scoped `SecretScrubber` tracking known secrets (including non-JWT values and both encoded and decoded forms of `-bin` metadata).
-- Sanitize `grpc-message` against terminal escape sequences and tracked secrets before human-readable output.
+- Reuse and extend `cli/src/redact.rs` and `lua/nuntio/sensitive.lua` with request-scoped `SecretScrubber` tracking known secrets (including non-JWT values and both encoded and decoded forms of `-bin` metadata, including comma-coalesced segments).
+- Sanitize `grpc-message` and all server-provided header/reflection diagnostic strings against ANSI CSI/OSC escape sequences, control characters, JWTs, and tracked secrets before emitting errors or human-readable output.
 - Keep raw in-memory metadata/body intact for request chaining and explicitly requested raw `--output body`, while redacting sensitive metadata in public structured outputs (`--output json`, `--output jsonl`), assertion failure diagnostics, UI metadata views, and persisted history.
 - Never disable TLS certificate verification in production or downgrade `grpcs://` to plaintext.
 

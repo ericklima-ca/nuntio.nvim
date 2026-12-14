@@ -437,6 +437,19 @@ describe("gRPC assertions and redaction", function()
     local dumped = vim.json.encode(summary)
     assert_nil(dumped:find(sentinel, 1, true), "sentinel leaked in assertion output: " .. dumped)
     assert_nil(dumped:find("expected-secret", 1, true), "sensitive expected value leaked in assertion output")
+
+    -- Neutral `-bin` metadata carrying credentials or comma-coalesced secrets must be redacted
+    -- even when no explicit secret list is supplied
+    local b64_bearer = vim.base64.encode("Bearer hidden-token-99")
+    assert_eq(Sensitive.redact_metadata_value("x-custom-bin", b64_bearer, nil), "<redacted>")
+    assert_eq(
+      Sensitive.redact_metadata_value("x-custom-bin", "AQID, " .. bin_secret_b64, { sentinel }),
+      "<redacted>"
+    )
+
+    -- ST-terminated and BEL-terminated OSC sequences must be stripped completely
+    local osc_msg = "bad \27]0;evil-title\7hdr \27]8;;https://evil.example\27\\click\27]8;;\27\\"
+    assert_eq(Sensitive.sanitize_grpc_message(osc_msg, { sentinel }), "bad hdr click")
   end)
 end)
 
