@@ -4,8 +4,6 @@ use std::fmt;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, MethodDescriptor, ServiceDescriptor};
 use prost_types::{FileDescriptorProto, FileDescriptorSet};
@@ -24,12 +22,67 @@ use tonic_reflection::pb::v1alpha as refl_v1alpha;
 
 use crate::grpc::metadata::GrpcMetadataEntry;
 use crate::protocol::{GrpcSecurity, GrpcTarget};
-use crate::redact::{
-    SecretScrubber, is_sensitive_name, looks_like_credential, sanitize_grpc_message,
-};
+use crate::redact::{SecretScrubber, looks_like_credential, sanitize_grpc_message};
 use crate::transport::{TransportError, TransportErrorKind};
 
 const MAX_REFLECTION_FILES: usize = 512;
+
+/// Well-known per-request correlation and tracing headers that do not represent authentication
+/// or tenant scoping. Excluded from both reflection forwarding and the reflection cache key
+/// unless their value looks like a credential or matches a tracked secret.
+const EPHEMERAL_TRACING_KEYS: &[&str] = &[
+    "x-request-id",
+    "request-id",
+    "x-correlation-id",
+    "correlation-id",
+    "x-trace-id",
+    "traceparent",
+    "tracestate",
+    "b3",
+    "x-b3-traceid",
+    "x-b3-spanid",
+    "x-b3-parentspanid",
+    "x-b3-sampled",
+    "x-b3-flags",
+    "x-amzn-trace-id",
+    "x-cloud-trace-context",
+    "x-ot-span-context",
+    "grpc-trace-bin",
+];
+
+/// Return the exact metadata subset forwarded on reflection RPCs and hashed into `AuthContextId`.
+///
+/// Keeping forwarding and cache-keying driven by the same function guarantees that custom
+/// authentication or tenant-scoping headers (e.g., `x-tenant-id`, `x-custom-caller`, custom
+/// `-bin` identity tokens) can never cause cross-context descriptor reuse.
+fn reflection_context_metadata<'a>(
+    metadata: &'a [GrpcMetadataEntry],
+    scrubber: &SecretScrubber,
+) -> Vec<&'a GrpcMetadataEntry> {
+    metadata
+        .iter()
+        .filter(|entry| {
+            if !EPHEMERAL_TRACING_KEYS.contains(&entry.key()) {
+                return true;
+            }
+            match entry {
+                GrpcMetadataEntry::Ascii { value, .. } => {
+                    looks_like_credential(value) || scrubber.contains_secret(value)
+                }
+                GrpcMetadataEntry::Binary {
+                    raw_bytes,
+                    canonical_base64,
+                    ..
+                } => {
+                    scrubber.contains_secret(canonical_base64)
+                        || std::str::from_utf8(raw_bytes).ok().is_some_and(|s| {
+                            looks_like_credential(s) || scrubber.contains_secret(s)
+                        })
+                }
+            }
+        })
+        .collect()
+}
 
 pub const REFLECTION_REQUIRED_MESSAGE: &str =
     "gRPC server reflection is required in this version of Nuntio.";
@@ -100,37 +153,29 @@ impl ReflectionCache {
         }
     }
 
-    fn compute_auth_context(&self, metadata: &[GrpcMetadataEntry]) -> AuthContextId {
-        let mut auth_entries: Vec<(&str, &[u8])> = Vec::new();
-        for entry in metadata {
-            let is_auth = match entry {
-                GrpcMetadataEntry::Ascii { key, value } => {
-                    is_sensitive_name(key) || looks_like_credential(value)
-                }
-                GrpcMetadataEntry::Binary { key, raw_bytes, .. } => {
-                    is_sensitive_name(key)
-                        || std::str::from_utf8(raw_bytes)
-                            .ok()
-                            .is_some_and(looks_like_credential)
-                }
+    fn compute_auth_context(
+        &self,
+        metadata: &[GrpcMetadataEntry],
+        scrubber: &SecretScrubber,
+    ) -> AuthContextId {
+        let context_entries = reflection_context_metadata(metadata, scrubber);
+        let mut auth_entries: Vec<(&str, bool, &[u8])> = Vec::with_capacity(context_entries.len());
+        for entry in context_entries {
+            let bytes = match entry {
+                GrpcMetadataEntry::Ascii { value, .. } => value.as_bytes(),
+                GrpcMetadataEntry::Binary { raw_bytes, .. } => raw_bytes.as_slice(),
             };
-            if is_auth {
-                let bytes = match entry {
-                    GrpcMetadataEntry::Ascii { value, .. } => value.as_bytes(),
-                    GrpcMetadataEntry::Binary { raw_bytes, .. } => raw_bytes.as_slice(),
-                };
-                auth_entries.push((entry.key(), bytes));
-            }
+            auth_entries.push((entry.key(), entry.is_binary(), bytes));
         }
         auth_entries.sort_unstable();
 
         let mut hasher = Sha256::new();
         hasher.update(self.salt);
         hasher.update((auth_entries.len() as u64).to_le_bytes());
-        for (k, v) in auth_entries {
+        for (k, is_binary, v) in auth_entries {
             hasher.update((k.len() as u64).to_le_bytes());
             hasher.update(k.as_bytes());
-            hasher.update([0u8]);
+            hasher.update([u8::from(is_binary), 0u8]);
             hasher.update((v.len() as u64).to_le_bytes());
             hasher.update(v);
         }
@@ -142,11 +187,12 @@ impl ReflectionCache {
         &self,
         target: &GrpcTarget,
         metadata: &[GrpcMetadataEntry],
+        scrubber: &SecretScrubber,
     ) -> Arc<AsyncMutex<CachedPool>> {
         let key = CacheKey {
             authority: target.authority.clone(),
             security: target.security,
-            auth_context: self.compute_auth_context(metadata),
+            auth_context: self.compute_auth_context(metadata, scrubber),
         };
         let mut map = self
             .entries
@@ -170,7 +216,7 @@ impl ReflectionCache {
         cancel_rx: &mut watch::Receiver<bool>,
         scrubber: &SecretScrubber,
     ) -> Result<ResolvedMethod, TransportError> {
-        let lock = self.entry_lock(target, metadata);
+        let lock = self.entry_lock(target, metadata, scrubber);
         let mut cached = lock.lock().await;
 
         if let Some(svc) = cached.pool.get_service_by_name(&target.service) {
@@ -190,7 +236,7 @@ impl ReflectionCache {
         )
         .await?;
 
-        merge_and_rebuild_pool(&mut cached, fetched_files, used_version)?;
+        merge_and_rebuild_pool(&mut cached, fetched_files, used_version, scrubber)?;
 
         let svc = cached
             .pool
@@ -222,7 +268,7 @@ impl ReflectionCache {
         cancel_rx: &mut watch::Receiver<bool>,
         scrubber: &SecretScrubber,
     ) -> Result<DescriptorPool, TransportError> {
-        let lock = self.entry_lock(target, metadata);
+        let lock = self.entry_lock(target, metadata, scrubber);
         let mut cached = lock.lock().await;
 
         let missing: Vec<String> = symbols
@@ -239,6 +285,7 @@ impl ReflectionCache {
             if cached.pool.get_message_by_name(&sym).is_some() {
                 continue;
             }
+            let safe_sym = sanitize_grpc_message(&sym, Some(scrubber));
             let (fetched_files, used_version) = fetch_symbol_with_dependencies(
                 channel.clone(),
                 &sym,
@@ -256,7 +303,7 @@ impl ReflectionCache {
                     TransportError::new(
                         TransportErrorKind::Reflection,
                         format!(
-                            "unable to resolve descriptor for google.protobuf.Any type '{sym}': {}",
+                            "unable to resolve descriptor for google.protobuf.Any type '{safe_sym}': {}",
                             err.message
                         ),
                     )
@@ -264,7 +311,7 @@ impl ReflectionCache {
                     err
                 }
             })?;
-            merge_and_rebuild_pool(&mut cached, fetched_files, used_version)?;
+            merge_and_rebuild_pool(&mut cached, fetched_files, used_version, scrubber)?;
         }
 
         Ok(cached.pool.clone())
@@ -314,6 +361,7 @@ fn merge_and_rebuild_pool(
     cached: &mut CachedPool,
     new_files: BTreeMap<String, FileDescriptorProto>,
     used_version: ReflectionVersion,
+    scrubber: &SecretScrubber,
 ) -> Result<(), TransportError> {
     let mut candidate_files = cached.files_by_name.clone();
     for (name, proto) in new_files {
@@ -324,9 +372,10 @@ fn merge_and_rebuild_pool(
         file: candidate_files.values().cloned().collect(),
     };
     let pool = DescriptorPool::from_file_descriptor_set(fds).map_err(|err| {
+        let safe_err = sanitize_grpc_message(&err.to_string(), Some(scrubber));
         TransportError::new(
             TransportErrorKind::Reflection,
-            format!("reflected protobuf descriptors are malformed or inconsistent: {err}"),
+            format!("reflected protobuf descriptors are malformed or inconsistent: {safe_err}"),
         )
     })?;
 
@@ -419,11 +468,12 @@ enum ReflectionFetchError {
 fn attach_reflection_metadata<T>(
     req: &mut Request<T>,
     metadata: &[GrpcMetadataEntry],
+    scrubber: &SecretScrubber,
     remaining: Duration,
 ) -> Result<(), TransportError> {
     req.set_timeout(remaining);
     let map = req.metadata_mut();
-    for entry in metadata {
+    for entry in reflection_context_metadata(metadata, scrubber) {
         match entry {
             GrpcMetadataEntry::Ascii { key, value } => {
                 let k = AsciiMetadataKey::from_bytes(key.as_bytes()).map_err(|_| {
@@ -493,11 +543,12 @@ fn classify_reflection_status(
     if let Some(te) = classify_status_transport_source(&status, scrubber) {
         return ReflectionFetchError::Fatal(te);
     }
+    let safe_symbol = sanitize_grpc_message(symbol, Some(scrubber));
     match status.code() {
         Code::Unimplemented => ReflectionFetchError::Unimplemented,
         Code::NotFound => ReflectionFetchError::Fatal(TransportError::new(
             TransportErrorKind::Reflection,
-            format!("symbol '{symbol}' not found via gRPC server reflection"),
+            format!("symbol '{safe_symbol}' not found via gRPC server reflection"),
         )),
         Code::Unauthenticated | Code::PermissionDenied => {
             let sanitized = sanitize_grpc_message(status.message(), Some(scrubber));
@@ -543,7 +594,9 @@ pub(crate) fn classify_status_transport_source(
 ) -> Option<TransportError> {
     let mut cur: Option<&(dyn StdError + 'static)> = status.source();
     while let Some(err) = cur {
-        let lower = err.to_string().to_ascii_lowercase();
+        let raw_text = err.to_string();
+        let lower = raw_text.to_ascii_lowercase();
+        let safe_text = sanitize_grpc_message(&raw_text, Some(scrubber));
         if lower.contains("certificate")
             || lower.contains("tls")
             || lower.contains("handshake")
@@ -552,7 +605,7 @@ pub(crate) fn classify_status_transport_source(
         {
             return Some(TransportError::new(
                 TransportErrorKind::Tls,
-                format!("gRPC TLS error: {}", scrubber.scrub(&err.to_string())),
+                format!("gRPC TLS error: {safe_text}"),
             ));
         }
         if err.is::<std::io::Error>()
@@ -562,19 +615,13 @@ pub(crate) fn classify_status_transport_source(
         {
             return Some(TransportError::new(
                 TransportErrorKind::Connection,
-                format!(
-                    "gRPC connection error: {}",
-                    scrubber.scrub(&err.to_string())
-                ),
+                format!("gRPC connection error: {safe_text}"),
             ));
         }
         if lower.contains("h2 protocol error") || lower.contains("protocol error") {
             return Some(TransportError::new(
                 TransportErrorKind::Protocol,
-                format!(
-                    "gRPC HTTP/2 protocol error: {}",
-                    scrubber.scrub(&err.to_string())
-                ),
+                format!("gRPC HTTP/2 protocol error: {safe_text}"),
             ));
         }
         if lower.contains("broken pipe")
@@ -584,10 +631,7 @@ pub(crate) fn classify_status_transport_source(
         {
             return Some(TransportError::new(
                 TransportErrorKind::IncompleteTransfer,
-                format!(
-                    "gRPC transfer interrupted: {}",
-                    scrubber.scrub(&err.to_string())
-                ),
+                format!("gRPC transfer interrupted: {safe_text}"),
             ));
         }
         cur = err.source();
@@ -601,12 +645,14 @@ fn decode_descriptor_batch(
     collected: &mut BTreeMap<String, FileDescriptorProto>,
     pending_deps: &mut VecDeque<String>,
     queued_deps: &mut BTreeSet<String>,
+    scrubber: &SecretScrubber,
 ) -> Result<(), TransportError> {
     for raw in raw_protos {
         let proto = FileDescriptorProto::decode(raw.as_slice()).map_err(|err| {
+            let safe_err = sanitize_grpc_message(&err.to_string(), Some(scrubber));
             TransportError::new(
                 TransportErrorKind::Reflection,
-                format!("failed to decode reflected FileDescriptorProto: {err}"),
+                format!("failed to decode reflected FileDescriptorProto: {safe_err}"),
             )
         })?;
         let name = proto.name().to_string();
@@ -668,7 +714,7 @@ async fn fetch_via_v1(
 
     let (tx, rx) = mpsc::channel::<refl_v1::ServerReflectionRequest>(8);
     let mut req = Request::new(ReceiverStream::new(rx));
-    attach_reflection_metadata(&mut req, metadata, remaining)
+    attach_reflection_metadata(&mut req, metadata, scrubber, remaining)
         .map_err(ReflectionFetchError::Fatal)?;
 
     // Send initial file_containing_symbol request before awaiting the response stream
@@ -806,10 +852,13 @@ async fn next_reflection_msg_v1(
         ))),
         res = &mut msg_fut => match res {
             Ok(Some(msg)) => Ok(msg),
-            Ok(None) => Err(ReflectionFetchError::Fatal(TransportError::new(
-                TransportErrorKind::Reflection,
-                format!("gRPC server reflection stream closed before resolving '{symbol}'"),
-            ))),
+            Ok(None) => {
+                let safe_symbol = sanitize_grpc_message(symbol, Some(scrubber));
+                Err(ReflectionFetchError::Fatal(TransportError::new(
+                    TransportErrorKind::Reflection,
+                    format!("gRPC server reflection stream closed before resolving '{safe_symbol}'"),
+                )))
+            }
             Err(st) => Err(classify_reflection_status(st, symbol, scrubber)),
         }
     }
@@ -826,6 +875,7 @@ fn handle_v1_response(
     queued_deps: &mut BTreeSet<String>,
     scrubber: &SecretScrubber,
 ) -> Result<(), ReflectionFetchError> {
+    let safe_target = sanitize_grpc_message(target_name, Some(scrubber));
     match resp.message_response {
         Some(refl_v1::server_reflection_response::MessageResponse::FileDescriptorResponse(fd)) => {
             decode_descriptor_batch(
@@ -834,6 +884,7 @@ fn handle_v1_response(
                 collected,
                 pending_deps,
                 queued_deps,
+                scrubber,
             )
             .map_err(ReflectionFetchError::Fatal)?;
             Ok(())
@@ -860,18 +911,18 @@ fn handle_v1_response(
             let sanitized = sanitize_grpc_message(&err.error_message, Some(scrubber));
             let detail = if err.error_code == Code::NotFound as i32 {
                 if is_dependency {
-                    format!("missing protobuf dependency '{target_name}' during server reflection")
+                    format!("missing protobuf dependency '{safe_target}' during server reflection")
                 } else {
-                    format!("symbol '{target_name}' not found via gRPC server reflection")
+                    format!("symbol '{safe_target}' not found via gRPC server reflection")
                 }
             } else if sanitized.is_empty() {
                 format!(
-                    "gRPC server reflection returned error code {} for '{target_name}'",
+                    "gRPC server reflection returned error code {} for '{safe_target}'",
                     err.error_code
                 )
             } else {
                 format!(
-                    "gRPC server reflection error for '{target_name}' (code {}): {sanitized}",
+                    "gRPC server reflection error for '{safe_target}' (code {}): {sanitized}",
                     err.error_code
                 )
             };
@@ -882,7 +933,7 @@ fn handle_v1_response(
         }
         _ => Err(ReflectionFetchError::Fatal(TransportError::new(
             TransportErrorKind::Reflection,
-            format!("unexpected response payload from gRPC server reflection for '{target_name}'"),
+            format!("unexpected response payload from gRPC server reflection for '{safe_target}'"),
         ))),
     }
 }
@@ -909,7 +960,7 @@ async fn fetch_via_v1alpha(
 
     let (tx, rx) = mpsc::channel::<refl_v1alpha::ServerReflectionRequest>(8);
     let mut req = Request::new(ReceiverStream::new(rx));
-    attach_reflection_metadata(&mut req, metadata, remaining)
+    attach_reflection_metadata(&mut req, metadata, scrubber, remaining)
         .map_err(ReflectionFetchError::Fatal)?;
 
     tx.send(refl_v1alpha::ServerReflectionRequest {
@@ -1043,10 +1094,13 @@ async fn next_reflection_msg_v1alpha(
         ))),
         res = &mut msg_fut => match res {
             Ok(Some(msg)) => Ok(msg),
-            Ok(None) => Err(ReflectionFetchError::Fatal(TransportError::new(
-                TransportErrorKind::Reflection,
-                format!("gRPC server reflection stream closed before resolving '{symbol}'"),
-            ))),
+            Ok(None) => {
+                let safe_symbol = sanitize_grpc_message(symbol, Some(scrubber));
+                Err(ReflectionFetchError::Fatal(TransportError::new(
+                    TransportErrorKind::Reflection,
+                    format!("gRPC server reflection stream closed before resolving '{safe_symbol}'"),
+                )))
+            }
             Err(st) => Err(classify_reflection_status(st, symbol, scrubber)),
         }
     }
@@ -1063,6 +1117,7 @@ fn handle_v1alpha_response(
     queued_deps: &mut BTreeSet<String>,
     scrubber: &SecretScrubber,
 ) -> Result<(), ReflectionFetchError> {
+    let safe_target = sanitize_grpc_message(target_name, Some(scrubber));
     match resp.message_response {
         Some(
             refl_v1alpha::server_reflection_response::MessageResponse::FileDescriptorResponse(fd),
@@ -1073,6 +1128,7 @@ fn handle_v1alpha_response(
                 collected,
                 pending_deps,
                 queued_deps,
+                scrubber,
             )
             .map_err(ReflectionFetchError::Fatal)?;
             Ok(())
@@ -1099,18 +1155,18 @@ fn handle_v1alpha_response(
             let sanitized = sanitize_grpc_message(&err.error_message, Some(scrubber));
             let detail = if err.error_code == Code::NotFound as i32 {
                 if is_dependency {
-                    format!("missing protobuf dependency '{target_name}' during server reflection")
+                    format!("missing protobuf dependency '{safe_target}' during server reflection")
                 } else {
-                    format!("symbol '{target_name}' not found via gRPC server reflection")
+                    format!("symbol '{safe_target}' not found via gRPC server reflection")
                 }
             } else if sanitized.is_empty() {
                 format!(
-                    "gRPC server reflection returned error code {} for '{target_name}'",
+                    "gRPC server reflection returned error code {} for '{safe_target}'",
                     err.error_code
                 )
             } else {
                 format!(
-                    "gRPC server reflection error for '{target_name}' (code {}): {sanitized}",
+                    "gRPC server reflection error for '{safe_target}' (code {}): {sanitized}",
                     err.error_code
                 )
             };
@@ -1121,21 +1177,9 @@ fn handle_v1alpha_response(
         }
         _ => Err(ReflectionFetchError::Fatal(TransportError::new(
             TransportErrorKind::Reflection,
-            format!("unexpected response payload from gRPC server reflection for '{target_name}'"),
+            format!("unexpected response payload from gRPC server reflection for '{safe_target}'"),
         ))),
     }
-}
-
-/// Decode a gRPC wire `-bin` metadata value into raw bytes (accepting padded or unpadded base64).
-pub(crate) fn decode_wire_binary_metadata(raw: &[u8]) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(raw).ok()?.trim();
-    if text.is_empty() {
-        return Some(Vec::new());
-    }
-    STANDARD
-        .decode(text)
-        .or_else(|_| STANDARD_NO_PAD.decode(text))
-        .ok()
 }
 
 #[cfg(test)]
@@ -1143,8 +1187,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auth_context_id_is_opaque_and_isolates_credentials_while_ignoring_request_ids() {
+    fn auth_context_id_is_opaque_isolates_custom_headers_and_ignores_ephemeral_tracing() {
         let cache = ReflectionCache::new();
+        let scrubber = SecretScrubber::new();
 
         let meta_a1 = vec![
             GrpcMetadataEntry::Ascii {
@@ -1154,6 +1199,10 @@ mod tests {
             GrpcMetadataEntry::Ascii {
                 key: "x-request-id".into(),
                 value: "req-1".into(),
+            },
+            GrpcMetadataEntry::Ascii {
+                key: "traceparent".into(),
+                value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
             },
         ];
         let meta_a2 = vec![
@@ -1171,12 +1220,63 @@ mod tests {
             value: "Bearer sentinel-beta-222".into(),
         }];
 
-        let id_a1 = cache.compute_auth_context(&meta_a1);
-        let id_a2 = cache.compute_auth_context(&meta_a2);
-        let id_b = cache.compute_auth_context(&meta_b);
+        let id_a1 = cache.compute_auth_context(&meta_a1, &scrubber);
+        let id_a2 = cache.compute_auth_context(&meta_a2, &scrubber);
+        let id_b = cache.compute_auth_context(&meta_b, &scrubber);
 
         assert_eq!(id_a1, id_a2);
         assert_ne!(id_a1, id_b);
+
+        // Non-heuristic custom authentication / tenant headers MUST isolate cache contexts!
+        let tenant_a = vec![GrpcMetadataEntry::Ascii {
+            key: "x-tenant-id".into(),
+            value: "acme-alpha".into(),
+        }];
+        let tenant_b = vec![GrpcMetadataEntry::Ascii {
+            key: "x-tenant-id".into(),
+            value: "acme-beta".into(),
+        }];
+        let empty: Vec<GrpcMetadataEntry> = Vec::new();
+        assert_ne!(
+            cache.compute_auth_context(&tenant_a, &scrubber),
+            cache.compute_auth_context(&tenant_b, &scrubber)
+        );
+        assert_ne!(
+            cache.compute_auth_context(&tenant_a, &scrubber),
+            cache.compute_auth_context(&empty, &scrubber)
+        );
+
+        // Custom binary identity headers MUST also isolate cache contexts!
+        let bin_a = vec![GrpcMetadataEntry::Binary {
+            key: "x-caller-badge-bin".into(),
+            raw_bytes: b"caller-a".to_vec(),
+            canonical_base64: "Y2FsbGVyLWE=".into(),
+        }];
+        let bin_b = vec![GrpcMetadataEntry::Binary {
+            key: "x-caller-badge-bin".into(),
+            raw_bytes: b"caller-b".to_vec(),
+            canonical_base64: "Y2FsbGVyLWI=".into(),
+        }];
+        assert_ne!(
+            cache.compute_auth_context(&bin_a, &scrubber),
+            cache.compute_auth_context(&bin_b, &scrubber)
+        );
+
+        // Ephemeral tracing key carrying a tracked secret MUST NOT be ignored!
+        let secret_scrubber = SecretScrubber::from_secrets(["my-weird-secret-99"]);
+        let secret_in_req_id = vec![GrpcMetadataEntry::Ascii {
+            key: "x-request-id".into(),
+            value: "my-weird-secret-99".into(),
+        }];
+        assert_ne!(
+            cache.compute_auth_context(&secret_in_req_id, &secret_scrubber),
+            cache.compute_auth_context(&empty, &secret_scrubber)
+        );
+
+        // Forwarded reflection metadata matches the cache-context subset exactly
+        let forwarded = reflection_context_metadata(&meta_a1, &scrubber);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].key(), "authorization");
 
         let dbg = format!("{id_a1:?}");
         assert!(!dbg.contains("sentinel-alpha-111"));

@@ -192,6 +192,23 @@ where
     Ok(out)
 }
 
+/// Decode a wire `-bin` response metadata header value into one or more raw byte payloads.
+///
+/// Per RFC 7540 / RFC 9110 and the gRPC over HTTP/2 specification, intermediaries may coalesce
+/// repeated `-bin` headers into a single comma-separated header field (e.g., `AQID, BAUG`).
+/// Accepts standard base64 with or without `=` padding on each segment; returns `None` if the
+/// header is non-UTF-8 or any segment contains invalid base64.
+pub fn decode_wire_binary_metadata_values(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let mut out = Vec::new();
+    for segment in text.split(',') {
+        let trimmed = segment.trim();
+        let decoded = decode_strict_base64(trimmed).ok()?;
+        out.push(decoded);
+    }
+    Some(out)
+}
+
 fn decode_strict_base64(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
     if input.is_empty() {
         return Ok(Vec::new());
@@ -264,5 +281,29 @@ mod tests {
         let bin_err =
             validate_metadata_entry("x-secret-bin", "!!!sentinel-not-b64!!!").unwrap_err();
         assert!(!bin_err.to_string().contains("sentinel-not-b64"));
+    }
+
+    #[test]
+    fn decodes_single_and_comma_coalesced_wire_binary_metadata() {
+        assert_eq!(
+            decode_wire_binary_metadata_values(b"AQID"),
+            Some(vec![vec![1, 2, 3]])
+        );
+        assert_eq!(decode_wire_binary_metadata_values(b""), Some(vec![vec![]]));
+        assert_eq!(
+            decode_wire_binary_metadata_values(b"AQID, BAUG"),
+            Some(vec![vec![1, 2, 3], vec![4, 5, 6]])
+        );
+        assert_eq!(
+            decode_wire_binary_metadata_values(b"aGVsbG8=,d29ybGQ"),
+            Some(vec![b"hello".to_vec(), b"world".to_vec()])
+        );
+        assert_eq!(
+            decode_wire_binary_metadata_values(b", AQID"),
+            Some(vec![vec![], vec![1, 2, 3]])
+        );
+        // Any malformed segment invalidates the coalesced header decode.
+        assert_eq!(decode_wire_binary_metadata_values(b"AQID, !!!bad!!!"), None);
+        assert_eq!(decode_wire_binary_metadata_values(&[0xff, 0xfe]), None);
     }
 }

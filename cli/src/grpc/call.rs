@@ -19,10 +19,10 @@ use crate::grpc::codec::{
     DynamicDecoder, collect_json_any_type_names, collect_missing_any_types_from_message,
     decode_request_json, encode_grpc_frame, encode_response_json,
 };
-use crate::grpc::metadata::{GrpcMetadataEntry, normalize_and_validate_metadata};
-use crate::grpc::reflection::{
-    ReflectionCache, classify_status_transport_source, decode_wire_binary_metadata,
+use crate::grpc::metadata::{
+    GrpcMetadataEntry, decode_wire_binary_metadata_values, normalize_and_validate_metadata,
 };
+use crate::grpc::reflection::{ReflectionCache, classify_status_transport_source};
 use crate::protocol::{GrpcCode, GrpcSecurity, GrpcTarget};
 use crate::redact::{SecretScrubber, sanitize_grpc_message};
 use crate::resolver::{ResolvedRequest, ResolvedTarget};
@@ -188,7 +188,12 @@ impl GrpcTransport {
                 .iter()
                 .map(|h| (h.name.as_str(), h.value.as_str())),
         )
-        .map_err(|err| TransportError::new(TransportErrorKind::InvalidInput, err.message))?;
+        .map_err(|err| {
+            TransportError::new(
+                TransportErrorKind::InvalidInput,
+                sanitize_grpc_message(&err.message, Some(&scrubber)),
+            )
+        })?;
 
         let started_at = Instant::now();
         let deadline = started_at + options.timeout;
@@ -199,7 +204,7 @@ impl GrpcTransport {
             .await?;
 
         // 2. Discover service & method descriptors via reflection (with cache reuse)
-        let resolved_method = self
+        let resolved_method = match self
             .reflection_cache
             .resolve_unary_method(
                 channel.clone(),
@@ -210,14 +215,24 @@ impl GrpcTransport {
                 &mut cancel_rx,
                 &scrubber,
             )
-            .await?;
+            .await
+        {
+            Ok(method) => method,
+            Err(err) => {
+                if should_evict_channel(&err) {
+                    self.evict_channel(target);
+                }
+                return Err(err);
+            }
+        };
 
         // 3. Pre-resolve any google.protobuf.Any @type descriptors referenced by the request JSON
         let req_any_types = collect_json_any_type_names(&request.body);
         let active_pool = if req_any_types.is_empty() {
             resolved_method.pool.clone()
         } else {
-            self.reflection_cache
+            match self
+                .reflection_cache
                 .ensure_message_symbols(
                     channel.clone(),
                     target,
@@ -228,7 +243,16 @@ impl GrpcTransport {
                     &mut cancel_rx,
                     &scrubber,
                 )
-                .await?
+                .await
+            {
+                Ok(pool) => pool,
+                Err(err) => {
+                    if should_evict_channel(&err) {
+                        self.evict_channel(target);
+                    }
+                    return Err(err);
+                }
+            }
         };
 
         let input_desc = active_pool
@@ -245,8 +269,13 @@ impl GrpcTransport {
 
         // 5. Execute unary RPC directly over the HTTP/2 channel
         let remaining = remaining_budget(deadline, options.timeout, &target.canonical_display())?;
-        let http_req =
-            build_unary_http_request(target, &validated_metadata, remaining, framed_req)?;
+        let http_req = build_unary_http_request(
+            target,
+            &validated_metadata,
+            remaining,
+            framed_req,
+            &scrubber,
+        )?;
 
         let mut svc = channel.clone();
         let ready_fut = poll_fn(|cx| svc.poll_ready(cx));
@@ -310,21 +339,39 @@ impl GrpcTransport {
         };
 
         let headers_ms = elapsed_ms(started_at);
-        let actual_http_status = Some(http_resp.status().as_u16());
+        let http_status = http_resp.status();
+        let actual_http_status = Some(http_status.as_u16());
         let actual_http_version = Some(format_http_version(http_resp.version()));
         let (parts, mut resp_body) = http_resp.into_parts();
         let initial_headers = parts.headers;
 
-        // Check unsupported compression on response before reading frames
-        if let Some(enc) = initial_headers.get("grpc-encoding")
-            && let Ok(enc_str) = enc.to_str()
-            && !enc_str.eq_ignore_ascii_case("identity")
-        {
+        // Validate gRPC-over-HTTP/2 response head strictly before buffering body frames.
+        if http_status != http::StatusCode::OK {
+            let ct_note = match initial_headers.get(CONTENT_TYPE) {
+                Some(v) => match v.to_str() {
+                    Ok(s) => {
+                        let safe = sanitize_grpc_message(s, Some(&scrubber));
+                        if safe.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (content-type: '{safe}')")
+                        }
+                    }
+                    Err(_) => " (non-ASCII content-type)".to_string(),
+                },
+                None => String::new(),
+            };
             return Err(TransportError::new(
                 TransportErrorKind::Protocol,
-                format!("server returned unsupported gRPC compression encoding '{enc_str}'"),
+                format!(
+                    "gRPC server returned unexpected HTTP status {} for {}{ct_note}",
+                    http_status.as_u16(),
+                    target.canonical_display()
+                ),
             ));
         }
+        validate_grpc_response_content_type(&initial_headers, target, &scrubber)?;
+        validate_grpc_response_encoding(&initial_headers, &scrubber)?;
 
         let is_trailers_only = initial_headers.contains_key("grpc-status");
 
@@ -381,6 +428,9 @@ impl GrpcTransport {
                 },
                 Some(Err(status_err)) => {
                     if let Some(te) = classify_status_transport_source(&status_err, &scrubber) {
+                        if should_evict_channel(&te) {
+                            self.evict_channel(target);
+                        }
                         return Err(te);
                     }
                     return Err(TransportError::new(
@@ -388,7 +438,7 @@ impl GrpcTransport {
                         format!(
                             "gRPC response stream interrupted for {}: {}",
                             target.canonical_display(),
-                            scrubber.scrub(status_err.message())
+                            sanitize_grpc_message(status_err.message(), Some(&scrubber))
                         ),
                     ));
                 }
@@ -403,7 +453,13 @@ impl GrpcTransport {
                     "malformed gRPC Trailers-Only response contained unexpected message data",
                 ));
             }
-            let (code, msg) = parse_grpc_status_headers(&initial_headers)?;
+            if trailer_headers.is_some() {
+                return Err(TransportError::new(
+                    TransportErrorKind::Protocol,
+                    "malformed gRPC Trailers-Only response contained unexpected trailing headers",
+                ));
+            }
+            let (code, msg) = parse_grpc_status_headers(&initial_headers, &scrubber)?;
             let trailers = extract_metadata_headers(&initial_headers, true);
             (code, msg, Vec::new(), trailers)
         } else {
@@ -419,7 +475,7 @@ impl GrpcTransport {
                     ),
                 ));
             };
-            let (code, msg) = parse_grpc_status_headers(tr_map)?;
+            let (code, msg) = parse_grpc_status_headers(tr_map, &scrubber)?;
             let initial_metadata = extract_metadata_headers(&initial_headers, false);
             let trailers = extract_metadata_headers(tr_map, true);
             (code, msg, initial_metadata, trailers)
@@ -451,7 +507,12 @@ impl GrpcTransport {
                 let raw_msg = messages[0];
                 let mut decoded = DynamicDecoder::new(output_desc.clone())
                     .decode_bytes(raw_msg)
-                    .map_err(|err| TransportError::new(TransportErrorKind::Protocol, err))?;
+                    .map_err(|err| {
+                        TransportError::new(
+                            TransportErrorKind::Protocol,
+                            sanitize_grpc_message(&err, Some(&scrubber)),
+                        )
+                    })?;
 
                 // On-demand reflection for embedded google.protobuf.Any descriptors in the response
                 let missing_any = collect_missing_any_types_from_message(&decoded);
@@ -473,12 +534,15 @@ impl GrpcTransport {
                         decoded = DynamicDecoder::new(updated_out_desc)
                             .decode_bytes(raw_msg)
                             .map_err(|err| {
-                                TransportError::new(TransportErrorKind::Protocol, err)
+                                TransportError::new(
+                                    TransportErrorKind::Protocol,
+                                    sanitize_grpc_message(&err, Some(&scrubber)),
+                                )
                             })?;
                     }
                 }
 
-                let json_bytes = encode_response_json(&decoded)?;
+                let json_bytes = encode_response_json(&decoded, &scrubber)?;
                 Bytes::from(json_bytes)
             }
             _ => {
@@ -524,11 +588,104 @@ impl GrpcTransport {
     }
 }
 
+fn should_evict_channel(err: &TransportError) -> bool {
+    matches!(
+        err.kind,
+        TransportErrorKind::Connection
+            | TransportErrorKind::Tls
+            | TransportErrorKind::IncompleteTransfer
+    )
+}
+
+fn is_valid_grpc_content_type(raw: &str) -> bool {
+    let media_type = raw.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/grpc")
+        || media_type.eq_ignore_ascii_case("application/grpc+proto")
+}
+
+fn validate_grpc_response_content_type(
+    headers: &HeaderMap,
+    target: &GrpcTarget,
+    scrubber: &SecretScrubber,
+) -> Result<(), TransportError> {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let Some(first) = values.next() else {
+        return Err(TransportError::new(
+            TransportErrorKind::Protocol,
+            format!(
+                "gRPC server response for {} is missing required content-type header",
+                target.canonical_display()
+            ),
+        ));
+    };
+    if values.next().is_some() {
+        return Err(TransportError::new(
+            TransportErrorKind::Protocol,
+            format!(
+                "gRPC server response for {} contained duplicate content-type headers",
+                target.canonical_display()
+            ),
+        ));
+    }
+    let ct_str = first.to_str().map_err(|_| {
+        TransportError::new(
+            TransportErrorKind::Protocol,
+            format!(
+                "gRPC server returned non-ASCII content-type header for {}",
+                target.canonical_display()
+            ),
+        )
+    })?;
+    if !is_valid_grpc_content_type(ct_str) {
+        let safe_ct = sanitize_grpc_message(ct_str, Some(scrubber));
+        return Err(TransportError::new(
+            TransportErrorKind::Protocol,
+            format!(
+                "gRPC server returned unexpected content-type '{safe_ct}' for {} (expected application/grpc or application/grpc+proto)",
+                target.canonical_display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_grpc_response_encoding(
+    headers: &HeaderMap,
+    scrubber: &SecretScrubber,
+) -> Result<(), TransportError> {
+    let mut values = headers.get_all("grpc-encoding").iter();
+    let Some(first) = values.next() else {
+        return Ok(());
+    };
+    if values.next().is_some() {
+        return Err(TransportError::new(
+            TransportErrorKind::Protocol,
+            "gRPC server response contained duplicate grpc-encoding headers",
+        ));
+    }
+    let enc_str = first.to_str().map_err(|_| {
+        TransportError::new(
+            TransportErrorKind::Protocol,
+            "server returned non-ASCII grpc-encoding header",
+        )
+    })?;
+    let trimmed = enc_str.trim();
+    if !trimmed.eq_ignore_ascii_case("identity") {
+        let safe_enc = sanitize_grpc_message(trimmed, Some(scrubber));
+        return Err(TransportError::new(
+            TransportErrorKind::Protocol,
+            format!("server returned unsupported gRPC compression encoding '{safe_enc}'"),
+        ));
+    }
+    Ok(())
+}
+
 fn build_unary_http_request(
     target: &GrpcTarget,
     metadata: &[GrpcMetadataEntry],
     remaining: Duration,
     framed_body: Vec<u8>,
+    scrubber: &SecretScrubber,
 ) -> Result<HttpRequest<TonicBody>, TransportError> {
     let full_uri = format!("{}{}", target.uri_origin(), target.rpc_path());
     let mut builder = HttpRequest::builder()
@@ -554,7 +711,10 @@ fn build_unary_http_request(
     let mut req = builder.body(body).map_err(|err| {
         TransportError::new(
             TransportErrorKind::InvalidInput,
-            format!("failed to construct gRPC HTTP/2 request: {err}"),
+            format!(
+                "failed to construct gRPC HTTP/2 request: {}",
+                sanitize_grpc_message(&err.to_string(), Some(scrubber))
+            ),
         )
     })?;
 
@@ -608,23 +768,40 @@ fn format_grpc_timeout(dur: Duration) -> String {
     format!("{hours}H")
 }
 
-fn parse_grpc_status_headers(headers: &HeaderMap) -> Result<(GrpcCode, String), TransportError> {
-    let raw_status = headers.get("grpc-status").ok_or_else(|| {
+fn parse_grpc_status_headers(
+    headers: &HeaderMap,
+    scrubber: &SecretScrubber,
+) -> Result<(GrpcCode, String), TransportError> {
+    let mut status_vals = headers.get_all("grpc-status").iter();
+    let raw_status = status_vals.next().ok_or_else(|| {
         TransportError::new(
             TransportErrorKind::Protocol,
             "missing grpc-status header in gRPC trailers",
         )
     })?;
+    if status_vals.next().is_some() {
+        return Err(TransportError::new(
+            TransportErrorKind::Protocol,
+            "malformed gRPC response contained duplicate grpc-status headers",
+        ));
+    }
     let status_str = raw_status.to_str().map_err(|_| {
         TransportError::new(
             TransportErrorKind::Protocol,
             "non-ASCII grpc-status trailer value",
         )
     })?;
-    let numeric = status_str.trim().parse::<u16>().map_err(|_| {
+    let trimmed = status_str.trim();
+    let numeric = if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        trimmed.parse::<u16>().ok()
+    } else {
+        None
+    }
+    .ok_or_else(|| {
+        let safe_status = sanitize_grpc_message(status_str, Some(scrubber));
         TransportError::new(
             TransportErrorKind::Protocol,
-            format!("invalid numeric grpc-status trailer '{status_str}'"),
+            format!("invalid numeric grpc-status trailer '{safe_status}'"),
         )
     })?;
     let code = GrpcCode::from_u16(numeric).ok_or_else(|| {
@@ -634,10 +811,14 @@ fn parse_grpc_status_headers(headers: &HeaderMap) -> Result<(GrpcCode, String), 
         )
     })?;
 
-    let message = match headers.get("grpc-message") {
-        Some(val) => percent_decode_grpc_message(val.as_bytes()),
-        None => String::new(),
-    };
+    let mut decoded_msgs: Vec<String> = Vec::new();
+    for val in headers.get_all("grpc-message") {
+        let decoded = percent_decode_grpc_message(val.as_bytes());
+        if !decoded.is_empty() {
+            decoded_msgs.push(decoded);
+        }
+    }
+    let message = decoded_msgs.join("; ");
 
     Ok((code, message))
 }
@@ -677,7 +858,13 @@ fn extract_metadata_headers(headers: &HeaderMap, is_trailers: bool) -> Vec<Respo
         if is_trailers
             && matches!(
                 lower,
-                "grpc-status" | "grpc-message" | "content-type" | "content-length" | "date"
+                "grpc-status"
+                    | "grpc-message"
+                    | "grpc-encoding"
+                    | "grpc-accept-encoding"
+                    | "content-type"
+                    | "content-length"
+                    | "date"
             )
         {
             continue;
@@ -687,10 +874,12 @@ fn extract_metadata_headers(headers: &HeaderMap, is_trailers: bool) -> Vec<Respo
         }
 
         if lower.ends_with("-bin") {
-            if let Some(decoded) = decode_wire_binary_metadata(value.as_bytes()) {
-                out.push(ResponseHeader::binary(lower, decoded));
+            if let Some(decoded_entries) = decode_wire_binary_metadata_values(value.as_bytes()) {
+                for decoded in decoded_entries {
+                    out.push(ResponseHeader::binary(lower, decoded));
+                }
             } else {
-                // Fall back to raw bytes encoded cleanly if server emitted malformed wire base64
+                // Fall back to raw bytes if server emitted malformed wire base64.
                 out.push(ResponseHeader::text(lower, value.as_bytes().to_vec()));
             }
         } else {
@@ -757,7 +946,7 @@ fn classify_transport_error(
     }
 
     let lower = chain_text.to_ascii_lowercase();
-    let scrubbed = scrubber.scrub(&chain_text);
+    let scrubbed = sanitize_grpc_message(&chain_text, Some(scrubber));
     let display_target = target.canonical_display();
 
     if lower.contains("certificate")
@@ -1399,8 +1588,49 @@ service Secondary {
             );
             assert_eq!(refl_hits.load(Ordering::SeqCst), 1);
 
-            // 2. Second call to same service reuses cache (zero additional reflection calls!)
-            let empty_req = make_req(
+            // 2. Second call with identical custom metadata (differing only in ephemeral tracing
+            //    headers) MUST reuse the reflection cache (zero additional reflection calls!)
+            let empty_same_ctx = make_req(
+                addr,
+                GrpcSecurity::Plaintext,
+                "test.demo.Greeter",
+                "EmptyCall",
+                vec![
+                    ResolvedHeader {
+                        name: "x-tag".into(),
+                        value: "a".into(),
+                    },
+                    ResolvedHeader {
+                        name: "x-tag".into(),
+                        value: "b".into(),
+                    },
+                    ResolvedHeader {
+                        name: "x-bin-bin".into(),
+                        value: "AQID".into(),
+                    },
+                    ResolvedHeader {
+                        name: "x-request-id".into(),
+                        value: "ephemeral-req-2".into(),
+                    },
+                    ResolvedHeader {
+                        name: "traceparent".into(),
+                        value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".into(),
+                    },
+                ],
+                b"{}",
+            );
+            let (_c, rx) = CancelHandle::new();
+            let mut empty_stream = transport
+                .send(&empty_same_ctx, ExecuteOptions::default(), rx)
+                .await
+                .unwrap();
+            let empty_body = empty_stream.next_chunk().await.unwrap().unwrap();
+            assert_eq!(&empty_body[..], b"{}");
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 1);
+
+            // 3. Call with a DIFFERENT non-ephemeral metadata context (no custom headers) MUST
+            //    NOT reuse the previous metadata context's reflection cache!
+            let empty_diff_ctx = make_req(
                 addr,
                 GrpcSecurity::Plaintext,
                 "test.demo.Greeter",
@@ -1409,15 +1639,15 @@ service Secondary {
                 b"{}",
             );
             let (_c, rx) = CancelHandle::new();
-            let mut empty_stream = transport
-                .send(&empty_req, ExecuteOptions::default(), rx)
+            let mut empty_stream2 = transport
+                .send(&empty_diff_ctx, ExecuteOptions::default(), rx)
                 .await
                 .unwrap();
-            let empty_body = empty_stream.next_chunk().await.unwrap().unwrap();
-            assert_eq!(&empty_body[..], b"{}");
-            assert_eq!(refl_hits.load(Ordering::SeqCst), 1);
+            let empty_body2 = empty_stream2.next_chunk().await.unwrap().unwrap();
+            assert_eq!(&empty_body2[..], b"{}");
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 2);
 
-            // 3. Call to a second service on same authority incrementally discovers its descriptors
+            // 4. Call to a second service in the same empty metadata context reuses that cache!
             let sec_req = make_req(
                 addr,
                 GrpcSecurity::Plaintext,
@@ -1436,8 +1666,8 @@ service Secondary {
                 serde_json::from_slice::<serde_json::Value>(&sec_body).unwrap()["message"],
                 "pong"
             );
-            // Secondary was in the same demo.proto file so still 1 reflection call!
-            assert_eq!(refl_hits.load(Ordering::SeqCst), 1);
+            // Secondary was in the same demo.proto file so still 2 reflection calls total!
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 2);
 
             // 4. All three streaming modes are rejected BEFORE invoking the RPC (exit code 2)
             for method in ["ServerStream", "ClientStream", "BidiStream"] {
@@ -1688,6 +1918,586 @@ service Secondary {
                 "Hello, TLS"
             );
             h4.abort();
+        }
+
+        #[tokio::test]
+        async fn hardened_wire_response_validation_coalesced_binary_metadata_and_redaction() {
+            const SENTINEL: &str = "sentinel-wire-secret-7319";
+
+            let tmp = tempfile::TempDir::new().unwrap();
+            let proto_path = tmp.path().join("wire.proto");
+            std::fs::write(
+                &proto_path,
+                r#"
+syntax = "proto3";
+package test.wire;
+
+message Req {}
+message Resp {
+  string ok = 1;
+}
+
+service WireService {
+  rpc Http502NoStatus (Req) returns (Resp);
+  rpc Http503WithOkStatus (Req) returns (Resp);
+  rpc MissingContentType (Req) returns (Resp);
+  rpc HtmlContentType (Req) returns (Resp);
+  rpc GrpcJsonContentType (Req) returns (Resp);
+  rpc GrpcWebContentType (Req) returns (Resp);
+  rpc GrpcProtoParamContentType (Req) returns (Resp);
+  rpc DuplicateContentType (Req) returns (Resp);
+  rpc DuplicateGrpcStatus (Req) returns (Resp);
+  rpc TrailersOnlyValidNotFound (Req) returns (Resp);
+  rpc TrailersOnlyOkNoMessage (Req) returns (Resp);
+  rpc TrailersOnlyWithExtraTrailers (Req) returns (Resp);
+  rpc MalformedStatusWithSecret (Req) returns (Resp);
+  rpc SignedStatusPlusZero (Req) returns (Resp);
+  rpc UnsupportedEncodingWithSecret (Req) returns (Resp);
+  rpc DuplicateEncoding (Req) returns (Resp);
+  rpc NonAsciiEncoding (Req) returns (Resp);
+  rpc BadContentTypeWithSecret (Req) returns (Resp);
+  rpc CoalescedBinaryMetadata (Req) returns (Resp);
+}
+"#,
+            )
+            .unwrap();
+            let fds = protox::compile([&proto_path], [tmp.path()]).unwrap();
+            let pool = DescriptorPool::from_file_descriptor_set(fds.clone()).unwrap();
+
+            #[derive(Clone)]
+            struct WireTestService {
+                pool: DescriptorPool,
+            }
+            impl NamedService for WireTestService {
+                const NAME: &'static str = "test.wire.WireService";
+            }
+            impl Service<HttpRequest<TonicBody>> for WireTestService {
+                type Response = HttpResponse<TonicBody>;
+                type Error = Infallible;
+                type Future = Pin<
+                    Box<
+                        dyn std::future::Future<Output = Result<Self::Response, Self::Error>>
+                            + Send,
+                    >,
+                >;
+
+                fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                    Poll::Ready(Ok(()))
+                }
+
+                fn call(&mut self, req: HttpRequest<TonicBody>) -> Self::Future {
+                    let pool = self.pool.clone();
+                    Box::pin(async move {
+                        let path = req.uri().path().to_string();
+                        let _ = req.into_body().collect().await;
+                        let out_desc = pool.get_message_by_name("test.wire.Resp").unwrap();
+                        let mut out_msg = DynamicMessage::new(out_desc);
+                        out_msg.set_field_by_name("ok", Value::String("yes".into()));
+                        let ok_frame = encode_grpc_frame(&out_msg).unwrap();
+
+                        let resp = match path.as_str() {
+                            "/test.wire.WireService/Http502NoStatus" => HttpResponse::builder()
+                                .status(502)
+                                .header("content-type", "text/plain")
+                                .body(TonicBody::new(Full::new(Bytes::from_static(
+                                    b"bad gateway",
+                                ))))
+                                .unwrap(),
+                            "/test.wire.WireService/Http503WithOkStatus" => HttpResponse::builder()
+                                .status(503)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "0")
+                                .body(TonicBody::new(Full::new(Bytes::new())))
+                                .unwrap(),
+                            "/test.wire.WireService/MissingContentType" => {
+                                let mut tr = HeaderMap::new();
+                                tr.insert("grpc-status", HeaderValue::from_static("0"));
+                                let body =
+                                    TonicBody::new(StreamBody::new(tokio_stream::iter(vec![
+                                        Ok::<_, tonic::Status>(Frame::data(Bytes::from(ok_frame))),
+                                        Ok(Frame::trailers(tr)),
+                                    ])));
+                                HttpResponse::builder().status(200).body(body).unwrap()
+                            }
+                            "/test.wire.WireService/HtmlContentType" => HttpResponse::builder()
+                                .status(200)
+                                .header("content-type", "text/html; charset=utf-8")
+                                .body(TonicBody::new(Full::new(Bytes::from_static(b"<html>"))))
+                                .unwrap(),
+                            "/test.wire.WireService/GrpcJsonContentType" => {
+                                let mut tr = HeaderMap::new();
+                                tr.insert("grpc-status", HeaderValue::from_static("0"));
+                                let body =
+                                    TonicBody::new(StreamBody::new(tokio_stream::iter(vec![
+                                        Ok::<_, tonic::Status>(Frame::data(Bytes::from(ok_frame))),
+                                        Ok(Frame::trailers(tr)),
+                                    ])));
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc+json")
+                                    .body(body)
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/GrpcWebContentType" => HttpResponse::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc-web+proto")
+                                .header("grpc-status", "0")
+                                .body(TonicBody::new(Full::new(Bytes::new())))
+                                .unwrap(),
+                            "/test.wire.WireService/GrpcProtoParamContentType" => {
+                                let mut tr = HeaderMap::new();
+                                tr.insert("grpc-status", HeaderValue::from_static("0"));
+                                let body =
+                                    TonicBody::new(StreamBody::new(tokio_stream::iter(vec![
+                                        Ok::<_, tonic::Status>(Frame::data(Bytes::from(ok_frame))),
+                                        Ok(Frame::trailers(tr)),
+                                    ])));
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc+proto; charset=utf-8")
+                                    .body(body)
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/DuplicateContentType" => {
+                                let mut r = HttpResponse::builder()
+                                    .status(200)
+                                    .body(TonicBody::new(Full::new(Bytes::new())))
+                                    .unwrap();
+                                r.headers_mut().append(
+                                    CONTENT_TYPE,
+                                    HeaderValue::from_static("application/grpc"),
+                                );
+                                r.headers_mut()
+                                    .append(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+                                r
+                            }
+                            "/test.wire.WireService/DuplicateGrpcStatus" => {
+                                let mut tr = HeaderMap::new();
+                                tr.append("grpc-status", HeaderValue::from_static("0"));
+                                tr.append("grpc-status", HeaderValue::from_static("13"));
+                                let body =
+                                    TonicBody::new(StreamBody::new(tokio_stream::iter(vec![
+                                        Ok::<_, tonic::Status>(Frame::data(Bytes::from(ok_frame))),
+                                        Ok(Frame::trailers(tr)),
+                                    ])));
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(body)
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/TrailersOnlyValidNotFound" => {
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "5")
+                                    .header("grpc-message", "missing%20entity")
+                                    .header("x-tr-only", "yes")
+                                    .body(TonicBody::new(Full::new(Bytes::new())))
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/TrailersOnlyOkNoMessage" => {
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "0")
+                                    .body(TonicBody::new(Full::new(Bytes::new())))
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/TrailersOnlyWithExtraTrailers" => {
+                                let mut tr = HeaderMap::new();
+                                tr.insert("grpc-status", HeaderValue::from_static("13"));
+                                let body =
+                                    TonicBody::new(StreamBody::new(tokio_stream::iter(vec![
+                                        Ok::<_, tonic::Status>(Frame::trailers(tr)),
+                                    ])));
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "5")
+                                    .body(body)
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/MalformedStatusWithSecret" => {
+                                let mut tr = HeaderMap::new();
+                                let bad_val = format!("bad-\x1b[31m{SENTINEL}\x1b]0;pwn\x07");
+                                tr.insert(
+                                    "grpc-status",
+                                    HeaderValue::from_bytes(bad_val.as_bytes()).unwrap(),
+                                );
+                                let body =
+                                    TonicBody::new(StreamBody::new(tokio_stream::iter(vec![
+                                        Ok::<_, tonic::Status>(Frame::trailers(tr)),
+                                    ])));
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(body)
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/SignedStatusPlusZero" => {
+                                let mut tr = HeaderMap::new();
+                                tr.insert("grpc-status", HeaderValue::from_static("+0"));
+                                let body =
+                                    TonicBody::new(StreamBody::new(tokio_stream::iter(vec![
+                                        Ok::<_, tonic::Status>(Frame::data(Bytes::from(ok_frame))),
+                                        Ok(Frame::trailers(tr)),
+                                    ])));
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(body)
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/UnsupportedEncodingWithSecret" => {
+                                let bad_enc = format!("gzip-\x1b[31m{SENTINEL}");
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header(
+                                        "grpc-encoding",
+                                        HeaderValue::from_bytes(bad_enc.as_bytes()).unwrap(),
+                                    )
+                                    .body(TonicBody::new(Full::new(Bytes::new())))
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/DuplicateEncoding" => {
+                                let mut r = HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(TonicBody::new(Full::new(Bytes::new())))
+                                    .unwrap();
+                                r.headers_mut().append(
+                                    HeaderName::from_static("grpc-encoding"),
+                                    HeaderValue::from_static("identity"),
+                                );
+                                r.headers_mut().append(
+                                    HeaderName::from_static("grpc-encoding"),
+                                    HeaderValue::from_static("gzip"),
+                                );
+                                r
+                            }
+                            "/test.wire.WireService/NonAsciiEncoding" => HttpResponse::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header(
+                                    "grpc-encoding",
+                                    HeaderValue::from_bytes(&[0x80, 0xff]).unwrap(),
+                                )
+                                .body(TonicBody::new(Full::new(Bytes::new())))
+                                .unwrap(),
+                            "/test.wire.WireService/BadContentTypeWithSecret" => {
+                                let bad_ct = format!("text/plain; leak=\x1b[31m{SENTINEL}");
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header(
+                                        CONTENT_TYPE,
+                                        HeaderValue::from_bytes(bad_ct.as_bytes()).unwrap(),
+                                    )
+                                    .body(TonicBody::new(Full::new(Bytes::new())))
+                                    .unwrap()
+                            }
+                            "/test.wire.WireService/CoalescedBinaryMetadata" => {
+                                let mut tr = HeaderMap::new();
+                                tr.insert("grpc-status", HeaderValue::from_static("0"));
+                                tr.insert(
+                                    "x-trail-bin",
+                                    HeaderValue::from_static("aGVsbG8=,d29ybGQ"),
+                                );
+                                let body =
+                                    TonicBody::new(StreamBody::new(tokio_stream::iter(vec![
+                                        Ok::<_, tonic::Status>(Frame::data(Bytes::from(ok_frame))),
+                                        Ok(Frame::trailers(tr)),
+                                    ])));
+                                HttpResponse::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("x-init-bin", "AQID, BAUG")
+                                    .body(body)
+                                    .unwrap()
+                            }
+                            _ => unreachable!(),
+                        };
+                        Ok(resp)
+                    })
+                }
+            }
+
+            // Custom-header-authenticated reflection wrapper (non-heuristic `x-tenant-id`)
+            #[derive(Clone)]
+            struct CustomHeaderRefl<S> {
+                inner: S,
+                hits: Arc<AtomicUsize>,
+                required_tenant: String,
+            }
+            impl<S: NamedService> NamedService for CustomHeaderRefl<S> {
+                const NAME: &'static str = S::NAME;
+            }
+            impl<S> Service<HttpRequest<TonicBody>> for CustomHeaderRefl<S>
+            where
+                S: Service<
+                        HttpRequest<TonicBody>,
+                        Response = HttpResponse<TonicBody>,
+                        Error = Infallible,
+                    > + Clone
+                    + Send
+                    + 'static,
+                S::Future: Send + 'static,
+            {
+                type Response = HttpResponse<TonicBody>;
+                type Error = Infallible;
+                type Future = Pin<
+                    Box<
+                        dyn std::future::Future<Output = Result<Self::Response, Self::Error>>
+                            + Send,
+                    >,
+                >;
+
+                fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                    self.inner.poll_ready(cx)
+                }
+
+                fn call(&mut self, req: HttpRequest<TonicBody>) -> Self::Future {
+                    self.hits.fetch_add(1, Ordering::SeqCst);
+                    let got = req
+                        .headers()
+                        .get("x-tenant-id")
+                        .and_then(|v| v.to_str().ok());
+                    if got != Some(self.required_tenant.as_str()) {
+                        return Box::pin(async {
+                            Ok(build_grpc_err_response(
+                                7,
+                                "tenant denied for reflection",
+                                vec![],
+                                vec![],
+                            ))
+                        });
+                    }
+                    let mut inner = self.inner.clone();
+                    Box::pin(async move { inner.call(req).await })
+                }
+            }
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let incoming = TcpListenerStream::new(listener);
+            let refl_hits = Arc::new(AtomicUsize::new(0));
+            let refl_svc = tonic_reflection::server::Builder::configure()
+                .register_file_descriptor_set(fds)
+                .build_v1()
+                .unwrap();
+            let server_handle = tokio::spawn({
+                let hits = refl_hits.clone();
+                async move {
+                    let _ = Server::builder()
+                        .add_service(WireTestService { pool })
+                        .add_service(CustomHeaderRefl {
+                            inner: refl_svc,
+                            hits,
+                            required_tenant: "tenant-alpha".into(),
+                        })
+                        .serve_with_incoming(incoming)
+                        .await;
+                }
+            });
+
+            let transport = GrpcTransport::new();
+            let make_wire_req = |method: &str, tenant: Option<&str>, req_id: Option<&str>| {
+                let mut hdrs = Vec::new();
+                if let Some(t) = tenant {
+                    hdrs.push(ResolvedHeader {
+                        name: "x-tenant-id".into(),
+                        value: t.into(),
+                    });
+                }
+                if let Some(id) = req_id {
+                    hdrs.push(ResolvedHeader {
+                        name: "x-request-id".into(),
+                        value: id.into(),
+                    });
+                }
+                let mut req = make_req(
+                    addr,
+                    GrpcSecurity::Plaintext,
+                    "test.wire.WireService",
+                    method,
+                    hdrs,
+                    b"{}",
+                );
+                req.secret_values.push(SENTINEL.into());
+                req
+            };
+
+            // 1. Valid content-type with +proto and parameter succeeds (populates tenant-alpha cache)
+            let (_c, rx) = CancelHandle::new();
+            let mut s_ok = transport
+                .send(
+                    &make_wire_req(
+                        "GrpcProtoParamContentType",
+                        Some("tenant-alpha"),
+                        Some("r1"),
+                    ),
+                    ExecuteOptions::default(),
+                    rx,
+                )
+                .await
+                .unwrap();
+            let b_ok = s_ok.next_chunk().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&b_ok).unwrap()["ok"],
+                "yes"
+            );
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 1);
+
+            // 2. Different custom non-heuristic header `x-tenant-id: tenant-beta` MUST NOT reuse
+            //    `tenant-alpha`'s cached descriptors — hits reflection and is rejected!
+            let (_c, rx) = CancelHandle::new();
+            let denied = transport
+                .send(
+                    &make_wire_req("GrpcProtoParamContentType", Some("tenant-beta"), Some("r2")),
+                    ExecuteOptions::default(),
+                    rx,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(denied.kind, TransportErrorKind::Reflection);
+            assert!(denied.message.contains("PERMISSION_DENIED"));
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 2);
+
+            // 3. Same `x-tenant-id: tenant-alpha` with a different `x-request-id` DOES reuse cache!
+            let (_c, rx) = CancelHandle::new();
+            let mut s_bin = transport
+                .send(
+                    &make_wire_req("CoalescedBinaryMetadata", Some("tenant-alpha"), Some("r3")),
+                    ExecuteOptions::default(),
+                    rx,
+                )
+                .await
+                .unwrap();
+            let _ = s_bin.next_chunk().await.unwrap().unwrap();
+            assert_eq!(refl_hits.load(Ordering::SeqCst), 2);
+
+            // Verify comma-separated proxy-coalesced `-bin` initial metadata & trailers split cleanly
+            let init_bins: Vec<String> = s_bin
+                .head()
+                .headers
+                .iter()
+                .filter(|h| h.name == "x-init-bin")
+                .map(ResponseHeader::canonical_text)
+                .collect();
+            assert_eq!(init_bins, vec!["AQID", "BAUG"]);
+            assert_eq!(
+                s_bin.head().metadata_last_value("x-init-bin").as_deref(),
+                Some("BAUG")
+            );
+            let trail_bins: Vec<String> = s_bin
+                .head()
+                .trailers
+                .iter()
+                .filter(|h| h.name == "x-trail-bin")
+                .map(ResponseHeader::canonical_text)
+                .collect();
+            assert_eq!(trail_bins, vec!["aGVsbG8=", "d29ybGQ="]);
+            assert_eq!(
+                s_bin.head().metadata_last_value("x-trail-bin").as_deref(),
+                Some("d29ybGQ=")
+            );
+
+            // 4. Valid Trailers-Only non-OK response completes cleanly
+            let (_c, rx) = CancelHandle::new();
+            let mut s_tr = transport
+                .send(
+                    &make_wire_req("TrailersOnlyValidNotFound", Some("tenant-alpha"), None),
+                    ExecuteOptions::default(),
+                    rx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(s_tr.head().grpc_status(), Some(GrpcCode::NotFound));
+            assert_eq!(s_tr.head().grpc_message(), Some("missing entity"));
+            assert!(s_tr.head().headers.is_empty());
+            assert_eq!(
+                s_tr.head().metadata_last_value("x-tr-only").as_deref(),
+                Some("yes")
+            );
+            assert!(s_tr.next_chunk().await.unwrap().is_none());
+
+            // 5. All malformed HTTP status / content-type / grpc-status / encoding combinations
+            //    MUST be rejected as TransportErrorKind::Protocol!
+            for (method, expected_substr) in [
+                ("Http502NoStatus", "HTTP status 502"),
+                ("Http503WithOkStatus", "HTTP status 503"),
+                ("MissingContentType", "missing required content-type"),
+                ("HtmlContentType", "unexpected content-type"),
+                ("GrpcJsonContentType", "unexpected content-type"),
+                ("GrpcWebContentType", "unexpected content-type"),
+                ("DuplicateContentType", "duplicate content-type"),
+                ("DuplicateGrpcStatus", "duplicate grpc-status"),
+                ("TrailersOnlyOkNoMessage", "no response message"),
+                (
+                    "TrailersOnlyWithExtraTrailers",
+                    "unexpected trailing headers",
+                ),
+                ("SignedStatusPlusZero", "invalid numeric grpc-status"),
+                ("DuplicateEncoding", "duplicate grpc-encoding"),
+                ("NonAsciiEncoding", "non-ASCII grpc-encoding"),
+            ] {
+                let (_c, rx) = CancelHandle::new();
+                let err = transport
+                    .send(
+                        &make_wire_req(method, Some("tenant-alpha"), None),
+                        ExecuteOptions::default(),
+                        rx,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.kind,
+                    TransportErrorKind::Protocol,
+                    "method {method} got {:?}",
+                    err
+                );
+                assert!(
+                    err.message.contains(expected_substr),
+                    "method {method}: expected '{expected_substr}' in '{}'",
+                    err.message
+                );
+            }
+
+            // 6. Malformed server-header diagnostics MUST scrub secrets and strip ANSI/OSC escapes
+            for method in [
+                "MalformedStatusWithSecret",
+                "UnsupportedEncodingWithSecret",
+                "BadContentTypeWithSecret",
+            ] {
+                let (_c, rx) = CancelHandle::new();
+                let err = transport
+                    .send(
+                        &make_wire_req(method, Some("tenant-alpha"), None),
+                        ExecuteOptions::default(),
+                        rx,
+                    )
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind, TransportErrorKind::Protocol, "method {method}");
+                assert!(
+                    !err.message.contains(SENTINEL),
+                    "secret leaked for {method}: {}",
+                    err.message
+                );
+                assert!(
+                    !err.message.contains('\x1b') && !err.message.contains('\x07'),
+                    "control sequence leaked for {method}: {:?}",
+                    err.message
+                );
+                assert!(
+                    !err.message.contains("pwn"),
+                    "OSC payload leaked for {method}: {}",
+                    err.message
+                );
+            }
+
+            server_handle.abort();
         }
     }
 }

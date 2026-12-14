@@ -9,7 +9,7 @@ use prost_reflect::{
 use tonic::Status;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 
-use crate::redact::SecretScrubber;
+use crate::redact::{SecretScrubber, sanitize_grpc_message};
 use crate::transport::{TransportError, TransportErrorKind};
 
 /// Tonic `Codec` backed by `prost_reflect::DynamicMessage` so Nuntio invokes arbitrary
@@ -282,17 +282,21 @@ pub fn encode_grpc_frame(msg: &DynamicMessage) -> Result<Vec<u8>, TransportError
 }
 
 /// Serialize a decoded `DynamicMessage` using canonical Proto3 JSON mapping.
-pub fn encode_response_json(msg: &DynamicMessage) -> Result<Vec<u8>, TransportError> {
+pub fn encode_response_json(
+    msg: &DynamicMessage,
+    scrubber: &SecretScrubber,
+) -> Result<Vec<u8>, TransportError> {
     let mut serializer = serde_json::Serializer::new(Vec::new());
     let options = SerializeOptions::new();
     msg.serialize_with_options(&mut serializer, &options)
         .map_err(|err| {
             let text = err.to_string();
+            let safe_text = sanitize_grpc_message(&text, Some(scrubber));
             if text.contains("not found") {
                 TransportError::new(
                     TransportErrorKind::Reflection,
                     format!(
-                        "unable to resolve descriptor for google.protobuf.Any in response {}: {text}",
+                        "unable to resolve descriptor for google.protobuf.Any in response {}: {safe_text}",
                         msg.descriptor().full_name()
                     ),
                 )
@@ -300,7 +304,7 @@ pub fn encode_response_json(msg: &DynamicMessage) -> Result<Vec<u8>, TransportEr
                 TransportError::new(
                     TransportErrorKind::Protocol,
                     format!(
-                        "failed to serialize protobuf response {} to canonical JSON: {text}",
+                        "failed to serialize protobuf response {} to canonical JSON: {safe_text}",
                         msg.descriptor().full_name()
                     ),
                 )
@@ -385,7 +389,7 @@ message Complex {
         let decoded = DynamicDecoder::new(desc)
             .decode_bytes(&encoded[5..])
             .unwrap();
-        let out_bytes = encode_response_json(&decoded).unwrap();
+        let out_bytes = encode_response_json(&decoded, &scrubber).unwrap();
         let out: serde_json::Value = serde_json::from_slice(&out_bytes).unwrap();
 
         assert_eq!(out["bigNum"], "9007199254740993");

@@ -485,12 +485,16 @@ pub fn redact_metadata_value(name: &str, value: &str, scrubber: Option<&SecretSc
     {
         return "<redacted>".to_string();
     }
-    if name.to_ascii_lowercase().ends_with("-bin")
-        && let Some(decoded) = decode_base64_loose(value)
-        && let Ok(text) = std::str::from_utf8(&decoded)
-        && (looks_like_credential(text) || scrubber.is_some_and(|s| s.contains_secret(text)))
-    {
-        return "<redacted>".to_string();
+    if name.to_ascii_lowercase().ends_with("-bin") {
+        for segment in value.split(',') {
+            if let Some(decoded) = decode_base64_loose(segment)
+                && let Ok(text) = std::str::from_utf8(&decoded)
+                && (looks_like_credential(text)
+                    || scrubber.is_some_and(|s| s.contains_secret(text)))
+            {
+                return "<redacted>".to_string();
+            }
+        }
     }
     match scrubber {
         Some(s) => s.scrub(value),
@@ -514,14 +518,35 @@ pub fn sanitize_grpc_message(raw: &str, scrubber: Option<&SecretScrubber>) -> St
 
     while let Some(ch) = iter.next() {
         if ch == '\x1b' {
-            if iter.peek() == Some(&'[') {
-                iter.next();
-                while let Some(&c) = iter.peek() {
+            match iter.peek() {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                Some(&'[') => {
                     iter.next();
-                    if ('\x40'..='\x7e').contains(&c) {
-                        break;
+                    while let Some(&c) = iter.peek() {
+                        iter.next();
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
                     }
                 }
+                // OSC sequence: ESC ] ... terminated by BEL (\x07) or ST (ESC \)
+                Some(&']') => {
+                    iter.next();
+                    while let Some(c) = iter.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && iter.peek() == Some(&'\\') {
+                            iter.next();
+                            break;
+                        }
+                    }
+                }
+                // Other two-byte ESC sequences (e.g., Fe/Fs/Fp)
+                Some(&c) if ('\x40'..='\x7e').contains(&c) => {
+                    iter.next();
+                }
+                _ => {}
             }
             continue;
         }
@@ -673,6 +698,32 @@ mod tests {
         assert!(!cleaned.contains('\x1b'));
         assert!(!cleaned.contains('\n'));
         assert!(!cleaned.contains('\x07'));
+
+        // OSC sequences (BEL-terminated and ST-terminated) must be completely stripped
+        let osc =
+            "bad \x1b]0;evil-title\x07header \x1b]8;;https://evil.example\x1b\\link\x1b]8;;\x1b\\";
+        let osc_cleaned = sanitize_grpc_message(osc, None);
+        assert_eq!(osc_cleaned, "bad header link");
+        assert!(!osc_cleaned.contains("evil-title"));
+        assert!(!osc_cleaned.contains("https://evil.example"));
+    }
+
+    #[test]
+    fn redact_metadata_value_catches_secrets_in_comma_coalesced_binary_metadata() {
+        let secret = "sentinel-coalesced-secret-88";
+        let b64_secret = STANDARD.encode(secret);
+        let scrubber = SecretScrubber::from_secrets([secret]);
+        let coalesced = format!("AQID, {b64_secret}");
+        assert_eq!(
+            redact_metadata_value("x-custom-bin", &coalesced, Some(&scrubber)),
+            "<redacted>"
+        );
+        // Even without scrubber, a base64-encoded Bearer credential inside a coalesced segment is redacted
+        let coalesced_cred = format!("AQID, {}", STANDARD.encode("Bearer token-abc-123"));
+        assert_eq!(
+            redact_metadata_value("x-custom-bin", &coalesced_cred, None),
+            "<redacted>"
+        );
     }
 
     #[test]

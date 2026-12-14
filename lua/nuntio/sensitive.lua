@@ -204,24 +204,34 @@ function M.redact_metadata_value(name, value, secret_values)
   if M.is_sensitive_name(name) or M.looks_like_credential(v) then
     return "<redacted>"
   end
-  if secret_values and #secret_values > 0 then
-    local expanded = expand_secrets(secret_values)
+  local expanded = (secret_values and #secret_values > 0) and expand_secrets(secret_values) or nil
+  if expanded then
     for _, secret in ipairs(expanded) do
       if v:find(secret, 1, true) then
         return "<redacted>"
       end
     end
-    if type(name) == "string" and name:lower():sub(-4) == "-bin" and v ~= "" then
-      local padded = v
-      local rem = #padded % 4
-      if rem == 2 then padded = padded .. "=="
-      elseif rem == 3 then padded = padded .. "=" end
-      if #padded % 4 == 0 then
-        local ok_dec, decoded = pcall(vim.base64.decode, padded)
-        if ok_dec and type(decoded) == "string" then
-          for _, secret in ipairs(expanded) do
-            if decoded:find(secret, 1, true) then
+  end
+  if type(name) == "string" and name:lower():sub(-4) == "-bin" and v ~= "" then
+    for segment in (v .. ","):gmatch("([^,]*),") do
+      local trimmed = vim.trim(segment)
+      if trimmed ~= "" then
+        local padded = trimmed
+        local rem = #padded % 4
+        if rem == 2 then padded = padded .. "=="
+        elseif rem == 3 then padded = padded .. "=" end
+        if #padded % 4 == 0 then
+          local ok_dec, decoded = pcall(vim.base64.decode, padded)
+          if ok_dec and type(decoded) == "string" then
+            if M.looks_like_credential(decoded) then
               return "<redacted>"
+            end
+            if expanded then
+              for _, secret in ipairs(expanded) do
+                if decoded:find(secret, 1, true) then
+                  return "<redacted>"
+                end
+              end
             end
           end
         end
@@ -240,10 +250,11 @@ function M.sanitize_grpc_message(message, secret_values)
   if type(message) ~= "string" or message == "" then
     return ""
   end
-  -- Strip ANSI CSI sequences and OSC sequences
+  -- Strip ANSI CSI sequences and OSC sequences (BEL-terminated and ST-terminated)
   local cleaned = message
     :gsub("\27%[[0-9;?]*[ -/]*[@-~]", "")
-    :gsub("\27%][^\7\27]*[\7]", "")
+    :gsub("\27%][^\7\27]*\7", "")
+    :gsub("\27%][^\7\27]*\27\\", "")
     :gsub("[\r\n\t]", " ")
     :gsub("[%z\1-\31\127]", "")
     :gsub("%s+", " ")
