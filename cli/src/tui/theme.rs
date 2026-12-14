@@ -307,6 +307,14 @@ impl Theme {
         }
     }
 
+    pub fn response_status_color(&self, status: crate::protocol::ResponseStatus) -> Color {
+        match status {
+            crate::protocol::ResponseStatus::Http(code) => self.status_color(code),
+            crate::protocol::ResponseStatus::Grpc(crate::protocol::GrpcCode::Ok) => self.success,
+            crate::protocol::ResponseStatus::Grpc(_) => self.error,
+        }
+    }
+
     pub fn next_builtin_name(current: &str) -> &'static str {
         let idx = Self::BUILTIN_NAMES
             .iter()

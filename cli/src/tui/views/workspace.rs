@@ -330,6 +330,7 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
 
     // Tabs row
     let tabs_slice = app.request_tabs_for_selected();
+    let req_is_grpc = app.selected_request_is_grpc();
     let active_tab = app.effective_request_tab();
     let tab_titles: Vec<Line<'_>> = tabs_slice
         .iter()
@@ -337,7 +338,7 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
             if *t == RequestTab::Load && app.selected_load_override_count() > 0 {
                 Line::from("Load*")
             } else {
-                Line::from(t.title())
+                Line::from(t.title_for(req_is_grpc))
             }
         })
         .collect();
@@ -365,8 +366,9 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
             feature,
             detail,
         } if content_area.height >= 4 => {
-            let needs_curl = detail.contains("--transport curl");
-            let action_hint = if needs_curl {
+            let needs_transport_switch =
+                detail.contains("--transport curl") || detail.contains("native transport");
+            let action_hint = if needs_transport_switch {
                 "switch transport: `:` -> Switch transport (or `S` then `t`)"
             } else {
                 "press `e` to edit externally"
@@ -1013,6 +1015,46 @@ fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         ),
     ]));
 
+    if preview.protocol == crate::protocol::Protocol::Grpc {
+        lines.push(Line::from(""));
+        if let Some(schema) = &preview.grpc_schema
+            && schema.has_local_schema()
+        {
+            for p in &schema.proto_files {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " Schema (.proto): {}",
+                        sanitize_terminal_inline(&p.display().to_string())
+                    ),
+                    Style::default().fg(theme.accent),
+                )));
+            }
+            for p in &schema.import_paths {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " Import dir:      {}",
+                        sanitize_terminal_inline(&p.display().to_string())
+                    ),
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            for p in &schema.protoset_files {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " Schema (pb):     {}",
+                        sanitize_terminal_inline(&p.display().to_string())
+                    ),
+                    Style::default().fg(theme.accent),
+                )));
+            }
+        } else {
+            lines.push(Line::from(Span::styled(
+                " Schema: Server reflection",
+                Style::default().fg(theme.muted),
+            )));
+        }
+    }
+
     if !preview.headers.is_empty() {
         lines.push(Line::from(""));
         for (k, v) in &preview.headers {
@@ -1057,12 +1099,16 @@ fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             format!(" Body ({} bytes):", preview.body_bytes),
             Style::default().fg(theme.muted),
         )));
-        let ct = preview
-            .headers
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .map(|(_, v)| v.as_str());
+        let ct = if preview.protocol == crate::protocol::Protocol::Grpc {
+            Some("application/json")
+        } else {
+            preview
+                .headers
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.as_str())
+        };
         let syntax = detect_body_syntax(ct, &preview.body_preview);
         for mut hl in highlight_body_lines(&preview.body_preview, syntax, theme) {
             hl.spans.insert(0, Span::raw(" "));
@@ -1300,8 +1346,13 @@ fn render_body_tab(
         return;
     }
 
-    // 4. Syntax-highlighted inline text body
-    let syntax = detect_body_syntax(eff_block.header("content-type"), &eff_block.body);
+    // 4. Syntax-highlighted inline text body (gRPC request payloads are canonical protobuf JSON)
+    let ct = if eff_block.protocol == crate::protocol::Protocol::Grpc {
+        Some("application/json")
+    } else {
+        eff_block.header("content-type")
+    };
+    let syntax = detect_body_syntax(ct, &eff_block.body);
     let mut lines: Vec<Line<'_>> = vec![Line::from(vec![
         Span::styled(
             format!(" [{}] ", syntax.label()),

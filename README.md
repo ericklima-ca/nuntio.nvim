@@ -902,7 +902,7 @@ Run `:checkhealth nuntio` to verify native binary availability, `capabilities --
 - **Privacy**: Sensitive metadata (`authorization`, cookies, tokens, API keys, `# @secret` values, and `-bin` encoded/decoded secrets) is scrubbed from diagnostics, error reports, assertion failures, public structured metadata output, sanitized `grpc-message` strings, and persisted SQLite history. Explicitly requested raw `--output body` and private stdio execution responses carry raw application response data as documented so API inspection and in-memory chaining remain accurate.
 - **Current limitations (Beta)**:
   - Unary RPCs only (server-streaming, client-streaming, and bidirectional-streaming methods are rejected with exit code `2`).
-  - Not supported in `--transport curl`, Neovim `transport = "curl"`, `:Nuntio curl` (copy as cURL), `nuntio load` / `:Nuntio load`, or `nuntio tui` execution (TUI rejects execution explicitly while rendering persisted gRPC history safely).
+  - Not supported in `--transport curl`, Neovim `transport = "curl"`, `:Nuntio curl` / TUI `C` (copy as cURL), or `nuntio load` / `:Nuntio load` / TUI `L`.
   - Mutual TLS / client certificates, gRPC-Web, custom compression settings, and schema/reflection-driven LSP completion are deferred.
 
 ---
@@ -916,7 +916,7 @@ Unsupported directives remain discoverable and inspectable in the TUI with exact
 | `.http`/`.rest` parsing, `### Shared`, `.env*`, `http-client*.env.json`, dynamic `$vars` | Yes | Yes | Yes | Yes |
 | `# @assert` assertions (`status`, `header`, JSONPath `body`, `duration`, `### Shared`) | Yes | Yes | Yes (exit `6` in CLI, `Tests` tab in TUI) | Yes |
 | Request chaining (`{{req.response...}}`, `{{req.request...}}`) & `# @env-json-key` / `# @env-header-key` | Yes | Yes | Yes (auto-ordered in CLI; explicit confirm in TUI) | Yes |
-| Unary gRPC (`GRPC` via reflection or local `.proto`/protoset, metadata/trailers, canonical JSON) *(Beta)* | Rejected pre-send | Yes (stdio v2) | CLI `nuntio run`: Yes; TUI: rejected | Rejected pre-send |
+| Unary gRPC (`GRPC` via reflection or local `.proto`/protoset, metadata/trailers, canonical JSON) *(Beta)* | Rejected pre-send | Yes (stdio v2) | Yes (CLI `nuntio run` & TUI `nuntio tui`) | Rejected pre-send |
 | Body file includes (`<` / `<@`), response exports (`>>` / `>>!`), simplified `multipart/form-data`, `# @prompt` / `# @secret`, `# @jq` | Yes | Yes | Yes | Yes |
 | Live SSE streaming & cancellation | Yes | Yes | Yes (incl. structured SSE viewer) | Yes |
 | `# @cookie-jar` / `# @no-cookie-jar` persistent Netscape cookie jar | Yes | Yes | Yes (incl. TUI Cookie Inspector `J`) | Yes |

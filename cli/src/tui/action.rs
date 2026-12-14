@@ -81,6 +81,14 @@ impl RequestTab {
 
     pub const LOAD_PLAN: [Self; 3] = [Self::Load, Self::Variables, Self::Source];
 
+    pub const GRPC: [Self; 5] = [
+        Self::Headers,
+        Self::Body,
+        Self::Variables,
+        Self::Preview,
+        Self::Source,
+    ];
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Load => "Load",
@@ -90,6 +98,14 @@ impl RequestTab {
             Self::Variables => "Variables",
             Self::Preview => "Preview",
             Self::Source => "Source",
+        }
+    }
+
+    pub fn title_for(self, is_grpc: bool) -> &'static str {
+        if is_grpc && self == Self::Headers {
+            "Metadata"
+        } else {
+            self.title()
         }
     }
 
@@ -218,6 +234,14 @@ impl ResponseTab {
             Self::Tests => "Tests",
             Self::History => "History",
             Self::Events => "Events",
+        }
+    }
+
+    pub fn title_for(self, is_grpc: bool) -> &'static str {
+        if is_grpc && self == Self::Headers {
+            "Metadata"
+        } else {
+            self.title()
         }
     }
 

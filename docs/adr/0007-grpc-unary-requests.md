@@ -79,15 +79,15 @@ At the same time, introducing full streaming RPCs, local `.proto` import graphs,
 - Keep raw in-memory metadata/body intact for request chaining and explicitly requested raw `--output body`, while redacting sensitive metadata in public structured outputs (`--output json`, `--output jsonl`), assertion failure diagnostics, UI metadata views, and persisted history.
 - Never disable TLS certificate verification in production or downgrade `grpcs://` to plaintext.
 
-### 11. Feature Flags and TUI Boundary
-- Gate runtime gRPC dependencies behind Cargo feature `grpc` (enabled by default). `--no-default-features` compiles an HTTP-only binary with zero Tonic/Prost/Prost-Reflect runtime dependencies that recognizes GRPC syntax and v2 envelopes cleanly and reports `feature_unavailable` (exit `2`).
-- Explicitly reject GRPC execution in the TUI (`"gRPC is currently available through nuntio run and the Neovim native transport."`) while rendering persisted gRPC history rows safely without misleading HTTP statuses.
+### 11. Feature Flags and TUI Integration
+- Gate runtime gRPC dependencies behind Cargo feature `grpc` (enabled by default). `--no-default-features` compiles an HTTP-only binary with zero Tonic/Prost/Prost-Reflect/Protox runtime dependencies that recognizes GRPC syntax and v2 envelopes cleanly and reports `feature_unavailable` (exit `2`).
+- Support unary gRPC execution natively in `nuntio tui` (native transport) with protocol-aware status badges (`gRPC OK (0)` / `gRPC NOT_FOUND (5)`), sanitized gRPC message banners, separated Initial Metadata and Trailers in the `Metadata` tab, `# @assert` evaluation, explicit-confirm cross-protocol chaining (`ResponseStatus::is_dependency_failure()`), in-flight cancellation, SQLite history & diffs, and clear pre-send rejection of curl transport, copy-as-curl, and load testing.
 
 ## Consequences
-- Unary gRPC requests share Nuntio's `.http` document model, environment layering, assertions, cross-protocol chaining, history, and Neovim UX with zero external `grpcurl` or `protoc` dependencies.
+- Unary gRPC requests share Nuntio's `.http` document model, environment layering, assertions, cross-protocol chaining, history, TUI, and Neovim UX with zero external `grpcurl` or `protoc` dependencies.
 - Existing HTTP workflows, HTTP v1 stdio contracts, and HTTP-only builds remain backward-compatible.
 - Known limitations in this Beta iteration:
   - Unary RPCs only (streaming RPCs are rejected before RPC invocation).
-  - Neovim requires `transport = "native"` and an up-to-date `nuntio` binary; `curl` transport, copy-as-curl, load testing, and TUI execution are not supported for gRPC.
+  - Neovim and the standalone TUI require `transport = "native"`; `curl` transport, copy-as-curl, and load testing are not supported for gRPC.
   - Reflection and local-schema cache lifetimes in Neovim are bounded to each one-shot `nuntio transport --stdio` invocation.
-- Deferred capabilities for future iterations: server/client/bidirectional streaming, gRPC load testing, schema/reflection-driven LSP completion, dedicated TUI gRPC views, mutual TLS / client certificates, custom compression, and gRPC-Web.
+- Deferred capabilities for future iterations: server/client/bidirectional streaming, gRPC load testing, schema/reflection-driven LSP completion, mutual TLS / client certificates, custom compression, and gRPC-Web.
