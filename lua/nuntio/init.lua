@@ -250,6 +250,17 @@ function M.inspect()
       table.insert(lines, string.format("# Service:   %s", resolved.grpc_target.service))
       table.insert(lines, string.format("# Method:    %s", resolved.grpc_target.method))
     end
+    if resolved.grpc_schema then
+      for _, p in ipairs(resolved.grpc_schema.proto_files or {}) do
+        table.insert(lines, string.format("# Proto:     %s", p))
+      end
+      for _, p in ipairs(resolved.grpc_schema.import_paths or {}) do
+        table.insert(lines, string.format("# Import:    %s", p))
+      end
+      for _, p in ipairs(resolved.grpc_schema.protoset_files or {}) do
+        table.insert(lines, string.format("# Protoset:  %s", p))
+      end
+    end
     for _, entry in ipairs(resolved.metadata_entries or {}) do
       local safe_val = Sensitive.redact_metadata_value(entry.name, entry.value, resolved.secret_values)
       table.insert(lines, string.format("%s: %s", entry.name, safe_val))

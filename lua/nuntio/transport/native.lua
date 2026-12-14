@@ -244,7 +244,7 @@ function M.build_payload(request, timeout_ms, explicit_timeout)
       body_text = "{}"
     end
 
-    return {
+    local payload = {
       version = M.GRPC_PROTOCOL_VERSION,
       protocol = "grpc",
       target = {
@@ -260,6 +260,20 @@ function M.build_payload(request, timeout_ms, explicit_timeout)
       },
       timeout_ms = timeout_ms,
     }
+    local schema = request.grpc_schema
+    if type(schema) == "table" then
+      local proto_files = type(schema.proto_files) == "table" and schema.proto_files or {}
+      local import_paths = type(schema.import_paths) == "table" and schema.import_paths or {}
+      local protoset_files = type(schema.protoset_files) == "table" and schema.protoset_files or {}
+      if #proto_files > 0 or #protoset_files > 0 then
+        payload.schema = {
+          proto_files = proto_files,
+          import_paths = #proto_files > 0 and import_paths or {},
+          protoset_files = protoset_files,
+        }
+      end
+    end
+    return payload
   end
 
   local header_keys = vim.tbl_keys(request.headers or {})
@@ -741,7 +755,13 @@ function M.execute(request, on_complete, on_stream)
             on_complete(finalize_response("error"), nil)
           else
             local err_msg = end_record.message
-            if (not err_msg or err_msg == "") and end_record.code == "feature_unavailable" then
+            if is_grpc
+              and end_record.code == "invalid_request"
+              and type(err_msg) == "string"
+              and err_msg:find("unknown field `schema`", 1, true)
+            then
+              err_msg = "Update the nuntio binary to use local # @proto / # @protoset schemas."
+            elseif (not err_msg or err_msg == "") and end_record.code == "feature_unavailable" then
               err_msg = "This nuntio binary was built without gRPC support."
             end
             if not err_msg or err_msg == "" then

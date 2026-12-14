@@ -53,11 +53,13 @@ function M.check()
       local grpc_feat = type(data.features) == "table" and type(data.features.grpc) == "table" and data.features.grpc or {}
       local grpc_unary = grpc_feat.unary == true
       local grpc_reflection = grpc_feat.reflection == true
+      local grpc_local_schemas = grpc_feat.proto_files == true and grpc_feat.protoset == true
 
       if grpc_unary and has_v2 then
         vim.health.ok(string.format(
-          "gRPC unary execution compiled in (stdio v2 supported, server reflection: %s)",
-          grpc_reflection and "enabled" or "disabled"
+          "gRPC unary execution compiled in (stdio v2 supported, server reflection: %s, local .proto/protoset: %s)",
+          grpc_reflection and "enabled" or "disabled",
+          grpc_local_schemas and "enabled" or "disabled"
         ))
         if transport == "native" then
           vim.health.ok("Neovim transport = 'native' permits gRPC execution")

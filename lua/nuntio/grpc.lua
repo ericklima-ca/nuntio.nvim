@@ -48,7 +48,17 @@ M.ALLOWED_DIRECTIVES = {
   ["env-json-key"] = true,
   ["env-header-key"] = true,
   ["jq"] = true,
+  ["proto"] = true,
+  ["proto-import"] = true,
+  ["protoset"] = true,
 }
+
+--- Whether a directive key configures a local gRPC protobuf schema.
+---@param key string
+---@return boolean
+function M.is_schema_directive(key)
+  return key == "proto" or key == "proto-import" or key == "protoset"
+end
 
 --- Return canonical status name for a numeric gRPC status code (0..=16).
 ---@param code integer

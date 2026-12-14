@@ -1122,6 +1122,242 @@ describe("gRPC response presentation, chaining, and health checks", function()
   end)
 end)
 
+describe("gRPC local .proto and protoset schema support", function()
+  it("resolves # @proto, # @proto-import, and # @protoset with Shared inheritance and mixed HTTP parity", function()
+    local tmp_dir = vim.fn.tempname()
+    vim.fn.mkdir(tmp_dir .. "/protos", "p")
+    local lines = {
+      "@proto_dir = ./protos",
+      "",
+      "### Shared",
+      "# @proto {{proto_dir}}/common.proto",
+      "# @proto-import {{proto_dir}}",
+      "",
+      "### 1. Mixed HTTP block ignores Shared @proto",
+      "# @name login",
+      "POST https://example.com/login",
+      "",
+      "{}",
+      "",
+      "### 2. GRPC block inherits Shared and adds block @proto + @protoset",
+      "# @name hello",
+      "# @proto ./echo.proto",
+      "# @protoset ./extra.pb",
+      "GRPC localhost:50051/pkg.Svc/SayHello",
+      "",
+      "{}",
+      "",
+      "### 3. Direct @proto on HTTP fails",
+      "# @proto ./bad.proto",
+      "GET https://example.com/bad",
+      "",
+      "### 4. Direct @proto-import without @proto fails",
+      "# @proto-import ./protos",
+      "GRPC localhost:50051/pkg.Svc/NoProto",
+    }
+    local blocks, doc_vars = Document.parse_document(lines)
+    local shared = Document.find_shared_block(blocks)
+    local runnable = {}
+    for _, b in ipairs(blocks) do
+      if not b.is_shared then runnable[#runnable + 1] = b end
+    end
+
+    -- Mixed HTTP block resolves cleanly with zero schema errors
+    local r_http = Request.resolve(runnable[1], doc_vars, tmp_dir, 0, shared)
+    assert_eq(r_http.protocol, "http")
+    assert_eq(#(r_http.validation_errors or {}), 0)
+    assert_nil(r_http.grpc_schema)
+
+    -- GRPC block merges shared + block paths normalized relative to buffer_dir
+    local r_grpc = Request.resolve(runnable[2], doc_vars, tmp_dir, 0, shared)
+    assert_eq(r_grpc.protocol, "grpc")
+    assert_eq(#(r_grpc.validation_errors or {}), 0)
+    assert_not_nil(r_grpc.grpc_schema)
+    assert_eq(#r_grpc.grpc_schema.proto_files, 2)
+    assert_eq(r_grpc.grpc_schema.proto_files[1], vim.fs.normalize(tmp_dir .. "/protos/common.proto"))
+    assert_eq(r_grpc.grpc_schema.proto_files[2], vim.fs.normalize(tmp_dir .. "/echo.proto"))
+    assert_eq(#r_grpc.grpc_schema.import_paths, 1)
+    assert_eq(r_grpc.grpc_schema.import_paths[1], vim.fs.normalize(tmp_dir .. "/protos"))
+    assert_eq(#r_grpc.grpc_schema.protoset_files, 1)
+    assert_eq(r_grpc.grpc_schema.protoset_files[1], vim.fs.normalize(tmp_dir .. "/extra.pb"))
+
+    -- Direct @proto on HTTP fails cleanly
+    local r_bad_http = Request.resolve(runnable[3], doc_vars, tmp_dir, 0, nil)
+    assert_true(#(r_bad_http.validation_errors or {}) >= 1)
+    assert_true(r_bad_http.validation_errors[1].message:find("gRPC-only", 1, true) ~= nil)
+
+    -- Direct @proto-import without any @proto fails cleanly
+    local r_bad_imp = Request.resolve(runnable[4], doc_vars, tmp_dir, 0, nil)
+    assert_true(#(r_bad_imp.validation_errors or {}) >= 1)
+    assert_true(r_bad_imp.validation_errors[1].message:find("# @proto", 1, true) ~= nil)
+
+    -- Direct @proto + @proto-import + @protoset WITHOUT a ### Shared block (nil shared_block)
+    local standalone_blocks, standalone_vars = Document.parse_document({
+      "### Standalone local proto",
+      "# @proto ./echo.proto",
+      "# @proto-import ./protos",
+      "# @protoset ./extra.pb",
+      "GRPC localhost:50051/pkg.Svc/SayHello",
+      "",
+      "{}",
+      "",
+      "### Standalone unsupported directive without Shared",
+      "# @no-cookie-jar",
+      "GRPC localhost:50051/pkg.Svc/BadDir",
+    })
+    local r_standalone = Request.resolve(standalone_blocks[1], standalone_vars, tmp_dir, 0, nil)
+    assert_eq(#(r_standalone.validation_errors or {}), 0)
+    assert_not_nil(r_standalone.grpc_schema)
+    assert_eq(#r_standalone.grpc_schema.proto_files, 1)
+    assert_eq(r_standalone.grpc_schema.proto_files[1], vim.fs.normalize(tmp_dir .. "/echo.proto"))
+    assert_eq(#r_standalone.grpc_schema.import_paths, 1)
+    assert_eq(r_standalone.grpc_schema.import_paths[1], vim.fs.normalize(tmp_dir .. "/protos"))
+    assert_eq(#r_standalone.grpc_schema.protoset_files, 1)
+    assert_eq(r_standalone.grpc_schema.protoset_files[1], vim.fs.normalize(tmp_dir .. "/extra.pb"))
+
+    local r_bad_dir = Request.resolve(standalone_blocks[2], standalone_vars, tmp_dir, 0, nil)
+    assert_true(#(r_bad_dir.validation_errors or {}) >= 1)
+    assert_true(r_bad_dir.validation_errors[1].message:find("no-cookie-jar", 1, true) ~= nil)
+
+    vim.fn.delete(tmp_dir, "rf")
+  end)
+
+  it("emits schema in stdio v2 payloads only when configured and maps legacy binary schema errors", function()
+    local no_schema_payload = Native.build_payload({
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/pkg.Svc/Call",
+      grpc_target = { authority = "localhost:50051", security = "plaintext", service = "pkg.Svc", method = "Call" },
+      headers = {},
+      body = "{}",
+      metadata = {},
+    }, 5000, false)
+    assert_nil(no_schema_payload.schema, "schema field must be omitted when no local schema is set")
+
+    local schema_payload = Native.build_payload({
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/pkg.Svc/Call",
+      grpc_target = { authority = "localhost:50051", security = "plaintext", service = "pkg.Svc", method = "Call" },
+      grpc_schema = {
+        proto_files = { "/tmp/echo.proto" },
+        import_paths = { "/tmp/proto" },
+        protoset_files = { "/tmp/extra.pb" },
+      },
+      headers = {},
+      body = "{}",
+      metadata = {},
+    }, 5000, false)
+    assert_not_nil(schema_payload.schema)
+    assert_eq(schema_payload.schema.proto_files[1], "/tmp/echo.proto")
+    assert_eq(schema_payload.schema.import_paths[1], "/tmp/proto")
+    assert_eq(schema_payload.schema.protoset_files[1], "/tmp/extra.pb")
+
+    -- Simulate an older v2 binary rejecting unknown field `schema`
+    local tmp_dir = vim.fn.tempname()
+    vim.fn.mkdir(tmp_dir, "p")
+    local legacy_v2_bin = tmp_dir .. "/legacy_v2"
+    vim.fn.writefile({
+      "#!/usr/bin/env python3",
+      "import sys",
+      "sys.stdin.read()",
+      'print(\'{"version":2,"protocol":"grpc","type":"end","state":"error","code":"invalid_request","message":"invalid v2 gRPC request: unknown field `schema`, expected one of `version`, `protocol`, `target`, `metadata`, `body`, `timeout_ms`","body_bytes":0}\', flush=True)',
+    }, legacy_v2_bin)
+    vim.fn.setfperm(legacy_v2_bin, "rwxr-xr-x")
+
+    Config.setup({ transport = "native", native_path = legacy_v2_bin })
+    local done, res, err
+    Native.execute({
+      protocol = "grpc",
+      method = "GRPC",
+      url = "localhost:50051/pkg.Svc/Call",
+      grpc_target = { authority = "localhost:50051", security = "plaintext", service = "pkg.Svc", method = "Call" },
+      grpc_schema = { proto_files = { "/tmp/echo.proto" }, import_paths = {}, protoset_files = {} },
+      headers = {},
+      body = "{}",
+      metadata = {},
+    }, function(r, e) done, res, err = true, r, e end)
+    assert_true(vim.wait(2000, function() return done end, 10))
+    Config.setup({})
+    vim.fn.delete(tmp_dir, "rf")
+    assert_nil(res)
+    assert_eq(err, "Update the nuntio binary to use local # @proto / # @protoset schemas.")
+  end)
+
+  it("provides LSP diagnostics and directive completions for @proto, @proto-import, and @protoset", function()
+    local tmp_dir = vim.fn.tempname()
+    vim.fn.mkdir(tmp_dir .. "/protos", "p")
+    vim.fn.writefile({ 'syntax = "proto3";' }, tmp_dir .. "/protos/valid.proto")
+    vim.fn.writefile({ "x" }, tmp_dir .. "/protos/valid.pb")
+
+    local buf = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_buf_set_name(buf, tmp_dir .. "/test.http")
+    vim.bo[buf].filetype = "http"
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+      "### Valid local proto",
+      "# @proto ./protos/valid.proto",
+      "# @proto-import ./protos",
+      "# @protoset ./protos/valid.pb",
+      "# @proto {{dynamic_proto}}",
+      "GRPC localhost:50051/pkg.Svc/Call",
+      "",
+      "### Invalid schema directives",
+      "# @proto ./missing.proto",
+      "# @proto-import ./protos/valid.proto",
+      "# @protoset",
+      "GRPC localhost:50051/pkg.Svc/Bad",
+      "",
+      "### Direct proto on HTTP",
+      "# @proto ./protos/valid.proto",
+      "GET https://example.com/items",
+      "",
+      "### Unused proto-import",
+      "# @proto-import ./protos",
+      "GRPC localhost:50051/pkg.Svc/OnlyImport",
+    })
+    Diagnostics.check(buf)
+    local diags = vim.diagnostic.get(buf)
+    local by_line = {}
+    for _, d in ipairs(diags) do
+      by_line[d.lnum + 1] = by_line[d.lnum + 1] or {}
+      by_line[d.lnum + 1][#by_line[d.lnum + 1] + 1] = d
+    end
+
+    -- Valid lines (2, 3, 4, 5) produce zero diagnostics
+    assert_nil(by_line[2], "valid @proto should have no diagnostic")
+    assert_nil(by_line[3], "valid @proto-import should have no diagnostic")
+    assert_nil(by_line[4], "valid @protoset should have no diagnostic")
+    assert_nil(by_line[5], "templated @proto should have no diagnostic")
+
+    -- Missing file, file-instead-of-directory, empty protoset, HTTP @proto, unused @proto-import flagged
+    assert_not_nil(by_line[9])
+    assert_eq(by_line[9][1].code, "grpc-missing-schema")
+    assert_not_nil(by_line[10])
+    assert_eq(by_line[10][1].code, "grpc-invalid-schema")
+    assert_not_nil(by_line[11])
+    assert_eq(by_line[11][1].code, "grpc-invalid-schema")
+    assert_not_nil(by_line[15])
+    assert_eq(by_line[15][1].code, "grpc-schema-on-http")
+    assert_not_nil(by_line[19])
+    assert_eq(by_line[19][1].code, "grpc-unused-proto-import")
+
+    -- Directive completion offers @proto, @proto-import, and @protoset
+    local comp_buf = new_http_buf({ "# @pr" })
+    local res = Completion.get_completions(comp_buf, 0, 5)
+    local labels = {}
+    for _, item in ipairs(res.items or {}) do
+      labels[item.label] = true
+    end
+    assert_true(labels["proto"] == true, "completion must include @proto")
+    assert_true(labels["proto-import"] == true, "completion must include @proto-import")
+    assert_true(labels["protoset"] == true, "completion must include @protoset")
+
+    vim.api.nvim_buf_delete(comp_buf, { force = true })
+    vim.api.nvim_buf_delete(buf, { force = true })
+    vim.fn.delete(tmp_dir, "rf")
+  end)
+end)
+
 describe("gRPC syntax highlighting (Tree-sitter extmarks and Vim syntax)", function()
   local Dividers = require("nuntio.ui.dividers")
   local Highlights = require("nuntio.ui.highlights")
@@ -1426,7 +1662,55 @@ describe("gRPC Neovim native end-to-end integration", function()
       assert_true(caps.supported)
       assert_eq(caps.data.features.grpc.unary, true)
       assert_eq(caps.data.features.grpc.reflection, true)
+      assert_eq(caps.data.features.grpc.proto_files, true)
+      assert_eq(caps.data.features.grpc.protoset, true)
       assert_eq(caps.data.features.grpc.streaming, false)
+
+      -- Live local `# @proto` execution against a reflection-disabled server
+      local norefl_port = nil
+      local norefl_out = ""
+      local norefl_job = vim.system({ grpc_server_bin, "--reflection", "none" }, {
+        text = true,
+        stdout = function(_, data)
+          if data then
+            norefl_out = norefl_out .. data
+            local p = norefl_out:match("GRPC_TEST_SERVER_PORT=(%d+)")
+            if p then norefl_port = tonumber(p) end
+          end
+        end,
+      })
+      assert_true(vim.wait(5000, function() return norefl_port ~= nil end, 20), "reflection-disabled server ready")
+
+      local proto_buf = new_http_buf({
+        "@grpc_host = 127.0.0.1:" .. tostring(norefl_port),
+        "",
+        "### Local proto SayHello (no server reflection)",
+        "# @name local_hello",
+        "# @proto ./cli/tests/fixtures/grpc/echo.proto",
+        "# @proto-import ./cli/tests/fixtures/grpc",
+        "# @assert status == OK",
+        '# @assert body $.message == "Hello, LocalProto!"',
+        "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/SayHello",
+        "",
+        '{"name":"LocalProto"}',
+      })
+      local p_blocks, p_vars = Document.parse_document(vim.api.nvim_buf_get_lines(proto_buf, 0, -1, false))
+      local done5, ok5, resp5
+      Runner.run_block(p_blocks[1], p_vars, proto_buf, vim.uv.cwd(), nil, function(ok, resp)
+        done5, ok5, resp5 = true, ok, resp
+      end, p_blocks)
+      assert_true(vim.wait(5000, function() return done5 end, 20), "local @proto gRPC completed")
+      pcall(function() norefl_job:kill("sigterm") end)
+      pcall(function() norefl_job:wait(2000) end)
+      vim.api.nvim_buf_delete(proto_buf, { force = true })
+
+      assert_eq(ok5, true)
+      assert_not_nil(resp5)
+      assert_eq(resp5.protocol, "grpc")
+      assert_eq(resp5.grpc_status, 0)
+      assert_eq(resp5.json.message, "Hello, LocalProto!")
+      assert_eq(resp5.assertions.failed, 0)
+      assert_eq(resp5.assertions.passed, 2)
 
       assert_eq(get_curl_calls(), 0, "curl must never run for gRPC")
       vim.api.nvim_buf_delete(buf, { force = true })

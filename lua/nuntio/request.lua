@@ -199,6 +199,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
   -- Interpolate URL / gRPC target
   local resolved_url = interpolate(block.url)
   local grpc_target = nil
+  local grpc_schema = nil
   if protocol == "grpc" then
     if block.http_version and block.http_version ~= "" then
       extra_errors[#extra_errors + 1] = {
@@ -211,8 +212,11 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
         ),
       }
     end
-    for _, src in ipairs({ shared_block, block }) do
-      if src and src.metadata then
+    local directive_sources = {}
+    if shared_block then directive_sources[#directive_sources + 1] = shared_block end
+    if block then directive_sources[#directive_sources + 1] = block end
+    for _, src in ipairs(directive_sources) do
+      if src.metadata then
         for k, _ in pairs(src.metadata) do
           local ok, reason = Grpc.check_directive(k)
           if not ok then
@@ -225,6 +229,66 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
           end
         end
       end
+    end
+
+    -- Resolve optional local protobuf schema directives (`# @proto`, `# @proto-import`, `# @protoset`)
+    local proto_files, import_paths, protoset_files = {}, {}, {}
+    local seen_proto, seen_import, seen_protoset = {}, {}, {}
+    local function resolve_schema_path(raw_val, directive_name, dest, seen)
+      local val = interpolate(tostring(raw_val or ""))
+      local trimmed = Utils.trim(val)
+      if trimmed == "" then
+        extra_errors[#extra_errors + 1] = {
+          kind = "grpc_schema",
+          status = "invalid",
+          line = block.icon_line,
+          message = string.format("# @%s requires a non-empty path", directive_name),
+        }
+        return
+      end
+      if trimmed:find("{{", 1, true) then
+        return
+      end
+      local full = trimmed
+      local norm = vim.fs.normalize(full)
+      local is_abs = norm:match("^/") ~= nil or norm:match("^[A-Za-z]:[/\\]") ~= nil
+      if not is_abs then
+        full = vim.fs.joinpath(buffer_dir, trimmed)
+      end
+      full = vim.fs.normalize(full)
+      if not seen[full] then
+        seen[full] = true
+        dest[#dest + 1] = full
+      end
+    end
+    for _, src in ipairs(directive_sources) do
+      if src.metadata then
+        for _, p in ipairs(src.metadata["proto"] or {}) do
+          resolve_schema_path(p, "proto", proto_files, seen_proto)
+        end
+        for _, p in ipairs(src.metadata["proto-import"] or {}) do
+          resolve_schema_path(p, "proto-import", import_paths, seen_import)
+        end
+        for _, p in ipairs(src.metadata["protoset"] or {}) do
+          resolve_schema_path(p, "protoset", protoset_files, seen_protoset)
+        end
+      end
+    end
+    local has_direct_import = block.metadata and block.metadata["proto-import"] and #block.metadata["proto-import"] > 0
+    if has_direct_import and #proto_files == 0 then
+      extra_errors[#extra_errors + 1] = {
+        kind = "grpc_schema",
+        status = "invalid",
+        line = block.icon_line,
+        message = "# @proto-import requires at least one .proto file (# @proto)",
+      }
+    end
+    if #proto_files > 0 or #protoset_files > 0 then
+      grpc_schema = {
+        proto_files = proto_files,
+        import_paths = #proto_files > 0 and import_paths or {},
+        protoset_files = protoset_files,
+      }
     end
     if resolved_url:find("{{", 1, true) then
       if #unresolved_request_references(resolved_url) == 0 then
@@ -249,6 +313,19 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
       end
     end
   else
+    -- Reject gRPC-only schema directives declared directly on an HTTP block
+    if block.metadata then
+      for _, k in ipairs({ "proto", "proto-import", "protoset" }) do
+        if block.metadata[k] and #block.metadata[k] > 0 then
+          extra_errors[#extra_errors + 1] = {
+            kind = "grpc_schema",
+            status = "unsupported",
+            line = block.icon_line,
+            message = string.format("# @%s is gRPC-only and not supported for HTTP requests", k),
+          }
+        end
+      end
+    end
     -- Escape unencoded spaces in HTTP URL for curl compatibility
     resolved_url = resolved_url:gsub(" ", "%%20")
   end
@@ -534,6 +611,7 @@ function M.resolve(block, doc_vars, buffer_dir, bufnr, shared_block, opts)
     method = block.method:upper(),
     url = resolved_url,
     grpc_target = grpc_target,
+    grpc_schema = grpc_schema,
     http_version = block.http_version,
     headers = resolved_headers,
     metadata_entries = metadata_entries,

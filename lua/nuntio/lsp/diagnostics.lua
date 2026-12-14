@@ -74,6 +74,7 @@ function M.check(bufnr)
   local has_data = false
   local scenario_names = {}
   local oa_url_directive = nil
+  local shared_block = Document.find_shared_block(blocks)
   for _, list in ipairs({ blocks, plans }) do
     for _, b in ipairs(list) do
       if b.metadata and b.metadata["data"] then
@@ -290,6 +291,91 @@ function M.check(bufnr)
       end
     end
 
+    -- 0d. Validate local gRPC schema directives (`# @proto`, `# @proto-import`, `# @protoset`)
+    for _, schema_dir in ipairs({
+      { key = "proto", kind = "file", label = "a .proto file path" },
+      { key = "proto-import", kind = "directory", label = "an import directory path" },
+      { key = "protoset", kind = "file", label = "a binary protoset file path" },
+    }) do
+      local sc_col, sc_expr = directive(line, schema_dir.key)
+      if sc_col then
+        local owner = Document.get_block_at_line(blocks, lnum)
+        local sc_target = vim.trim(sc_expr or "")
+        if owner and not owner.is_shared and not Grpc.is_grpc(owner) then
+          table.insert(diagnostics, {
+            bufnr = bufnr,
+            lnum = l_idx,
+            end_lnum = l_idx,
+            col = sc_col - 1,
+            end_col = #line,
+            severity = vim.diagnostic.severity.ERROR,
+            source = "nuntio",
+            code = "grpc-schema-on-http",
+            message = string.format("Directive '# @%s' is gRPC-only and not supported on HTTP requests", schema_dir.key),
+          })
+        elseif sc_target == "" then
+          table.insert(diagnostics, {
+            bufnr = bufnr,
+            lnum = l_idx,
+            end_lnum = l_idx,
+            col = sc_col - 1,
+            end_col = #line,
+            severity = vim.diagnostic.severity.ERROR,
+            source = "nuntio",
+            code = "grpc-invalid-schema",
+            message = string.format("Invalid @%s: specify %s", schema_dir.key, schema_dir.label),
+          })
+        elseif not sc_target:find("{{", 1, true) then
+          local norm = vim.fs.normalize(sc_target)
+          local is_abs = norm:match("^/") ~= nil or norm:match("^[A-Za-z]:[/\\]") ~= nil
+          local abs_path = is_abs and norm or vim.fs.normalize(vim.fs.joinpath(buf_dir, sc_target))
+          local stat = vim.uv.fs_stat(abs_path)
+          if not stat then
+            table.insert(diagnostics, {
+              bufnr = bufnr,
+              lnum = l_idx,
+              end_lnum = l_idx,
+              col = sc_col - 1,
+              end_col = #line,
+              severity = vim.diagnostic.severity.ERROR,
+              source = "nuntio",
+              code = "grpc-missing-schema",
+              message = string.format("Invalid @%s: %s not found: '%s'", schema_dir.key, schema_dir.kind, sc_target),
+            })
+          elseif stat.type ~= schema_dir.kind then
+            table.insert(diagnostics, {
+              bufnr = bufnr,
+              lnum = l_idx,
+              end_lnum = l_idx,
+              col = sc_col - 1,
+              end_col = #line,
+              severity = vim.diagnostic.severity.ERROR,
+              source = "nuntio",
+              code = "grpc-invalid-schema",
+              message = string.format("Invalid @%s: expected a %s, got %s: '%s'", schema_dir.key, schema_dir.kind, tostring(stat.type), sc_target),
+            })
+          end
+        end
+        if schema_dir.key == "proto-import" and owner and not owner.is_shared and Grpc.is_grpc(owner) then
+          local has_proto = (owner.metadata and owner.metadata["proto"] and #owner.metadata["proto"] > 0)
+            or (shared_block and shared_block.metadata and shared_block.metadata["proto"] and #shared_block.metadata["proto"] > 0)
+          if not has_proto then
+            table.insert(diagnostics, {
+              bufnr = bufnr,
+              lnum = l_idx,
+              end_lnum = l_idx,
+              col = sc_col - 1,
+              end_col = #line,
+              severity = vim.diagnostic.severity.WARN,
+              source = "nuntio",
+              code = "grpc-unused-proto-import",
+              message = "Invalid @proto-import: requires at least one # @proto directive on this request or in ### Shared",
+            })
+          end
+        end
+      end
+    end
+
     -- 0b. Validate `# @assert` syntax (protocol-aware when owning block is GRPC)
     local assert_col, assert_expr = line:match("^%s*#%s*@assert()(.*)$")
     if assert_col and (assert_expr == "" or assert_expr:match("^%s")) then
@@ -404,7 +490,6 @@ function M.check(bufnr)
   end
 
   -- 3a. Static gRPC diagnostics (never performs network calls or reflection)
-  local shared_block = Document.find_shared_block(blocks)
   for _, b in ipairs(blocks) do
     if not b.is_shared and Grpc.is_grpc(b) then
       local req_l_idx = (b.icon_line or b.start_line) - 1
