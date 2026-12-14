@@ -43,6 +43,9 @@ pub enum Command {
     /// Browse endpoints or scaffold .http requests from an OpenAPI / Swagger spec
     #[command(subcommand)]
     Openapi(OpenApiCommand),
+    /// Inspect gRPC services, methods, and message schemas via reflection or local schemas
+    #[command(subcommand)]
+    Grpc(GrpcCommand),
 }
 
 #[derive(Debug, Args)]
@@ -442,6 +445,50 @@ pub struct RunArgs {
     /// Precompiled binary protobuf protoset (`FileDescriptorSet`) file for gRPC requests (repeatable)
     #[arg(long = "protoset", value_name = "FILE")]
     pub protoset_files: Vec<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GrpcCommand {
+    /// Introspect gRPC services, methods, and message schemas via server reflection or local .proto/protoset files
+    Introspect(GrpcIntrospectArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct GrpcIntrospectArgs {
+    /// Optional gRPC endpoint (e.g. `localhost:50051`, `grpcs://api.example.com`)
+    pub target: Option<String>,
+
+    /// Read a JSON introspection request from stdin (keeps auth metadata out of argv) and emit JSON on stdout
+    #[arg(long)]
+    pub stdio: bool,
+
+    /// Emit machine-readable JSON on stdout
+    #[arg(long)]
+    pub json: bool,
+
+    /// Restrict introspection to a single fully-qualified service name (e.g. `helloworld.Greeter`)
+    #[arg(long)]
+    pub service: Option<String>,
+
+    /// Local `.proto` file to introspect offline (repeatable; disables server reflection)
+    #[arg(long = "proto", value_name = "FILE")]
+    pub proto_files: Vec<PathBuf>,
+
+    /// Import search directory for local `.proto` files (repeatable)
+    #[arg(long = "proto-import", value_name = "DIR")]
+    pub proto_imports: Vec<PathBuf>,
+
+    /// Precompiled binary protobuf protoset (`FileDescriptorSet`) file to introspect offline (repeatable)
+    #[arg(long = "protoset", value_name = "FILE")]
+    pub protoset_files: Vec<PathBuf>,
+
+    /// Metadata header (`key: value`, repeatable) forwarded to authenticated reflection
+    #[arg(short = 'H', long = "metadata", value_name = "KEY:VALUE")]
+    pub metadata: Vec<String>,
+
+    /// Introspection timeout (e.g. `5s`, `3000ms`; default `5s`)
+    #[arg(long, value_parser = parse_duration)]
+    pub timeout: Option<Duration>,
 }
 
 #[cfg(test)]

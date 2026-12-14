@@ -2,6 +2,8 @@
 pub mod call;
 #[cfg(feature = "grpc")]
 pub mod codec;
+#[cfg(feature = "grpc")]
+pub mod introspect;
 pub mod metadata;
 #[cfg(feature = "grpc")]
 pub mod reflection;
@@ -17,7 +19,9 @@ pub use metadata::{
     validate_metadata_key,
 };
 pub use status::{GrpcStatusParseError, parse_grpc_status_assertion_literal};
-pub use target::{GrpcTargetError, parse_grpc_target, validate_grpc_target_template};
+pub use target::{
+    GrpcTargetError, parse_grpc_endpoint, parse_grpc_target, validate_grpc_target_template,
+};
 
 /// Whether unary gRPC execution support was compiled into this binary.
 pub const GRPC_FEATURE_ENABLED: bool = cfg!(feature = "grpc");
