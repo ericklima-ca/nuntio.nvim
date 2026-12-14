@@ -430,6 +430,18 @@ pub struct RunArgs {
     /// Do not record this execution in persistent history
     #[arg(long)]
     pub no_history: bool,
+
+    /// Local `.proto` file for gRPC requests (repeatable; disables server reflection)
+    #[arg(long = "proto", value_name = "FILE")]
+    pub proto_files: Vec<PathBuf>,
+
+    /// Import search directory for local `.proto` files (repeatable)
+    #[arg(long = "proto-import", value_name = "DIR")]
+    pub proto_imports: Vec<PathBuf>,
+
+    /// Precompiled binary protobuf protoset (`FileDescriptorSet`) file for gRPC requests (repeatable)
+    #[arg(long = "protoset", value_name = "FILE")]
+    pub protoset_files: Vec<PathBuf>,
 }
 
 #[cfg(test)]

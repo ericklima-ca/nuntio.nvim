@@ -23,6 +23,7 @@ use crate::grpc::metadata::{
     GrpcMetadataEntry, decode_wire_binary_metadata_values, normalize_and_validate_metadata,
 };
 use crate::grpc::reflection::{ReflectionCache, classify_status_transport_source};
+use crate::grpc::schema::LocalSchemaCache;
 use crate::protocol::{GrpcCode, GrpcSecurity, GrpcTarget};
 use crate::redact::{SecretScrubber, sanitize_grpc_message};
 use crate::resolver::{ResolvedRequest, ResolvedTarget};
@@ -41,6 +42,7 @@ const MAX_GRPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct GrpcTransport {
     reflection_cache: ReflectionCache,
+    local_schema_cache: LocalSchemaCache,
     channels: Arc<StdMutex<HashMap<(String, GrpcSecurity), Channel>>>,
     /// Additional trusted CA certificates in PEM format (used by deterministic TLS tests;
     /// certificate verification is never disabled).
@@ -57,6 +59,7 @@ impl GrpcTransport {
     pub fn new() -> Self {
         Self {
             reflection_cache: ReflectionCache::new(),
+            local_schema_cache: LocalSchemaCache::new(),
             channels: Arc::new(StdMutex::new(HashMap::new())),
             extra_ca_certs_pem: Arc::new(Vec::new()),
         }
@@ -67,6 +70,7 @@ impl GrpcTransport {
     pub fn with_ca_certificates_pem(certs_pem: Vec<Vec<u8>>) -> Self {
         Self {
             reflection_cache: ReflectionCache::new(),
+            local_schema_cache: LocalSchemaCache::new(),
             channels: Arc::new(StdMutex::new(HashMap::new())),
             extra_ca_certs_pem: Arc::new(certs_pem),
         }
@@ -174,7 +178,7 @@ impl GrpcTransport {
             ));
         }
 
-        let ResolvedTarget::Grpc(target) = &request.target else {
+        let ResolvedTarget::Grpc { target, schema } = &request.target else {
             return Err(TransportError::new(
                 TransportErrorKind::InvalidInput,
                 "gRPC transport requires a resolved gRPC target",
@@ -197,47 +201,71 @@ impl GrpcTransport {
 
         let started_at = Instant::now();
         let deadline = started_at + options.timeout;
+        let use_local_schema = schema.has_local_schema();
 
-        // 1. Connect HTTP/2 (+ TLS if grpcs://) channel within the single execution deadline
-        let channel = self
-            .get_or_connect_channel(target, deadline, options.timeout, &mut cancel_rx, &scrubber)
-            .await?;
+        let (channel, input_desc, output_name, output_desc, framed_req) = if use_local_schema {
+            // Local `.proto` / protoset path: compile/decode schema and validate request JSON
+            // BEFORE opening any network connection (never falls back to server reflection).
+            let resolved_method = self
+                .local_schema_cache
+                .resolve_unary_method(
+                    schema,
+                    target,
+                    deadline,
+                    options.timeout,
+                    &mut cancel_rx,
+                    &scrubber,
+                )
+                .await?;
+            let input_desc = resolved_method.method.input();
+            let output_desc = resolved_method.method.output();
+            let output_name = output_desc.full_name().to_string();
 
-        // 2. Discover service & method descriptors via reflection (with cache reuse)
-        let resolved_method = match self
-            .reflection_cache
-            .resolve_unary_method(
-                channel.clone(),
-                target,
-                &validated_metadata,
-                deadline,
-                options.timeout,
-                &mut cancel_rx,
-                &scrubber,
-            )
-            .await
-        {
-            Ok(method) => method,
-            Err(err) => {
-                if should_evict_channel(&err) {
-                    self.evict_channel(target);
-                }
-                return Err(err);
-            }
-        };
+            let dynamic_req =
+                decode_request_json(&request.body, &input_desc, &scrubber).map_err(|err| {
+                    if err.kind == TransportErrorKind::Reflection {
+                        TransportError::new(
+                            TransportErrorKind::InvalidInput,
+                            format!(
+                                "{}; include the missing message's .proto or protoset file",
+                                err.message
+                            ),
+                        )
+                    } else {
+                        err
+                    }
+                })?;
+            let framed_req = encode_grpc_frame(&dynamic_req)?;
 
-        // 3. Pre-resolve any google.protobuf.Any @type descriptors referenced by the request JSON
-        let req_any_types = collect_json_any_type_names(&request.body);
-        let active_pool = if req_any_types.is_empty() {
-            resolved_method.pool.clone()
+            let channel = self
+                .get_or_connect_channel(
+                    target,
+                    deadline,
+                    options.timeout,
+                    &mut cancel_rx,
+                    &scrubber,
+                )
+                .await?;
+            (channel, input_desc, output_name, output_desc, framed_req)
         } else {
-            match self
+            // 1. Connect HTTP/2 (+ TLS if grpcs://) channel within the single execution deadline
+            let channel = self
+                .get_or_connect_channel(
+                    target,
+                    deadline,
+                    options.timeout,
+                    &mut cancel_rx,
+                    &scrubber,
+                )
+                .await?;
+
+            // 2. Discover service & method descriptors via reflection (with cache reuse)
+            let resolved_method = match self
                 .reflection_cache
-                .ensure_message_symbols(
+                .resolve_unary_method(
                     channel.clone(),
                     target,
                     &validated_metadata,
-                    &req_any_types,
                     deadline,
                     options.timeout,
                     &mut cancel_rx,
@@ -245,27 +273,58 @@ impl GrpcTransport {
                 )
                 .await
             {
-                Ok(pool) => pool,
+                Ok(method) => method,
                 Err(err) => {
                     if should_evict_channel(&err) {
                         self.evict_channel(target);
                     }
                     return Err(err);
                 }
-            }
+            };
+
+            // 3. Pre-resolve any google.protobuf.Any @type descriptors referenced by the request JSON
+            let req_any_types = collect_json_any_type_names(&request.body);
+            let active_pool = if req_any_types.is_empty() {
+                resolved_method.pool.clone()
+            } else {
+                match self
+                    .reflection_cache
+                    .ensure_message_symbols(
+                        channel.clone(),
+                        target,
+                        &validated_metadata,
+                        &req_any_types,
+                        deadline,
+                        options.timeout,
+                        &mut cancel_rx,
+                        &scrubber,
+                    )
+                    .await
+                {
+                    Ok(pool) => pool,
+                    Err(err) => {
+                        if should_evict_channel(&err) {
+                            self.evict_channel(target);
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+
+            let input_desc = active_pool
+                .get_message_by_name(resolved_method.method.input().full_name())
+                .unwrap_or_else(|| resolved_method.method.input());
+            let output_name = resolved_method.method.output().full_name().to_string();
+            let output_desc = active_pool
+                .get_message_by_name(&output_name)
+                .unwrap_or_else(|| resolved_method.method.output());
+
+            // 4. Validate & encode request JSON into protobuf wire frame BEFORE invoking the RPC
+            let dynamic_req = decode_request_json(&request.body, &input_desc, &scrubber)?;
+            let framed_req = encode_grpc_frame(&dynamic_req)?;
+            (channel, input_desc, output_name, output_desc, framed_req)
         };
-
-        let input_desc = active_pool
-            .get_message_by_name(resolved_method.method.input().full_name())
-            .unwrap_or_else(|| resolved_method.method.input());
-        let output_name = resolved_method.method.output().full_name().to_string();
-        let output_desc = active_pool
-            .get_message_by_name(&output_name)
-            .unwrap_or_else(|| resolved_method.method.output());
-
-        // 4. Validate & encode request JSON into protobuf wire frame BEFORE invoking the RPC
-        let dynamic_req = decode_request_json(&request.body, &input_desc, &scrubber)?;
-        let framed_req = encode_grpc_frame(&dynamic_req)?;
+        let _ = input_desc;
 
         // 5. Execute unary RPC directly over the HTTP/2 channel
         let remaining = remaining_budget(deadline, options.timeout, &target.canonical_display())?;
@@ -514,9 +573,22 @@ impl GrpcTransport {
                         )
                     })?;
 
-                // On-demand reflection for embedded google.protobuf.Any descriptors in the response
+                // Resolve embedded google.protobuf.Any descriptors in the response
                 let missing_any = collect_missing_any_types_from_message(&decoded);
                 if !missing_any.is_empty() {
+                    if use_local_schema {
+                        let safe_types: Vec<String> = missing_any
+                            .iter()
+                            .map(|t| sanitize_grpc_message(t, Some(&scrubber)))
+                            .collect();
+                        return Err(TransportError::new(
+                            TransportErrorKind::InvalidInput,
+                            format!(
+                                "unable to resolve descriptor for google.protobuf.Any type(s) '{}' in configured local protobuf schema; include the missing .proto or protoset file",
+                                safe_types.join(", ")
+                            ),
+                        ));
+                    }
                     let updated_pool = self
                         .reflection_cache
                         .ensure_message_symbols(

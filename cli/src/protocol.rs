@@ -1,4 +1,5 @@
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +117,49 @@ impl GrpcTarget {
 impl fmt::Display for GrpcTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.canonical_display())
+    }
+}
+
+/// Optional local protobuf schema configuration for a unary gRPC request.
+///
+/// When non-empty (`proto_files` or `protoset_files`), Nuntio resolves service, method, and
+/// message descriptors exclusively from these local files instead of invoking server reflection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct GrpcSchemaConfig {
+    /// Local `.proto` source files compiled in pure Rust via `protox`.
+    pub proto_files: Vec<PathBuf>,
+    /// Import search directories used when compiling `.proto` source files.
+    pub import_paths: Vec<PathBuf>,
+    /// Precompiled binary protobuf `FileDescriptorSet` (protoset) files.
+    pub protoset_files: Vec<PathBuf>,
+}
+
+impl GrpcSchemaConfig {
+    pub fn is_empty(&self) -> bool {
+        self.proto_files.is_empty() && self.protoset_files.is_empty()
+    }
+
+    pub fn has_local_schema(&self) -> bool {
+        !self.is_empty()
+    }
+
+    /// Append schema paths from another source (e.g. CLI flags), deduplicating while preserving order.
+    pub fn extend_dedup(&mut self, other: &GrpcSchemaConfig) {
+        for p in &other.proto_files {
+            if !self.proto_files.contains(p) {
+                self.proto_files.push(p.clone());
+            }
+        }
+        for p in &other.import_paths {
+            if !self.import_paths.contains(p) {
+                self.import_paths.push(p.clone());
+            }
+        }
+        for p in &other.protoset_files {
+            if !self.protoset_files.contains(p) {
+                self.protoset_files.push(p.clone());
+            }
+        }
     }
 }
 

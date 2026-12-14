@@ -18,7 +18,7 @@ use crate::document::{BodyLine, ParsedDocument, RequestBlock};
 use crate::env::ResolvedEnv;
 use crate::error::NuntioError;
 use crate::grpc::{parse_grpc_target, validate_metadata_entry};
-use crate::protocol::{GrpcTarget, Protocol};
+use crate::protocol::{GrpcSchemaConfig, GrpcTarget, Protocol};
 use crate::redact::{
     SecretScrubber, is_sensitive_name, is_sensitive_path, looks_like_credential,
     redact_header_value, redact_metadata_value, redact_target, redact_url,
@@ -48,7 +48,10 @@ pub enum ResolvedTarget {
         curl_flags: Vec<CurlFlag>,
         cookie_jar: Option<PathBuf>,
     },
-    Grpc(GrpcTarget),
+    Grpc {
+        target: GrpcTarget,
+        schema: GrpcSchemaConfig,
+    },
     /// Non-executable preview-only gRPC target (contains preview placeholders).
     GrpcPreview(String),
 }
@@ -57,7 +60,7 @@ impl ResolvedTarget {
     pub fn protocol(&self) -> Protocol {
         match self {
             Self::Http { .. } => Protocol::Http,
-            Self::Grpc(_) | Self::GrpcPreview(_) => Protocol::Grpc,
+            Self::Grpc { .. } | Self::GrpcPreview(_) => Protocol::Grpc,
         }
     }
 }
@@ -79,7 +82,13 @@ impl fmt::Debug for ResolvedTarget {
                 .field("curl_flags_count", &curl_flags.len())
                 .field("has_cookie_jar", &cookie_jar.is_some())
                 .finish(),
-            Self::Grpc(target) => f.debug_tuple("Grpc").field(target).finish(),
+            Self::Grpc { target, schema } => f
+                .debug_struct("Grpc")
+                .field("target", target)
+                .field("proto_files", &schema.proto_files.len())
+                .field("import_paths", &schema.import_paths.len())
+                .field("protoset_files", &schema.protoset_files.len())
+                .finish(),
             Self::GrpcPreview(raw) => f
                 .debug_tuple("GrpcPreview")
                 .field(&redact_target(raw, None))
@@ -154,9 +163,19 @@ impl ResolvedRequest {
         metadata: Vec<ResolvedHeader>,
         body: Vec<u8>,
     ) -> Self {
+        Self::grpc_with_schema(name, target, GrpcSchemaConfig::default(), metadata, body)
+    }
+
+    pub fn grpc_with_schema(
+        name: Option<String>,
+        target: GrpcTarget,
+        schema: GrpcSchemaConfig,
+        metadata: Vec<ResolvedHeader>,
+        body: Vec<u8>,
+    ) -> Self {
         Self {
             name,
-            target: ResolvedTarget::Grpc(target),
+            target: ResolvedTarget::Grpc { target, schema },
             headers: metadata,
             body,
             secret_values: Vec::new(),
@@ -170,14 +189,14 @@ impl ResolvedRequest {
     pub fn method_label(&self) -> &str {
         match &self.target {
             ResolvedTarget::Http { method, .. } => method.as_str(),
-            ResolvedTarget::Grpc(_) | ResolvedTarget::GrpcPreview(_) => "GRPC",
+            ResolvedTarget::Grpc { .. } | ResolvedTarget::GrpcPreview(_) => "GRPC",
         }
     }
 
     pub fn target_display(&self) -> String {
         match &self.target {
             ResolvedTarget::Http { url, .. } => url.clone(),
-            ResolvedTarget::Grpc(target) => target.canonical_display(),
+            ResolvedTarget::Grpc { target, .. } => target.canonical_display(),
             ResolvedTarget::GrpcPreview(raw) => raw.clone(),
         }
     }
@@ -186,7 +205,7 @@ impl ResolvedRequest {
         let scrubber = self.secret_scrubber();
         match &self.target {
             ResolvedTarget::Http { url, .. } => redact_target(url, Some(&scrubber)),
-            ResolvedTarget::Grpc(target) => target.canonical_display(),
+            ResolvedTarget::Grpc { target, .. } => target.canonical_display(),
             ResolvedTarget::GrpcPreview(raw) => redact_target(raw, Some(&scrubber)),
         }
     }
@@ -238,8 +257,23 @@ impl ResolvedRequest {
 
     pub fn grpc_target(&self) -> Option<&GrpcTarget> {
         match &self.target {
-            ResolvedTarget::Grpc(target) => Some(target),
+            ResolvedTarget::Grpc { target, .. } => Some(target),
             _ => None,
+        }
+    }
+
+    pub fn grpc_schema(&self) -> Option<&GrpcSchemaConfig> {
+        match &self.target {
+            ResolvedTarget::Grpc { schema, .. } => Some(schema),
+            _ => None,
+        }
+    }
+
+    /// Merge CLI or external gRPC schema overrides into a resolved gRPC request.
+    /// No-op for non-gRPC requests.
+    pub fn merge_grpc_schema(&mut self, overrides: &GrpcSchemaConfig) {
+        if let ResolvedTarget::Grpc { schema, .. } = &mut self.target {
+            schema.extend_dedup(overrides);
         }
     }
 
@@ -424,6 +458,7 @@ fn check_unsupported_metadata(
     source_path: &Path,
     mode: TransportMode,
     protocol: Protocol,
+    is_shared: bool,
 ) -> Result<(), NuntioError> {
     for (key, entries) in &block.metadata {
         let Some(first) = entries.first() else {
@@ -437,6 +472,15 @@ fn check_unsupported_metadata(
                 field: feature,
                 detail: "request name cannot be empty".to_string(),
             });
+        }
+
+        // Allow `### Shared` to declare gRPC schema directives in mixed HTTP+gRPC files without
+        // breaking HTTP blocks (while still rejecting them when declared directly on HTTP blocks).
+        if is_shared
+            && protocol == Protocol::Http
+            && matches!(key.as_str(), "proto" | "proto-import" | "protoset")
+        {
+            continue;
         }
 
         let is_protocol_allowed = match protocol {
@@ -454,7 +498,15 @@ fn check_unsupported_metadata(
             ),
             Protocol::Grpc => matches!(
                 key.as_str(),
-                "assert" | "prompt" | "secret" | "env-json-key" | "env-header-key" | "jq"
+                "assert"
+                    | "prompt"
+                    | "secret"
+                    | "env-json-key"
+                    | "env-header-key"
+                    | "jq"
+                    | "proto"
+                    | "proto-import"
+                    | "protoset"
             ),
         };
 
@@ -486,6 +538,20 @@ fn check_unsupported_metadata(
                         line: Some(entry.line),
                         field: feature.clone(),
                         detail: "# @jq requires a filter expression".to_string(),
+                    });
+                } else if matches!(key.as_str(), "proto" | "proto-import" | "protoset")
+                    && entry.value.trim().is_empty()
+                {
+                    let expected = match key.as_str() {
+                        "proto" => "a path to a .proto file",
+                        "proto-import" => "an import directory path",
+                        _ => "a path to a binary protoset file",
+                    };
+                    return Err(NuntioError::Resolution {
+                        path: source_path.to_path_buf(),
+                        line: Some(entry.line),
+                        field: feature.clone(),
+                        detail: format!("{feature} requires {expected}"),
                     });
                 }
             }
@@ -537,6 +603,9 @@ fn check_unsupported_metadata(
             }
         } else {
             match key.as_str() {
+                "proto" | "proto-import" | "protoset" => {
+                    format!("{feature} is gRPC-only and not supported for HTTP requests")
+                }
                 "cookie-jar" => {
                     "cookie jar persistence (# @cookie-jar) is not supported by the native transport (use --transport curl)"
                         .to_string()
@@ -944,9 +1013,9 @@ pub fn resolve_request_plan(
 
     // 1. Pre-flight check for unsupported metadata on shared block and selected block
     if let Some(shared) = shared_block {
-        check_unsupported_metadata(shared, source_path, mode, protocol)?;
+        check_unsupported_metadata(shared, source_path, mode, protocol, true)?;
     }
-    check_unsupported_metadata(block, source_path, mode, protocol)?;
+    check_unsupported_metadata(block, source_path, mode, protocol, false)?;
 
     let (http_version, method_upper) = match protocol {
         Protocol::Http => {
@@ -1178,7 +1247,10 @@ pub fn resolve_request_plan(
             }
             if ctx.preview_mode {
                 resolved_grpc_target = Some(match parse_grpc_target(&resolved_raw_target) {
-                    Ok(t) => ResolvedTarget::Grpc(t),
+                    Ok(t) => ResolvedTarget::Grpc {
+                        target: t,
+                        schema: GrpcSchemaConfig::default(),
+                    },
                     Err(_) => ResolvedTarget::GrpcPreview(resolved_raw_target),
                 });
             } else {
@@ -1190,7 +1262,10 @@ pub fn resolve_request_plan(
                         detail: scrubber.scrub(&e.message),
                     }
                 })?;
-                resolved_grpc_target = Some(ResolvedTarget::Grpc(target));
+                resolved_grpc_target = Some(ResolvedTarget::Grpc {
+                    target,
+                    schema: GrpcSchemaConfig::default(),
+                });
             }
         }
     }
@@ -1712,6 +1787,46 @@ pub fn resolve_request_plan(
         }
     }
 
+    // 9b. Collect gRPC-only local schema directives (`# @proto`, `# @proto-import`, `# @protoset`)
+    let mut grpc_schema = GrpcSchemaConfig::default();
+    if protocol == Protocol::Grpc {
+        for src in &assert_sources {
+            for (meta_key, dest) in [
+                ("proto", &mut grpc_schema.proto_files),
+                ("proto-import", &mut grpc_schema.import_paths),
+                ("protoset", &mut grpc_schema.protoset_files),
+            ] {
+                if let Some(entries) = src.metadata.get(meta_key) {
+                    for entry in entries {
+                        let interp_val = interp(&entry.value).map_err(|issue| {
+                            var_issue_to_error(
+                                issue,
+                                source_path,
+                                Some(entry.line),
+                                &format!("# @{meta_key}"),
+                            )
+                        })?;
+                        let trimmed = interp_val.trim();
+                        if trimmed.is_empty() {
+                            return Err(NuntioError::Resolution {
+                                path: source_path.to_path_buf(),
+                                line: Some(entry.line),
+                                field: format!("# @{meta_key}"),
+                                detail: format!(
+                                    "# @{meta_key} resolved to an empty path after interpolation"
+                                ),
+                            });
+                        }
+                        let resolved_path = resolve_rel_path(base_dir, trimmed);
+                        if !dest.contains(&resolved_path) {
+                            dest.push(resolved_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for s in chained_secrets.into_inner() {
         let trimmed = s.trim();
         if trimmed.len() >= 3 && !tracked_secrets.iter().any(|x| x == trimmed) {
@@ -1730,13 +1845,22 @@ pub fn resolve_request_plan(
             curl_flags,
             cookie_jar,
         ),
-        Protocol::Grpc => ResolvedRequest {
-            name: block.name.clone(),
-            target: resolved_grpc_target.expect("gRPC target resolved"),
-            headers: final_headers,
-            body: body_bytes,
-            secret_values: Vec::new(),
-        },
+        Protocol::Grpc => {
+            let target = match resolved_grpc_target.expect("gRPC target resolved") {
+                ResolvedTarget::Grpc { target, .. } => ResolvedTarget::Grpc {
+                    target,
+                    schema: grpc_schema,
+                },
+                other => other,
+            };
+            ResolvedRequest {
+                name: block.name.clone(),
+                target,
+                headers: final_headers,
+                body: body_bytes,
+                secret_values: Vec::new(),
+            }
+        }
     };
     request.secret_values = tracked_secrets;
 
@@ -1992,5 +2116,83 @@ X-Trace-Bin: aGVsbG8
         let err = resolve_request(&http_grpc_scheme, &http_grpc_scheme.blocks[0], &env, &path)
             .unwrap_err();
         assert!(err.to_string().contains("unsupported URL scheme"));
+
+        // Direct # @proto / # @proto-import / # @protoset on an HTTP block must fail clearly
+        for dir in [
+            "# @proto ./a.proto",
+            "# @proto-import ./p",
+            "# @protoset ./a.pb",
+        ] {
+            let doc =
+                crate::document::parse_document(&format!("{dir}\nGET https://example.com/ok\n"));
+            let err = resolve_request(&doc, &doc.blocks[0], &env, &path).unwrap_err();
+            assert_eq!(err.exit_code(), crate::error::exit_code::INVALID_INPUT);
+            assert!(err.to_string().contains("gRPC-only"));
+        }
+
+        // Empty # @proto / # @proto-import / # @protoset on GRPC must fail with source line
+        for dir in ["# @proto", "# @proto-import", "# @protoset"] {
+            let doc = crate::document::parse_document(&format!(
+                "### Bad\n{dir}\nGRPC localhost:50051/pkg.Svc/Call\n"
+            ));
+            let err = resolve_request(&doc, &doc.blocks[0], &env, &path).unwrap_err();
+            assert_eq!(err.exit_code(), crate::error::exit_code::INVALID_INPUT);
+            assert!(err.to_string().contains(":2:"));
+        }
+    }
+
+    #[test]
+    fn resolves_local_proto_and_protoset_directives_with_shared_inheritance_and_mixed_http() {
+        let env = ResolvedEnv::default();
+        let path = PathBuf::from("/workspace/requests/api.http");
+        let doc = crate::document::parse_document(
+            "\
+@proto_dir = ../protos
+
+### Shared
+# @proto {{proto_dir}}/common.proto
+# @proto-import {{proto_dir}}
+
+### Login HTTP
+# @name login
+POST https://example.com/login
+
+{}
+
+### SayHello gRPC
+# @name hello
+# @proto ./local/echo.proto
+# @protoset ./local/extra.pb
+GRPC localhost:50051/pkg.Svc/SayHello
+
+{}
+",
+        );
+
+        // HTTP block in mixed document ignores shared # @proto / # @proto-import cleanly
+        let http_req = resolve_request(&doc, &doc.blocks[1], &env, &path).unwrap();
+        assert_eq!(http_req.protocol(), Protocol::Http);
+        assert!(http_req.grpc_schema().is_none());
+
+        // GRPC block inherits shared + block schema paths resolved relative to the .http directory
+        let grpc_req = resolve_request(&doc, &doc.blocks[2], &env, &path).unwrap();
+        assert_eq!(grpc_req.protocol(), Protocol::Grpc);
+        let schema = grpc_req.grpc_schema().unwrap();
+        assert!(schema.has_local_schema());
+        assert_eq!(
+            schema.proto_files,
+            vec![
+                PathBuf::from("/workspace/requests/../protos/common.proto"),
+                PathBuf::from("/workspace/requests/./local/echo.proto"),
+            ]
+        );
+        assert_eq!(
+            schema.import_paths,
+            vec![PathBuf::from("/workspace/requests/../protos")]
+        );
+        assert_eq!(
+            schema.protoset_files,
+            vec![PathBuf::from("/workspace/requests/./local/extra.pb")]
+        );
     }
 }

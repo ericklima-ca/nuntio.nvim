@@ -84,8 +84,7 @@ fn reflection_context_metadata<'a>(
         .collect()
 }
 
-pub const REFLECTION_REQUIRED_MESSAGE: &str =
-    "gRPC server reflection is required in this version of Nuntio.";
+pub const REFLECTION_REQUIRED_MESSAGE: &str = "gRPC server reflection is unavailable; enable reflection on the server or configure a local schema with # @proto or # @protoset.";
 pub const STREAMING_UNSUPPORTED_MESSAGE: &str = "Streaming gRPC methods are not supported yet.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

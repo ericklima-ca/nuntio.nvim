@@ -5,6 +5,8 @@ pub mod codec;
 pub mod metadata;
 #[cfg(feature = "grpc")]
 pub mod reflection;
+#[cfg(feature = "grpc")]
+pub mod schema;
 pub mod status;
 pub mod target;
 
