@@ -45,7 +45,7 @@ impl GrpcTransport {
         _request: &crate::resolver::ResolvedRequest,
         _options: crate::executor::ExecuteOptions,
         _cancel_rx: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<crate::executor::UnaryResponseStream, crate::transport::TransportError> {
+    ) -> Result<crate::executor::ResponseStream, crate::transport::TransportError> {
         Err(crate::transport::TransportError::new(
             crate::transport::TransportErrorKind::FeatureUnavailable,
             GRPC_FEATURE_DISABLED_MESSAGE,
@@ -79,8 +79,7 @@ mod disabled_tests {
         let err = exec
             .execute(&req, ExecuteOptions::default(), rx)
             .await
-            .err()
-            .expect("expected feature unavailable error");
+            .expect_err("expected feature unavailable error");
         assert_eq!(err.kind, TransportErrorKind::FeatureUnavailable);
         assert_eq!(
             crate::error::NuntioError::from(err).exit_code(),

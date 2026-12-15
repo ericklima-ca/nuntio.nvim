@@ -263,6 +263,9 @@ end
 ---@return string
 function M.get_response_status_hl(resp)
   if Grpc.is_grpc(resp) then
+    if resp.stream and resp.stream.state == "open" then
+      return "NuntioStatus1xx"
+    end
     local code = resp.grpc_status ~= nil and resp.grpc_status or resp.status
     if tonumber(code) == 0 then
       return "NuntioStatus2xx"

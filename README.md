@@ -22,7 +22,7 @@
 ## Three Complementary Interfaces
 
 - **Nuntio TUI (`nuntio tui`)** *(Beta — in development)*: Standalone Ratatui terminal application with registered projects, gitignore-aware workspace discovery, environment provenance inspection, temporary request overrides, in-TUI syntax-highlighted body editor, file picker, live `jq` filtering with key completion, JSON tree & table views, response diffs, live SSE event viewer, cookie jar inspector, embedded load benchmarking, OpenAPI explorer, and SQLite execution history.
-- **Nuntio CLI (`nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history` / `capabilities`)** *(Beta — in development)*: Fast, reproducible terminal execution for scripting and CI with native Reqwest/Tokio HTTP/1.1 & HTTP/2, first-class unary gRPC via Tonic + server reflection or local `.proto`/protoset schemas, live SSE JSONL streaming, and `--transport curl` compatibility.
+- **Nuntio CLI (`nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history` / `capabilities`)** *(Beta — in development)*: Fast, reproducible terminal execution for scripting and CI with native Reqwest/Tokio HTTP/1.1 & HTTP/2, first-class unary and server-streaming gRPC via Tonic + server reflection or local `.proto`/protoset schemas, live SSE JSONL streaming, and `--transport curl` compatibility.
 - **Neovim Plugin (`nuntio.nvim`)**: Pure Lua editor-native experience powered by `curl` (default) or optional `transport = "native"`, with in-process LSP, `# @assert`, request chaining, OpenAPI integration, and `:Nuntio load`.
 
 ---
@@ -51,7 +51,7 @@
 - **Multi-Scope Fuzzy Request Picker (`:Nuntio find`)**: Search requests across the current buffer or workspace (`**/*.http`) via Telescope, Snacks.picker, FZF-Lua, `vim.ui.select`, or the built-in dual-pane floating picker.
 - **Request Chaining & Multi-Tier Environments**: Automatic prerequisite resolution (`{{auth.response.body.$.token}}`, `# @env-json-key`) and directory-hierarchy merging of `http-client.env.json`, `http-client.private.env.json`, `.env*`, and OS variables.
 - **cURL Interoperability**: Bidirectional `:Nuntio curl` and `:Nuntio from_curl`.
-- **Unary gRPC Support (Beta)**: First-class `GRPC` requests inside `.http` / `.rest` files using HTTP/2 (plaintext and TLS), dynamic protobuf canonical JSON mapping via server reflection (`v1` with `v1alpha` fallback) or local `# @proto` / `# @proto-import` / `# @protoset` schemas (compiled in pure Rust via `protox`), metadata and `-bin` binary metadata, separate initial metadata and trailers, gRPC status assertions, cross-protocol HTTP↔gRPC chaining, CLI output/history integration, and Neovim `transport = "native"` execution — without `grpcurl` or `protoc`.
+- **Unary & Server-Streaming gRPC Support (Beta)**: First-class `GRPC` requests inside `.http` / `.rest` files using HTTP/2 (plaintext and TLS), live incremental server-streaming (NDJSON output, live Neovim response updates, mid-stream cancellation), dynamic protobuf canonical JSON mapping via server reflection (`v1` with `v1alpha` fallback) or local `# @proto` / `# @proto-import` / `# @protoset` schemas (compiled in pure Rust via `protox`), metadata and `-bin` binary metadata, separate initial metadata and trailers, gRPC status and JSONPath assertions, cross-protocol HTTP↔gRPC chaining, CLI output/history integration, and Neovim `transport = "native"` execution — without `grpcurl` or `protoc`.
 - **Standalone TUI, CLI & Native Transport (`cli/`)** *(Beta — in development)*: Cross-platform Rust binary (Linux, macOS, Windows; build from source for now) offering `nuntio tui` (interactive API client), `nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history` / `capabilities`, embedded SQLite history with privacy-first defaults, and `nuntio transport --stdio` for Neovim's optional `transport = "native"` backend.
 
 ---
@@ -782,13 +782,13 @@ nuntio run examples/demo.http 19 --transport curl --output json
 | `--proto-import <dir>` | — | Import search directory for local `.proto` files (repeatable). |
 | `--protoset <file>` | — | Precompiled binary protobuf `FileDescriptorSet` (protoset) file for gRPC requests (repeatable; disables server reflection). |
 
-**Exit codes**: `0` completed (including HTTP 4xx/5xx and completed non-OK gRPC statuses unless `--fail-on-http-error`), `2` invalid arguments / unreadable inputs / config error / selection error / unresolved variable / dependency cycle or ambiguity / unsupported feature (including streaming gRPC, `--transport curl` on gRPC, or gRPC built out) / non-TTY `tui` (zero outbound requests), `3` transport/TLS/reflection/timeout/incomplete transfer/protocol anomaly, `4` HTTP 4xx/5xx or non-OK gRPC with `--fail-on-http-error` (or failed chained prerequisite), `5` output write error, `6` `# @assert` failure (response output is still written first), `130` cancelled (`Ctrl-C` / `SIGTERM`).
+**Exit codes**: `0` completed (including HTTP 4xx/5xx and completed non-OK gRPC statuses unless `--fail-on-http-error`), `2` invalid arguments / unreadable inputs / config error / selection error / unresolved variable / dependency cycle or ambiguity / unsupported feature (including client/bidirectional-streaming gRPC, `--transport curl` on gRPC, or gRPC built out) / non-TTY `tui` (zero outbound requests), `3` transport/TLS/reflection/timeout/incomplete transfer/protocol anomaly, `4` HTTP 4xx/5xx or non-OK gRPC with `--fail-on-http-error` (or failed chained prerequisite), `5` output write error, `6` `# @assert` failure (response output is still written first), `130` cancelled (`Ctrl-C` / `SIGTERM`).
 
 ---
 
-## Unary gRPC Support (Beta)
+## Unary & Server-Streaming gRPC Support (Beta)
 
-Nuntio supports **unary gRPC requests** directly inside `.http` and `.rest` files alongside HTTP requests, sharing the same environment layering, `# @prompt`/`# @secret`, `< ./file.json` body includes, `# @assert` engine, cross-protocol chaining, and SQLite history — with zero `grpcurl` or system `protoc` dependencies.
+Nuntio supports **unary and server-streaming gRPC requests** directly inside `.http` and `.rest` files alongside HTTP requests, sharing the same environment layering, `# @prompt`/`# @secret`, `< ./file.json` body includes, `# @assert` engine, cross-protocol chaining, and SQLite history — with zero `grpcurl` or system `protoc` dependencies.
 
 ### Syntax Cheatsheet
 
@@ -866,7 +866,11 @@ GRPC {{grpc_host}}/nuntio.test.v1.EchoService/SayHello
 
 - **Status assertions**: canonical names on `==`/`!=` (`status == OK`, `status != NOT_FOUND`) and numeric codes `0..=16` on equality and ordering (`status == 5`, `status >= 5`). Ordering comparisons against symbolic names (e.g. `status >= OK`) are rejected.
 - **Metadata assertions**: `header <key>` searches initial metadata followed by trailers (trailers take precedence, case-insensitive last-value-wins, canonical base64 for `-bin`).
-- **Body assertions**: JSONPath evaluates against the canonical JSON response body. Non-OK responses have an empty body (`body $.field !exists` passes).
+- **Body assertions**: JSONPath evaluates against the canonical JSON response body. Unary non-OK responses have an empty body (`body $.field !exists` passes). Server-streaming RPCs emit one canonical JSON message per line (NDJSON); when 2+ messages are received, JSONPath assertions and chaining address them as a zero-indexed array (`body $[0].message == "Hello #1, Ada!"`, `{{stream.response.body.$[1].message}}`), and any messages delivered before a terminal non-OK trailer status are preserved alongside the terminal status and trailers.
+- **Server-streaming output formats**:
+  - `--output body`: streams newline-delimited canonical JSON (NDJSON) incrementally as each gRPC message arrives.
+  - `--output json`: schema v2 adds `"streaming": true` and a decoded `"messages": [...]` array while preserving raw NDJSON in `response.body`.
+  - `--output jsonl` / stdio v2: `headers` emits `"streaming": true`, each message flushes immediately as a `chunk` record, and `end` reports `"messages": N`, terminal `grpc_status`, `grpc_message`, and `trailers`. Unary gRPC v2 and HTTP v1 outputs remain unchanged.
 - **Cross-protocol chaining**: HTTP → gRPC, gRPC → HTTP, and gRPC → gRPC all work via `{{req.response.body.$.path}}`, `{{req.response.headers.key}}`, `{{req.response.status}}`, `# @env-json-key`, and `# @env-header-key`. Unasserted gRPC prerequisites require `OK (0)`; prerequisites with explicit `# @assert` directives follow their assertions.
 
 ### Running gRPC from CLI and Neovim
@@ -883,6 +887,9 @@ nuntio list examples/grpc.http
 nuntio run examples/grpc.http hello
 nuntio run examples/grpc.http echo_metadata --output json
 nuntio run examples/grpc.http expected_not_found --output jsonl
+nuntio run examples/grpc.http server_stream
+nuntio run examples/grpc.http server_stream --output json
+
 # 4. Introspect gRPC services/methods/messages (reflection or local .proto/protoset)
 nuntio grpc introspect localhost:50051 --json
 nuntio grpc introspect --proto ./cli/tests/fixtures/grpc/echo.proto --proto-import ./cli/tests/fixtures/grpc --json
@@ -914,9 +921,9 @@ Run `:checkhealth nuntio` to verify native binary availability, `capabilities --
 - **Completed responses vs. transport errors**: Server-returned non-OK statuses (`NOT_FOUND`, `PERMISSION_DENIED`, `UNAVAILABLE`, server `CANCELLED`, server `DEADLINE_EXCEEDED`) are completed responses (`exit 0`, or `exit 4` with `--fail-on-http-error`). Connection failures, TLS failures, reflection failures, protocol anomalies, and local deadline expiration are transport errors (`exit 3`); local `Ctrl-C`/`SIGTERM` cancellation exits `130`.
 - **Privacy**: Sensitive metadata (`authorization`, cookies, tokens, API keys, `# @secret` values, and `-bin` encoded/decoded secrets) is scrubbed from diagnostics, error reports, assertion failures, public structured metadata output, sanitized `grpc-message` strings, and persisted SQLite history. Explicitly requested raw `--output body` and private stdio execution responses carry raw application response data as documented so API inspection and in-memory chaining remain accurate.
 - **Current limitations (Beta)**:
-  - Unary RPCs only (server-streaming, client-streaming, and bidirectional-streaming methods are rejected with exit code `2`).
+  - Unary and server-streaming RPCs are supported (client-streaming and bidirectional-streaming methods are rejected with exit code `2`).
   - Not supported in `--transport curl`, Neovim `transport = "curl"`, `:Nuntio curl` / TUI `C` (copy as cURL), or `nuntio load` / `:Nuntio load` / TUI `L`.
-  - Mutual TLS / client certificates, gRPC-Web, custom compression settings, and schema/reflection-driven LSP completion are deferred.
+  - Mutual TLS / client certificates, gRPC-Web, and custom compression settings are deferred.
 
 ---
 
@@ -929,7 +936,7 @@ Unsupported directives remain discoverable and inspectable in the TUI with exact
 | `.http`/`.rest` parsing, `### Shared`, `.env*`, `http-client*.env.json`, dynamic `$vars` | Yes | Yes | Yes | Yes |
 | `# @assert` assertions (`status`, `header`, JSONPath `body`, `duration`, `### Shared`) | Yes | Yes | Yes (exit `6` in CLI, `Tests` tab in TUI) | Yes |
 | Request chaining (`{{req.response...}}`, `{{req.request...}}`) & `# @env-json-key` / `# @env-header-key` | Yes | Yes | Yes (auto-ordered in CLI; explicit confirm in TUI) | Yes |
-| Unary gRPC (`GRPC` via reflection or local `.proto`/protoset, metadata/trailers, canonical JSON) *(Beta)* | Rejected pre-send | Yes (stdio v2) | Yes (CLI `nuntio run` & TUI `nuntio tui`) | Rejected pre-send |
+| Unary & server-streaming gRPC (`GRPC` via reflection or local `.proto`/protoset, live NDJSON, metadata/trailers) *(Beta)* | Rejected pre-send | Yes (stdio v2) | Yes (CLI `nuntio run` & TUI `nuntio tui`) | Rejected pre-send |
 | Body file includes (`<` / `<@`), response exports (`>>` / `>>!`), simplified `multipart/form-data`, `# @prompt` / `# @secret`, `# @jq` | Yes | Yes | Yes | Yes |
 | Live SSE streaming & cancellation | Yes | Yes | Yes (incl. structured SSE viewer) | Yes |
 | `# @cookie-jar` / `# @no-cookie-jar` persistent Netscape cookie jar | Yes | Yes | Yes (incl. TUI Cookie Inspector `J`) | Yes |
@@ -948,6 +955,7 @@ Key design decisions for the standalone application are documented under [docs/a
 - [ADR 0005 — Execution Lifecycle and Concurrency](docs/adr/0005-execution-lifecycle-and-concurrency.md)
 - [ADR 0006 — Environment Scope, Provenance, and Protection](docs/adr/0006-environment-scope-and-protection.md)
 - [ADR 0007 — First-Class Unary gRPC Requests (Beta)](docs/adr/0007-grpc-unary-requests.md)
+- [ADR 0008 — First-Class Server-Streaming gRPC (Beta)](docs/adr/0008-grpc-server-streaming.md)
 
 ### Choosing `curl` vs `native` in Neovim
 

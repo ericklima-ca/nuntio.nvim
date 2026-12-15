@@ -708,6 +708,9 @@ impl ExecutionService {
                     .await;
             }
 
+            // Refresh `head` AFTER draining the stream so server-streaming gRPC terminal status
+            // and trailers are authoritative for assertions, chaining, and history persistence.
+            let head = stream.head().clone();
             let timing = stream.timing();
             let received_bytes = stream.body_bytes();
             let trailing_sse_event = sse_parser.as_mut().and_then(|p| p.finish(timing.total_ms));

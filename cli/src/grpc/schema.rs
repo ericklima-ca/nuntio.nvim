@@ -107,7 +107,7 @@ impl LocalSchemaCache {
         }
     }
 
-    /// Load (or reuse cached) local protobuf descriptors and resolve the requested unary method.
+    /// Load (or reuse cached) local protobuf descriptors and resolve the requested unary or server-streaming method.
     ///
     /// Runs filesystem I/O and pure-Rust `protox` compilation on a blocking worker while
     /// honoring the unified execution deadline and cancellation handle.
@@ -123,7 +123,7 @@ impl LocalSchemaCache {
         let pool = self
             .load_pool(schema, deadline, timeout_total, cancel_rx, scrubber)
             .await?;
-        extract_local_unary_method(&pool, target)
+        extract_local_method(&pool, target)
     }
 
     fn load_or_compile_pool(
@@ -472,7 +472,7 @@ fn fill_builtin_wkt_dependencies(
     Ok(())
 }
 
-fn extract_local_unary_method(
+fn extract_local_method(
     pool: &DescriptorPool,
     target: &GrpcTarget,
 ) -> Result<ResolvedMethod, TransportError> {
@@ -499,7 +499,7 @@ fn extract_local_unary_method(
             )
         })?;
 
-    if method.is_client_streaming() || method.is_server_streaming() {
+    if method.is_client_streaming() {
         return Err(TransportError::new(
             TransportErrorKind::UnsupportedFeature,
             STREAMING_UNSUPPORTED_MESSAGE,
@@ -596,6 +596,7 @@ message HelloResp {
 service Greeter {
   rpc SayHello (HelloReq) returns (HelloResp);
   rpc StreamReplies (HelloReq) returns (stream HelloResp);
+  rpc Upload (stream HelloReq) returns (HelloResp);
 }
 "#,
         )
@@ -610,26 +611,30 @@ service Greeter {
         let scrubber = SecretScrubber::new();
         let pool = cache.load_or_compile_pool(&schema, &scrubber).unwrap();
         let resolved =
-            extract_local_unary_method(&pool, &sample_target("acme.v1.Greeter", "SayHello"))
-                .unwrap();
+            extract_local_method(&pool, &sample_target("acme.v1.Greeter", "SayHello")).unwrap();
         assert_eq!(resolved.method.name(), "SayHello");
         assert_eq!(resolved.method.input().full_name(), "acme.v1.HelloReq");
 
-        // Streaming method rejected cleanly
+        // Server-streaming method is supported
+        let stream_resolved =
+            extract_local_method(&pool, &sample_target("acme.v1.Greeter", "StreamReplies"))
+                .unwrap();
+        assert_eq!(stream_resolved.method.name(), "StreamReplies");
+        assert!(stream_resolved.method.is_server_streaming());
+        assert!(!stream_resolved.method.is_client_streaming());
+
+        // Client-streaming method rejected cleanly
         let stream_err =
-            extract_local_unary_method(&pool, &sample_target("acme.v1.Greeter", "StreamReplies"))
-                .unwrap_err();
+            extract_local_method(&pool, &sample_target("acme.v1.Greeter", "Upload")).unwrap_err();
         assert_eq!(stream_err.kind, TransportErrorKind::UnsupportedFeature);
         assert_eq!(stream_err.message, STREAMING_UNSUPPORTED_MESSAGE);
 
         // Missing service / method rejected as InvalidInput
         let missing_svc =
-            extract_local_unary_method(&pool, &sample_target("acme.v1.Unknown", "SayHello"))
-                .unwrap_err();
+            extract_local_method(&pool, &sample_target("acme.v1.Unknown", "SayHello")).unwrap_err();
         assert_eq!(missing_svc.kind, TransportErrorKind::InvalidInput);
         let missing_method =
-            extract_local_unary_method(&pool, &sample_target("acme.v1.Greeter", "Nope"))
-                .unwrap_err();
+            extract_local_method(&pool, &sample_target("acme.v1.Greeter", "Nope")).unwrap_err();
         assert_eq!(missing_method.kind, TransportErrorKind::InvalidInput);
     }
 
@@ -672,7 +677,7 @@ service Pinger {
         };
         let pool = cache.load_or_compile_pool(&schema, &scrubber).unwrap();
         let resolved =
-            extract_local_unary_method(&pool, &sample_target("test.pset.Pinger", "Ping")).unwrap();
+            extract_local_method(&pool, &sample_target("test.pset.Pinger", "Ping")).unwrap();
         assert_eq!(resolved.method.input().full_name(), "test.pset.PingReq");
 
         // Empty protoset rejected

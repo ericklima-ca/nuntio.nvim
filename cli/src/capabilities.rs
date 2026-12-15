@@ -19,6 +19,7 @@ pub struct FeatureCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GrpcCapabilities {
     pub unary: bool,
+    pub server_streaming: bool,
     pub reflection: bool,
     pub proto_files: bool,
     pub protoset: bool,
@@ -46,6 +47,7 @@ pub fn current_capabilities() -> Capabilities {
         features: FeatureCapabilities {
             grpc: GrpcCapabilities {
                 unary: GRPC_FEATURE_ENABLED,
+                server_streaming: GRPC_FEATURE_ENABLED,
                 reflection: GRPC_FEATURE_ENABLED,
                 proto_files: GRPC_FEATURE_ENABLED,
                 protoset: GRPC_FEATURE_ENABLED,
@@ -71,6 +73,7 @@ mod tests {
             assert_eq!(caps.protocols, vec!["http", "grpc"]);
             assert_eq!(caps.stdio_versions, vec![1, 2]);
             assert!(caps.features.grpc.unary);
+            assert!(caps.features.grpc.server_streaming);
             assert!(caps.features.grpc.reflection);
             assert!(caps.features.grpc.proto_files);
             assert!(caps.features.grpc.protoset);
@@ -79,6 +82,7 @@ mod tests {
             assert_eq!(caps.protocols, vec!["http"]);
             assert_eq!(caps.stdio_versions, vec![1]);
             assert!(!caps.features.grpc.unary);
+            assert!(!caps.features.grpc.server_streaming);
             assert!(!caps.features.grpc.reflection);
             assert!(!caps.features.grpc.proto_files);
             assert!(!caps.features.grpc.protoset);

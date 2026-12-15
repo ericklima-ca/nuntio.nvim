@@ -1584,9 +1584,9 @@ describe("gRPC Neovim native end-to-end integration", function()
         "",
         '{"code":5,"message":"record 99 missing"}',
         "",
-        "### 4. Streaming rejected",
+        "### 4. Client-streaming rejected",
         "# @name stream_rpc",
-        "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/ServerStream",
+        "GRPC {{grpc_host}}/nuntio.test.v1.EchoService/ClientStream",
         "",
         "{}",
         "",
@@ -1642,7 +1642,7 @@ describe("gRPC Neovim native end-to-end integration", function()
       assert_nil(resp3)
       local combined_notif = table.concat(notifications, "\n")
       assert_true(
-        combined_notif:find("Streaming gRPC methods are not supported yet.", 1, true) ~= nil,
+        combined_notif:find("Client-streaming and bidirectional-streaming gRPC methods are not supported yet.", 1, true) ~= nil,
         combined_notif
       )
 
@@ -1661,6 +1661,7 @@ describe("gRPC Neovim native end-to-end integration", function()
       local caps = Native.probe_capabilities(native_bin)
       assert_true(caps.supported)
       assert_eq(caps.data.features.grpc.unary, true)
+      assert_eq(caps.data.features.grpc.server_streaming, true)
       assert_eq(caps.data.features.grpc.reflection, true)
       assert_eq(caps.data.features.grpc.proto_files, true)
       assert_eq(caps.data.features.grpc.protoset, true)

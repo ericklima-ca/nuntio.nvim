@@ -713,9 +713,7 @@ pub fn run_assertions_with_scrubber(
     target: &AssertionTarget<'_>,
     scrubber: Option<&SecretScrubber>,
 ) -> AssertionSummary {
-    let parsed_json: Option<Value> = std::str::from_utf8(target.body)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok());
+    let parsed_json: Option<Value> = crate::jsonpath::parse_json_or_ndjson(target.body);
 
     let mut summary = AssertionSummary::default();
     for raw in exprs {

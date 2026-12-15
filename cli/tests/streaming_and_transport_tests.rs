@@ -384,8 +384,7 @@ async fn sse_deadline_stays_open_by_default_but_honors_explicit_timeout_and_fini
             rx,
         )
         .await
-        .err()
-        .expect("expected pre-establishment timeout");
+        .expect_err("expected pre-establishment timeout");
     assert_eq!(err.kind, TransportErrorKind::Timeout);
 
     // 3. Explicit `--timeout` bounds the ENTIRE SSE transfer (including after headers).
@@ -925,8 +924,7 @@ async fn curl_transport_compatibility_reserved_flags_and_missing_executable() {
     let err = missing_exec
         .execute(&req, ExecuteOptions::default(), rx)
         .await
-        .err()
-        .expect("expected missing executable setup error");
+        .expect_err("expected missing executable setup error");
     assert_eq!(err.kind, TransportErrorKind::Setup);
     assert_eq!(
         nuntio::error::NuntioError::from(err).exit_code(),

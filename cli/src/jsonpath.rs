@@ -1,5 +1,32 @@
 use serde_json::Value;
 
+/// Parse a UTF-8 body as either a single JSON value or (for server-streaming NDJSON responses)
+/// a sequence of newline-delimited JSON values represented as a `Value::Array`.
+pub fn parse_json_or_ndjson(bytes: &[u8]) -> Option<Value> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(single) = serde_json::from_str::<Value>(trimmed) {
+        return Some(single);
+    }
+    let mut items = Vec::new();
+    for line in trimmed.lines() {
+        let lt = line.trim();
+        if lt.is_empty() {
+            continue;
+        }
+        let val = serde_json::from_str::<Value>(lt).ok()?;
+        items.push(val);
+    }
+    if items.len() >= 2 {
+        Some(Value::Array(items))
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathToken {
     Key(String),

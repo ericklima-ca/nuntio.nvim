@@ -136,8 +136,12 @@ function M.status_icon(status_or_resp)
   local cls
   if type(status_or_resp) == "table" then
     if Grpc.is_grpc(status_or_resp) then
-      local code = status_or_resp.grpc_status ~= nil and status_or_resp.grpc_status or status_or_resp.status
-      cls = tonumber(code) == 0 and "2xx" or "error"
+      if status_or_resp.stream and status_or_resp.stream.state == "open" then
+        cls = "1xx"
+      else
+        local code = status_or_resp.grpc_status ~= nil and status_or_resp.grpc_status or status_or_resp.status
+        cls = tonumber(code) == 0 and "2xx" or "error"
+      end
     else
       cls = M.status_class(status_or_resp.status)
     end
@@ -311,6 +315,12 @@ local STATUS_PHRASES = {
 ---@return string
 function M.format_status(resp, compact)
   if Grpc.is_grpc(resp) then
+    if resp.stream and resp.stream.state == "open" then
+      return "gRPC STREAMING"
+    end
+    if resp.stream and resp.stream.state ~= "closed" and resp.grpc_status == nil then
+      return resp.stream.state == "cancelled" and "gRPC CANCELLED" or "gRPC INTERRUPTED"
+    end
     local code = resp.grpc_status ~= nil and resp.grpc_status or resp.status
     local name = (type(resp.grpc_status_name) == "string" and resp.grpc_status_name ~= "" and resp.grpc_status_name)
       or (code ~= nil and Grpc.code_name(code))

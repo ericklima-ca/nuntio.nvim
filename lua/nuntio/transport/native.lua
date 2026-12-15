@@ -8,15 +8,15 @@ local M = {}
 
 --- JSONL stdio transport protocol versions:
 --- - Version 1 (HTTP): frozen backward-compatible request/response contract.
---- - Version 2 (Unary gRPC):
+--- - Version 2 (Unary and server-streaming gRPC):
 ---     Request:  { version=2, protocol="grpc", target={authority,security,service,method},
 ---                 metadata=[{name,value,encoding?}], body={encoding="base64",data}, timeout_ms }
 ---     Response:
----       1. headers: { version=2, protocol="grpc", type="headers", http_status?, http_version?,
+---       1. headers: { version=2, protocol="grpc", type="headers", streaming?, http_status?, http_version?,
 ---                     initial_metadata=[{name,value,encoding?}] }
 ---       2. chunk:   { version=2, protocol="grpc", type="chunk", encoding="base64", data }
 ---       3. end:     { version=2, protocol="grpc", type="end", state="closed"|"cancelled"|"error",
----                     grpc_status?, grpc_status_name?, grpc_message?, trailers?, code?, message?,
+---                     grpc_status?, grpc_status_name?, grpc_message?, trailers?, messages?, code?, message?,
 ---                     body_bytes, timing? }
 M.PROTOCOL_VERSION = 1
 M.GRPC_PROTOCOL_VERSION = 2
@@ -420,6 +420,7 @@ local function build_grpc_head_from_record(record)
   local initial_metadata = decode_v2_metadata(record.initial_metadata)
   return {
     protocol = "grpc",
+    is_server_stream = record.streaming == true,
     http_status = tonumber(record.http_status),
     http_version = type(record.http_version) == "string" and record.http_version ~= "" and record.http_version or nil,
     initial_metadata = initial_metadata,
@@ -482,6 +483,8 @@ function M.execute(request, on_complete, on_stream)
 
   local response_head = nil
   local is_event_stream = false
+  local is_grpc_stream = false
+  local grpc_message_count = 0
   local end_record = nil
   local protocol_error = nil
   local update_timer = nil
@@ -489,10 +492,39 @@ function M.execute(request, on_complete, on_stream)
 
   local function emit_stream_update()
     update_timer = nil
-    if finished or cancelled_jobs[current_id] or not response_head or not is_event_stream or not on_stream then
+    local live_stream = is_event_stream or is_grpc_stream
+    if finished or cancelled_jobs[current_id] or not response_head or not live_stream or not on_stream then
       return
     end
     local body, bytes = capture.read(true)
+    if is_grpc_stream then
+      local live_res = vim.tbl_extend("force", response_head, {
+        protocol = "grpc",
+        status = nil,
+        status_text = "STREAMING",
+        grpc_status = nil,
+        grpc_status_name = "STREAMING",
+        grpc_message = "",
+        body = body,
+        stream = {
+          state = "open",
+          kind = "grpc",
+          bytes = bytes,
+          messages = grpc_message_count,
+        },
+        stats = {
+          http_code = response_head.http_status,
+          http_version = response_head.http_version,
+          size_download = bytes,
+        },
+        verbose = "",
+        duration_ms = (vim.uv.hrtime() - start_time) / 1e6,
+        temp_files = {},
+      })
+      live_res.raw_headers = Grpc.format_raw_headers(live_res, true)
+      on_stream(live_res)
+      return
+    end
     on_stream(vim.tbl_extend("force", response_head, {
       body = body,
       stream = { state = "open", bytes = bytes },
@@ -553,6 +585,10 @@ function M.execute(request, on_complete, on_stream)
     if record.type == "headers" then
       if is_grpc then
         response_head = build_grpc_head_from_record(record)
+        is_grpc_stream = record.streaming == true
+        if is_grpc_stream and on_stream then
+          emit_stream_update()
+        end
       else
         response_head = build_head_from_record(record)
         is_event_stream = wants_stream and EventStream.is_response(response_head.status, response_head.headers)
@@ -573,7 +609,12 @@ function M.execute(request, on_complete, on_stream)
       end
       if data ~= "" then
         capture.push(data)
-        if is_event_stream and not update_timer then
+        if is_grpc_stream then
+          for _ in data:gmatch("\n") do
+            grpc_message_count = grpc_message_count + 1
+          end
+        end
+        if (is_event_stream or is_grpc_stream) and on_stream and not update_timer then
           update_timer = vim.defer_fn(emit_stream_update, STREAM_UPDATE_INTERVAL)
         end
       end
@@ -654,30 +695,38 @@ function M.execute(request, on_complete, on_stream)
       end
 
       local function finalize_response(stream_state)
-        local body, bytes = capture.read(is_event_stream)
+        local is_live_stream = is_event_stream or is_grpc_stream
+        local body, bytes = capture.read(is_live_stream)
         local total_bytes = (end_record and tonumber(end_record.body_bytes)) or bytes
         local timing = end_record and end_record.timing
         local total_ms = (timing and tonumber(timing.total_ms)) or duration_ms
         local headers_ms = timing and tonumber(timing.headers_ms)
 
         if is_grpc then
-          local grpc_status = end_record and tonumber(end_record.grpc_status)
-          local grpc_status_name = (end_record and type(end_record.grpc_status_name) == "string" and end_record.grpc_status_name ~= "" and end_record.grpc_status_name)
-            or (grpc_status ~= nil and Grpc.code_name(grpc_status))
-            or "UNKNOWN"
-          local grpc_message = Sensitive.sanitize_grpc_message(
-            end_record and end_record.grpc_message or "",
-            request.secret_values
-          )
+          local has_terminal_status = end_record and tonumber(end_record.grpc_status) ~= nil
+          local grpc_status = has_terminal_status and tonumber(end_record.grpc_status) or nil
+          local grpc_status_name
+          if has_terminal_status then
+            grpc_status_name = (type(end_record.grpc_status_name) == "string" and end_record.grpc_status_name ~= "" and end_record.grpc_status_name)
+              or Grpc.code_name(grpc_status)
+              or "UNKNOWN"
+          elseif is_grpc_stream and stream_state ~= "closed" then
+            grpc_status_name = stream_state == "cancelled" and "CANCELLED" or "INTERRUPTED"
+          else
+            grpc_status = 2
+            grpc_status_name = "UNKNOWN"
+          end
+          local raw_grpc_msg = (end_record and (end_record.grpc_message or end_record.message)) or ""
+          local grpc_message = Sensitive.sanitize_grpc_message(raw_grpc_msg, request.secret_values)
           local trailers = decode_v2_metadata(end_record and end_record.trailers)
           local initial_metadata = response_head and response_head.initial_metadata or {}
           local merged_headers = Grpc.build_effective_headers(initial_metadata, trailers)
 
           local res = {
             protocol = "grpc",
-            status = grpc_status or 2,
+            status = grpc_status,
             status_text = grpc_status_name,
-            grpc_status = grpc_status or 2,
+            grpc_status = grpc_status,
             grpc_status_name = grpc_status_name,
             grpc_message = grpc_message,
             http_status = response_head and response_head.http_status or nil,
@@ -691,7 +740,7 @@ function M.execute(request, on_complete, on_stream)
             secret_values = request.secret_values,
             stats = {
               http_code = response_head and response_head.http_status or nil,
-              grpc_status = grpc_status or 2,
+              grpc_status = grpc_status,
               http_version = response_head and response_head.http_version or nil,
               size_download = total_bytes,
               time_starttransfer = headers_ms and (headers_ms / 1000) or nil,
@@ -700,6 +749,16 @@ function M.execute(request, on_complete, on_stream)
             verbose = stderr_text,
             temp_files = {},
           }
+          if is_grpc_stream then
+            local end_msgs = end_record and tonumber(end_record.messages)
+            local msg_count = end_msgs and math.max(end_msgs, grpc_message_count) or grpc_message_count
+            res.stream = {
+              state = stream_state,
+              kind = "grpc",
+              bytes = total_bytes,
+              messages = msg_count,
+            }
+          end
           res.raw_headers = Grpc.format_raw_headers(res, true)
           return res
         end
@@ -726,8 +785,10 @@ function M.execute(request, on_complete, on_stream)
         return res
       end
 
+      local keep_partial_stream = (is_event_stream or is_grpc_stream) and response_head ~= nil
+
       if cancelled then
-        if is_event_stream and response_head then
+        if keep_partial_stream then
           on_complete(finalize_response("cancelled"), nil)
         else
           on_complete(nil, "Request cancelled")
@@ -744,14 +805,14 @@ function M.execute(request, on_complete, on_stream)
           on_complete(finalize_response("closed"), nil)
           return
         elseif end_record.state == "cancelled" then
-          if is_event_stream and response_head then
+          if keep_partial_stream then
             on_complete(finalize_response("cancelled"), nil)
           else
             on_complete(nil, end_record.message or "Request cancelled")
           end
           return
         else
-          if is_event_stream and response_head then
+          if keep_partial_stream then
             on_complete(finalize_response("error"), nil)
           else
             local err_msg = end_record.message
@@ -774,7 +835,7 @@ function M.execute(request, on_complete, on_stream)
       end
 
       -- Unexpected process exit without an `end` record is an interruption.
-      if is_event_stream and response_head then
+      if keep_partial_stream then
         on_complete(finalize_response("error"), nil)
       else
         local err_msg = stderr_text ~= "" and stderr_text

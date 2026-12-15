@@ -59,6 +59,10 @@ pub struct GrpcResponseMeta {
     pub http_status: Option<u16>,
     /// Actual underlying HTTP protocol version, if available (never fabricated).
     pub http_version: Option<String>,
+    /// True when this response originates from a server-streaming gRPC method.
+    pub is_server_stream: bool,
+    /// Number of decoded protobuf messages emitted on a server-streaming gRPC response.
+    pub stream_messages: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +119,63 @@ impl ResponseHead {
                 message: sanitized_message,
                 http_status,
                 http_version,
+                is_server_stream: false,
+                stream_messages: None,
             }),
         }
+    }
+
+    /// Initial response head for an open server-streaming gRPC call before terminal trailers arrive.
+    pub fn grpc_server_stream_open(
+        http_status: Option<u16>,
+        http_version: Option<String>,
+        initial_metadata: Vec<ResponseHeader>,
+        headers_ms: u64,
+    ) -> Self {
+        Self {
+            protocol: Protocol::Grpc,
+            status: ResponseStatus::Grpc(GrpcCode::Ok),
+            http_version: http_version.clone().unwrap_or_default(),
+            headers: initial_metadata,
+            trailers: Vec::new(),
+            headers_ms,
+            is_sse: false,
+            grpc: Some(GrpcResponseMeta {
+                code: GrpcCode::Ok,
+                message: String::new(),
+                http_status,
+                http_version,
+                is_server_stream: true,
+                stream_messages: Some(0),
+            }),
+        }
+    }
+
+    /// Update a server-streaming gRPC response head with its authoritative terminal status,
+    /// sanitized message, trailers, and decoded message count once the stream finishes.
+    pub fn finalize_grpc_server_stream(
+        &mut self,
+        code: GrpcCode,
+        sanitized_message: String,
+        trailers: Vec<ResponseHeader>,
+        messages: u64,
+    ) {
+        self.status = ResponseStatus::Grpc(code);
+        self.trailers = trailers;
+        if let Some(meta) = &mut self.grpc {
+            meta.code = code;
+            meta.message = sanitized_message;
+            meta.is_server_stream = true;
+            meta.stream_messages = Some(messages);
+        }
+    }
+
+    pub fn is_grpc_server_stream(&self) -> bool {
+        self.grpc.as_ref().is_some_and(|g| g.is_server_stream)
+    }
+
+    pub fn grpc_stream_messages(&self) -> Option<u64> {
+        self.grpc.as_ref().and_then(|g| g.stream_messages)
     }
 
     /// Underlying HTTP status code if this is an HTTP response or a gRPC response that

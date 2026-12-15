@@ -111,6 +111,27 @@ pub enum ResponseStream {
     Native(Box<NativeResponseStream>),
     Curl(Box<CurlResponseStream>),
     Unary(Box<UnaryResponseStream>),
+    #[cfg(feature = "grpc")]
+    GrpcStream(Box<crate::grpc::call::GrpcServerResponseStream>),
+}
+
+impl std::fmt::Debug for ResponseStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Native(_) => "Native",
+            Self::Curl(_) => "Curl",
+            Self::Unary(_) => "Unary",
+            #[cfg(feature = "grpc")]
+            Self::GrpcStream(_) => "GrpcStream",
+        };
+        f.debug_struct("ResponseStream")
+            .field("kind", &kind)
+            .field("protocol", &self.head().protocol)
+            .field("status", &self.head().status)
+            .field("state", &self.state())
+            .field("body_bytes", &self.body_bytes())
+            .finish()
+    }
 }
 
 impl ResponseStream {
@@ -119,6 +140,8 @@ impl ResponseStream {
             Self::Native(s) => s.head(),
             Self::Curl(s) => s.head(),
             Self::Unary(s) => s.head(),
+            #[cfg(feature = "grpc")]
+            Self::GrpcStream(s) => s.head(),
         }
     }
 
@@ -127,6 +150,8 @@ impl ResponseStream {
             Self::Native(s) => s.body_bytes(),
             Self::Curl(s) => s.body_bytes(),
             Self::Unary(s) => s.body_bytes(),
+            #[cfg(feature = "grpc")]
+            Self::GrpcStream(s) => s.body_bytes(),
         }
     }
 
@@ -135,6 +160,8 @@ impl ResponseStream {
             Self::Native(s) => s.state(),
             Self::Curl(s) => s.state(),
             Self::Unary(s) => s.state(),
+            #[cfg(feature = "grpc")]
+            Self::GrpcStream(s) => s.state(),
         }
     }
 
@@ -143,6 +170,8 @@ impl ResponseStream {
             Self::Native(s) => s.timing(),
             Self::Curl(s) => s.timing(),
             Self::Unary(s) => s.timing(),
+            #[cfg(feature = "grpc")]
+            Self::GrpcStream(s) => s.timing(),
         }
     }
 
@@ -151,6 +180,8 @@ impl ResponseStream {
             Self::Native(s) => s.next_chunk().await,
             Self::Curl(s) => s.next_chunk().await,
             Self::Unary(s) => s.next_chunk().await,
+            #[cfg(feature = "grpc")]
+            Self::GrpcStream(s) => s.next_chunk().await,
         }
     }
 }
@@ -214,10 +245,9 @@ impl Executor {
                 .send(request, options, cancel_rx)
                 .await
                 .map(|s| ResponseStream::Native(Box::new(s))),
-            (TransportBackend::Native { grpc, .. }, Protocol::Grpc) => grpc
-                .send(request, options, cancel_rx)
-                .await
-                .map(|s| ResponseStream::Unary(Box::new(s))),
+            (TransportBackend::Native { grpc, .. }, Protocol::Grpc) => {
+                grpc.send(request, options, cancel_rx).await
+            }
             (TransportBackend::Curl(curl), Protocol::Http) => curl
                 .send(request, options, cancel_rx)
                 .await

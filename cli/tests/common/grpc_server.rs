@@ -23,8 +23,8 @@ use hyper::body::Frame;
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, Value};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::body::Body as TonicBody;
 use tonic::server::NamedService;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
@@ -80,6 +80,7 @@ pub struct ServerStats {
     pub reflection_v1_calls: AtomicUsize,
     pub reflection_v1alpha_calls: AtomicUsize,
     pub unary_calls: AtomicUsize,
+    pub server_stream_calls: AtomicUsize,
     pub streaming_calls: AtomicUsize,
 }
 
@@ -503,6 +504,49 @@ fn build_grpc_response(
     resp
 }
 
+fn build_trailers_only_response(
+    grpc_status: u16,
+    grpc_message: &str,
+    extra_headers: HeaderMap,
+) -> Response<TonicBody> {
+    let body = TonicBody::new(StreamBody::new(tokio_stream::iter(Vec::<
+        Result<Frame<Bytes>, tonic::Status>,
+    >::new())));
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/grpc")
+        .header("grpc-status", grpc_status.to_string())
+        .body(body)
+        .unwrap();
+    if !grpc_message.is_empty() {
+        let encoded = percent_encode_grpc_message(grpc_message);
+        if let Ok(val) = HeaderValue::from_str(&encoded) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("grpc-message"), val);
+        }
+    }
+    for (k, v) in &extra_headers {
+        resp.headers_mut().append(k.clone(), v.clone());
+    }
+    resp
+}
+
+fn build_streaming_grpc_response(
+    initial_metadata: HeaderMap,
+    rx: mpsc::Receiver<Result<Frame<Bytes>, tonic::Status>>,
+) -> Response<TonicBody> {
+    let body = TonicBody::new(StreamBody::new(ReceiverStream::new(rx)));
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/grpc")
+        .body(body)
+        .unwrap();
+    for (k, v) in &initial_metadata {
+        resp.headers_mut().append(k.clone(), v.clone());
+    }
+    resp
+}
+
 fn encode_unary_with_anomaly(anomaly: ProtocolAnomaly, payload: Vec<u8>) -> Vec<Vec<u8>> {
     match anomaly {
         ProtocolAnomaly::None => vec![payload],
@@ -518,7 +562,7 @@ async fn handle_echo_service(
     let path = req.uri().path().to_string();
     let method = path.rsplit('/').next().unwrap_or("");
 
-    if matches!(method, "ServerStream" | "ClientStream" | "BidiStream") {
+    if matches!(method, "ClientStream" | "BidiStream") {
         state.stats.streaming_calls.fetch_add(1, Ordering::SeqCst);
         return build_grpc_response(
             HeaderMap::new(),
@@ -529,7 +573,14 @@ async fn handle_echo_service(
         );
     }
 
-    state.stats.unary_calls.fetch_add(1, Ordering::SeqCst);
+    if method == "ServerStream" {
+        state
+            .stats
+            .server_stream_calls
+            .fetch_add(1, Ordering::SeqCst);
+    } else {
+        state.stats.unary_calls.fetch_add(1, Ordering::SeqCst);
+    }
 
     if !state.auth_reflection_only
         && let Some(expected) = &state.auth_token
@@ -754,6 +805,129 @@ async fn handle_echo_service(
                 trailers.insert(hk, hv);
             }
             build_grpc_response(init, Vec::new(), code, &msg, trailers)
+        }
+        "ServerStream" => {
+            let name = input
+                .get_field_by_name("name")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            let req_id = req_headers
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+
+            if name == "__fail_immediate__" {
+                let mut hdrs = HeaderMap::new();
+                hdrs.insert("x-stream-error", HeaderValue::from_static("forbidden"));
+                return build_trailers_only_response(7, "stream forbidden", hdrs);
+            }
+
+            let mut init = HeaderMap::new();
+            init.insert("x-stream-initial", HeaderValue::from_static("started"));
+            init.insert("x-shared-meta", HeaderValue::from_static("from-initial"));
+            init.insert("x-stream-bin", HeaderValue::from_static("AQID"));
+            if let Ok(v) = HeaderValue::from_str(&req_id)
+                && !req_id.is_empty()
+            {
+                init.insert("x-request-id", v);
+            }
+
+            let output_desc = method_desc.output();
+            let make_reply = move |index: usize, label: &str, req_id: &str| -> Vec<u8> {
+                let mut reply = DynamicMessage::new(output_desc.clone());
+                reply.set_field_by_name(
+                    "message",
+                    Value::String(format!("Hello #{index}, {label}!")),
+                );
+                let id_val = if req_id.is_empty() {
+                    index.to_string()
+                } else {
+                    format!("{req_id}-{index}")
+                };
+                reply.set_field_by_name("request_id", Value::String(id_val));
+                reply.encode_to_vec()
+            };
+
+            match name.as_str() {
+                "__empty__" => {
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("x-stream-trailer", HeaderValue::from_static("done"));
+                    trailers.insert("x-stream-count", HeaderValue::from_static("0"));
+                    trailers.insert("x-shared-meta", HeaderValue::from_static("from-trailer"));
+                    build_grpc_response(init, Vec::new(), 0, "", trailers)
+                }
+                "__fail_after_2__" => {
+                    let msgs = vec![
+                        make_reply(1, "partial", &req_id),
+                        make_reply(2, "partial", &req_id),
+                    ];
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert("x-stream-error", HeaderValue::from_static("quota"));
+                    trailers.insert("x-shared-meta", HeaderValue::from_static("from-trailer"));
+                    build_grpc_response(init, msgs, 8, "stream quota exceeded", trailers)
+                }
+                "__slow__" => {
+                    let (tx, rx) = mpsc::channel(4);
+                    let req_id_cloned = req_id.clone();
+                    tokio::spawn(async move {
+                        for i in 1..=10usize {
+                            if i > 1 {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            let payload = make_reply(i, "slow", &req_id_cloned);
+                            if tx
+                                .send(Ok(Frame::data(frame_grpc_message(&payload))))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert(
+                            HeaderName::from_static("grpc-status"),
+                            HeaderValue::from_static("0"),
+                        );
+                        trailers.insert("x-stream-trailer", HeaderValue::from_static("done"));
+                        trailers.insert("x-stream-count", HeaderValue::from_static("10"));
+                        let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                    });
+                    build_streaming_grpc_response(init, rx)
+                }
+                _ => {
+                    let label = if name.is_empty() {
+                        "world".to_string()
+                    } else {
+                        name
+                    };
+                    let (tx, rx) = mpsc::channel(4);
+                    let req_id_cloned = req_id.clone();
+                    tokio::spawn(async move {
+                        for i in 1..=3usize {
+                            let payload = make_reply(i, &label, &req_id_cloned);
+                            if tx
+                                .send(Ok(Frame::data(frame_grpc_message(&payload))))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let mut trailers = HeaderMap::new();
+                        trailers.insert(
+                            HeaderName::from_static("grpc-status"),
+                            HeaderValue::from_static("0"),
+                        );
+                        trailers.insert("x-stream-trailer", HeaderValue::from_static("done"));
+                        trailers.insert("x-stream-count", HeaderValue::from_static("3"));
+                        trailers.insert("x-shared-meta", HeaderValue::from_static("from-trailer"));
+                        trailers.insert("x-trailer-bin", HeaderValue::from_static("BAUG"));
+                        let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                    });
+                    build_streaming_grpc_response(init, rx)
+                }
+            }
         }
         "Slow" => {
             let delay_ms = input

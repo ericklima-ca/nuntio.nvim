@@ -14,7 +14,7 @@ use tonic::body::Body as TonicBody;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint};
 use tower_service::Service;
 
-use crate::executor::{ExecuteOptions, UnaryResponseStream};
+use crate::executor::{ExecuteOptions, ResponseStream, UnaryResponseStream};
 use crate::grpc::codec::{
     DynamicDecoder, collect_json_any_type_names, collect_missing_any_types_from_message,
     decode_request_json, encode_grpc_frame, encode_response_json,
@@ -28,7 +28,8 @@ use crate::protocol::{GrpcCode, GrpcSecurity, GrpcTarget};
 use crate::redact::{SecretScrubber, sanitize_grpc_message};
 use crate::resolver::{ResolvedRequest, ResolvedTarget};
 use crate::transport::{
-    ResponseHead, ResponseHeader, ResponseTiming, TransportError, TransportErrorKind,
+    CompletionState, ResponseHead, ResponseHeader, ResponseTiming, TransportError,
+    TransportErrorKind,
 };
 
 const MAX_GRPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -170,7 +171,7 @@ impl GrpcTransport {
         request: &ResolvedRequest,
         options: ExecuteOptions,
         mut cancel_rx: watch::Receiver<bool>,
-    ) -> Result<UnaryResponseStream, TransportError> {
+    ) -> Result<ResponseStream, TransportError> {
         if *cancel_rx.borrow() {
             return Err(TransportError::new(
                 TransportErrorKind::Cancelled,
@@ -203,97 +204,78 @@ impl GrpcTransport {
         let deadline = started_at + options.timeout;
         let use_local_schema = schema.has_local_schema();
 
-        let (channel, input_desc, output_name, output_desc, framed_req) = if use_local_schema {
-            // Local `.proto` / protoset path: compile/decode schema and validate request JSON
-            // BEFORE opening any network connection (never falls back to server reflection).
-            let resolved_method = self
-                .local_schema_cache
-                .resolve_unary_method(
-                    schema,
-                    target,
-                    deadline,
-                    options.timeout,
-                    &mut cancel_rx,
-                    &scrubber,
-                )
-                .await?;
-            let input_desc = resolved_method.method.input();
-            let output_desc = resolved_method.method.output();
-            let output_name = output_desc.full_name().to_string();
+        let (channel, input_desc, output_name, output_desc, framed_req, is_server_streaming) =
+            if use_local_schema {
+                // Local `.proto` / protoset path: compile/decode schema and validate request JSON
+                // BEFORE opening any network connection (never falls back to server reflection).
+                let resolved_method = self
+                    .local_schema_cache
+                    .resolve_unary_method(
+                        schema,
+                        target,
+                        deadline,
+                        options.timeout,
+                        &mut cancel_rx,
+                        &scrubber,
+                    )
+                    .await?;
+                let is_server_streaming = resolved_method.method.is_server_streaming();
+                let input_desc = resolved_method.method.input();
+                let output_desc = resolved_method.method.output();
+                let output_name = output_desc.full_name().to_string();
 
-            let dynamic_req =
-                decode_request_json(&request.body, &input_desc, &scrubber).map_err(|err| {
-                    if err.kind == TransportErrorKind::Reflection {
-                        TransportError::new(
-                            TransportErrorKind::InvalidInput,
-                            format!(
-                                "{}; include the missing message's .proto or protoset file",
-                                err.message
-                            ),
-                        )
-                    } else {
-                        err
-                    }
-                })?;
-            let framed_req = encode_grpc_frame(&dynamic_req)?;
+                let dynamic_req = decode_request_json(&request.body, &input_desc, &scrubber)
+                    .map_err(|err| {
+                        if err.kind == TransportErrorKind::Reflection {
+                            TransportError::new(
+                                TransportErrorKind::InvalidInput,
+                                format!(
+                                    "{}; include the missing message's .proto or protoset file",
+                                    err.message
+                                ),
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                let framed_req = encode_grpc_frame(&dynamic_req)?;
 
-            let channel = self
-                .get_or_connect_channel(
-                    target,
-                    deadline,
-                    options.timeout,
-                    &mut cancel_rx,
-                    &scrubber,
+                let channel = self
+                    .get_or_connect_channel(
+                        target,
+                        deadline,
+                        options.timeout,
+                        &mut cancel_rx,
+                        &scrubber,
+                    )
+                    .await?;
+                (
+                    channel,
+                    input_desc,
+                    output_name,
+                    output_desc,
+                    framed_req,
+                    is_server_streaming,
                 )
-                .await?;
-            (channel, input_desc, output_name, output_desc, framed_req)
-        } else {
-            // 1. Connect HTTP/2 (+ TLS if grpcs://) channel within the single execution deadline
-            let channel = self
-                .get_or_connect_channel(
-                    target,
-                    deadline,
-                    options.timeout,
-                    &mut cancel_rx,
-                    &scrubber,
-                )
-                .await?;
-
-            // 2. Discover service & method descriptors via reflection (with cache reuse)
-            let resolved_method = match self
-                .reflection_cache
-                .resolve_unary_method(
-                    channel.clone(),
-                    target,
-                    &validated_metadata,
-                    deadline,
-                    options.timeout,
-                    &mut cancel_rx,
-                    &scrubber,
-                )
-                .await
-            {
-                Ok(method) => method,
-                Err(err) => {
-                    if should_evict_channel(&err) {
-                        self.evict_channel(target);
-                    }
-                    return Err(err);
-                }
-            };
-
-            // 3. Pre-resolve any google.protobuf.Any @type descriptors referenced by the request JSON
-            let req_any_types = collect_json_any_type_names(&request.body);
-            let active_pool = if req_any_types.is_empty() {
-                resolved_method.pool.clone()
             } else {
-                match self
+                // 1. Connect HTTP/2 (+ TLS if grpcs://) channel within the single execution deadline
+                let channel = self
+                    .get_or_connect_channel(
+                        target,
+                        deadline,
+                        options.timeout,
+                        &mut cancel_rx,
+                        &scrubber,
+                    )
+                    .await?;
+
+                // 2. Discover service & method descriptors via reflection (with cache reuse)
+                let resolved_method = match self
                     .reflection_cache
-                    .ensure_message_symbols(
+                    .resolve_unary_method(
                         channel.clone(),
                         target,
                         &validated_metadata,
-                        &req_any_types,
                         deadline,
                         options.timeout,
                         &mut cancel_rx,
@@ -301,29 +283,65 @@ impl GrpcTransport {
                     )
                     .await
                 {
-                    Ok(pool) => pool,
+                    Ok(method) => method,
                     Err(err) => {
                         if should_evict_channel(&err) {
                             self.evict_channel(target);
                         }
                         return Err(err);
                     }
-                }
+                };
+                let is_server_streaming = resolved_method.method.is_server_streaming();
+
+                // 3. Pre-resolve any google.protobuf.Any @type descriptors referenced by the request JSON
+                let req_any_types = collect_json_any_type_names(&request.body);
+                let active_pool = if req_any_types.is_empty() {
+                    resolved_method.pool.clone()
+                } else {
+                    match self
+                        .reflection_cache
+                        .ensure_message_symbols(
+                            channel.clone(),
+                            target,
+                            &validated_metadata,
+                            &req_any_types,
+                            deadline,
+                            options.timeout,
+                            &mut cancel_rx,
+                            &scrubber,
+                        )
+                        .await
+                    {
+                        Ok(pool) => pool,
+                        Err(err) => {
+                            if should_evict_channel(&err) {
+                                self.evict_channel(target);
+                            }
+                            return Err(err);
+                        }
+                    }
+                };
+
+                let input_desc = active_pool
+                    .get_message_by_name(resolved_method.method.input().full_name())
+                    .unwrap_or_else(|| resolved_method.method.input());
+                let output_name = resolved_method.method.output().full_name().to_string();
+                let output_desc = active_pool
+                    .get_message_by_name(&output_name)
+                    .unwrap_or_else(|| resolved_method.method.output());
+
+                // 4. Validate & encode request JSON into protobuf wire frame BEFORE invoking the RPC
+                let dynamic_req = decode_request_json(&request.body, &input_desc, &scrubber)?;
+                let framed_req = encode_grpc_frame(&dynamic_req)?;
+                (
+                    channel,
+                    input_desc,
+                    output_name,
+                    output_desc,
+                    framed_req,
+                    is_server_streaming,
+                )
             };
-
-            let input_desc = active_pool
-                .get_message_by_name(resolved_method.method.input().full_name())
-                .unwrap_or_else(|| resolved_method.method.input());
-            let output_name = resolved_method.method.output().full_name().to_string();
-            let output_desc = active_pool
-                .get_message_by_name(&output_name)
-                .unwrap_or_else(|| resolved_method.method.output());
-
-            // 4. Validate & encode request JSON into protobuf wire frame BEFORE invoking the RPC
-            let dynamic_req = decode_request_json(&request.body, &input_desc, &scrubber)?;
-            let framed_req = encode_grpc_frame(&dynamic_req)?;
-            (channel, input_desc, output_name, output_desc, framed_req)
-        };
         let _ = input_desc;
 
         // 5. Execute unary RPC directly over the HTTP/2 channel
@@ -433,6 +451,53 @@ impl GrpcTransport {
         validate_grpc_response_encoding(&initial_headers, &scrubber)?;
 
         let is_trailers_only = initial_headers.contains_key("grpc-status");
+
+        // Server-streaming path: return live incremental stream immediately after validating
+        // HTTP/2 headers so callers receive each decoded protobuf JSON message as it arrives.
+        if is_server_streaming {
+            let initial_metadata = if is_trailers_only {
+                Vec::new()
+            } else {
+                extract_metadata_headers(&initial_headers, false)
+            };
+            let head = ResponseHead::grpc_server_stream_open(
+                actual_http_status,
+                actual_http_version,
+                initial_metadata,
+                headers_ms,
+            );
+            let stream = GrpcServerResponseStream {
+                head,
+                resp_body: Some(resp_body),
+                is_trailers_only,
+                initial_headers: if is_trailers_only {
+                    Some(initial_headers)
+                } else {
+                    None
+                },
+                data_buf: Vec::new(),
+                trailer_headers: None,
+                output_desc,
+                output_name,
+                use_local_schema,
+                channel,
+                reflection_cache: self.reflection_cache.clone(),
+                channels: self.channels.clone(),
+                target: target.clone(),
+                validated_metadata,
+                scrubber,
+                started_at,
+                deadline,
+                timeout_total: options.timeout,
+                cancel_rx,
+                headers_ms,
+                total_ms: None,
+                body_bytes: 0,
+                messages_received: 0,
+                state: CompletionState::Open,
+            };
+            return Ok(ResponseStream::GrpcStream(Box::new(stream)));
+        }
 
         // Consume all DATA and TRAILERS frames within the same deadline & cancellation budget
         let mut data_buf: Vec<u8> = Vec::new();
@@ -648,7 +713,9 @@ impl GrpcTransport {
             total_ms,
         };
 
-        Ok(UnaryResponseStream::new(head, json_body, timing))
+        Ok(ResponseStream::Unary(Box::new(UnaryResponseStream::new(
+            head, json_body, timing,
+        ))))
     }
 
     fn evict_channel(&self, target: &GrpcTarget) {
@@ -658,6 +725,388 @@ impl GrpcTransport {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&key);
     }
+}
+
+/// Live incremental response stream for server-streaming gRPC methods.
+///
+/// Decodes each 5-byte length-prefixed protobuf message as HTTP/2 `DATA` frames arrive and
+/// emits canonical protobuf JSON lines (NDJSON: `<json>\n`), updating `head()` with the
+/// authoritative terminal `grpc-status`, sanitized `grpc-message`, trailers, and message count
+/// once HTTP/2 `TRAILERS` conclude the RPC.
+pub struct GrpcServerResponseStream {
+    head: ResponseHead,
+    resp_body: Option<TonicBody>,
+    is_trailers_only: bool,
+    initial_headers: Option<HeaderMap>,
+    data_buf: Vec<u8>,
+    trailer_headers: Option<HeaderMap>,
+    output_desc: prost_reflect::MessageDescriptor,
+    output_name: String,
+    use_local_schema: bool,
+    channel: Channel,
+    reflection_cache: ReflectionCache,
+    channels: Arc<StdMutex<HashMap<(String, GrpcSecurity), Channel>>>,
+    target: GrpcTarget,
+    validated_metadata: Vec<GrpcMetadataEntry>,
+    scrubber: SecretScrubber,
+    started_at: Instant,
+    deadline: Instant,
+    timeout_total: Duration,
+    cancel_rx: watch::Receiver<bool>,
+    headers_ms: u64,
+    total_ms: Option<u64>,
+    body_bytes: u64,
+    messages_received: u64,
+    state: CompletionState,
+}
+
+impl GrpcServerResponseStream {
+    pub fn head(&self) -> &ResponseHead {
+        &self.head
+    }
+
+    pub fn body_bytes(&self) -> u64 {
+        self.body_bytes
+    }
+
+    pub fn state(&self) -> CompletionState {
+        self.state
+    }
+
+    pub fn timing(&self) -> ResponseTiming {
+        let total = self
+            .total_ms
+            .unwrap_or_else(|| elapsed_ms(self.started_at).max(self.headers_ms));
+        ResponseTiming {
+            headers_ms: self.headers_ms,
+            total_ms: total,
+        }
+    }
+
+    fn evict_channel(&self) {
+        let key = (self.target.authority.clone(), self.target.security);
+        self.channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+    }
+
+    async fn decode_frame_to_ndjson(&mut self, raw_msg: &[u8]) -> Result<Bytes, TransportError> {
+        let mut decoded = DynamicDecoder::new(self.output_desc.clone())
+            .decode_bytes(raw_msg)
+            .map_err(|err| {
+                TransportError::new(
+                    TransportErrorKind::Protocol,
+                    sanitize_grpc_message(&err, Some(&self.scrubber)),
+                )
+            })?;
+
+        let missing_any = collect_missing_any_types_from_message(&decoded);
+        if !missing_any.is_empty() {
+            if self.use_local_schema {
+                let safe_types: Vec<String> = missing_any
+                    .iter()
+                    .map(|t| sanitize_grpc_message(t, Some(&self.scrubber)))
+                    .collect();
+                return Err(TransportError::new(
+                    TransportErrorKind::InvalidInput,
+                    format!(
+                        "unable to resolve descriptor for google.protobuf.Any type(s) '{}' in configured local protobuf schema; include the missing .proto or protoset file",
+                        safe_types.join(", ")
+                    ),
+                ));
+            }
+            let updated_pool = self
+                .reflection_cache
+                .ensure_message_symbols(
+                    self.channel.clone(),
+                    &self.target,
+                    &self.validated_metadata,
+                    &missing_any,
+                    self.deadline,
+                    self.timeout_total,
+                    &mut self.cancel_rx,
+                    &self.scrubber,
+                )
+                .await?;
+            if let Some(updated_out_desc) = updated_pool.get_message_by_name(&self.output_name) {
+                self.output_desc = updated_out_desc.clone();
+                decoded = DynamicDecoder::new(updated_out_desc)
+                    .decode_bytes(raw_msg)
+                    .map_err(|err| {
+                        TransportError::new(
+                            TransportErrorKind::Protocol,
+                            sanitize_grpc_message(&err, Some(&self.scrubber)),
+                        )
+                    })?;
+            }
+        }
+
+        let mut json_line = encode_response_json(&decoded, &self.scrubber)?;
+        json_line.push(b'\n');
+        self.messages_received = self.messages_received.saturating_add(1);
+        if let Some(grpc) = self.head.grpc.as_mut() {
+            grpc.stream_messages = Some(self.messages_received);
+        }
+        self.body_bytes = self.body_bytes.saturating_add(json_line.len() as u64);
+        Ok(Bytes::from(json_line))
+    }
+
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, TransportError> {
+        if self.state != CompletionState::Open {
+            return Ok(None);
+        }
+
+        // Handle Trailers-Only responses (immediate non-OK or zero-message OK) cleanly.
+        if self.is_trailers_only {
+            if let Some(mut body) = self.resp_body.take() {
+                while let Some(frame_res) = {
+                    let next_frame = body.frame();
+                    tokio::pin!(next_frame);
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&mut self.cancel_rx) => {
+                            drop(body);
+                            self.state = CompletionState::Cancelled;
+                            self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                            return Err(TransportError::new(TransportErrorKind::Cancelled, "request cancelled"));
+                        }
+                        _ = tokio::time::sleep_until(self.deadline) => {
+                            drop(body);
+                            self.state = CompletionState::Error;
+                            self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                            return Err(TransportError::new(
+                                TransportErrorKind::Timeout,
+                                format!("gRPC stream timed out after {}ms for {}", self.timeout_total.as_millis(), self.target.canonical_display()),
+                            ));
+                        }
+                        res = &mut next_frame => res,
+                    }
+                } {
+                    match frame_res {
+                        Ok(frame) => {
+                            if let Ok(data) = frame.into_data() {
+                                if !data.is_empty() {
+                                    self.state = CompletionState::Error;
+                                    self.total_ms =
+                                        Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                                    return Err(TransportError::new(
+                                        TransportErrorKind::Protocol,
+                                        "malformed gRPC Trailers-Only response contained unexpected message data",
+                                    ));
+                                }
+                            } else {
+                                self.state = CompletionState::Error;
+                                self.total_ms =
+                                    Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                                return Err(TransportError::new(
+                                    TransportErrorKind::Protocol,
+                                    "malformed gRPC Trailers-Only response contained unexpected trailing headers",
+                                ));
+                            }
+                        }
+                        Err(status_err) => {
+                            self.state = CompletionState::Error;
+                            self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                            if let Some(te) =
+                                classify_status_transport_source(&status_err, &self.scrubber)
+                            {
+                                if should_evict_channel(&te) {
+                                    self.evict_channel();
+                                }
+                                return Err(te);
+                            }
+                            return Err(TransportError::new(
+                                TransportErrorKind::IncompleteTransfer,
+                                format!(
+                                    "gRPC response stream interrupted for {}: {}",
+                                    self.target.canonical_display(),
+                                    sanitize_grpc_message(
+                                        status_err.message(),
+                                        Some(&self.scrubber)
+                                    )
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            let init_hdrs = self.initial_headers.take().unwrap_or_default();
+            let (code, raw_msg) = parse_grpc_status_headers(&init_hdrs, &self.scrubber)?;
+            let sanitized_msg = sanitize_grpc_message(&raw_msg, Some(&self.scrubber));
+            let trailers = extract_metadata_headers(&init_hdrs, true);
+            self.head
+                .finalize_grpc_server_stream(code, sanitized_msg, trailers, 0);
+            self.state = CompletionState::Closed;
+            self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+            return Ok(None);
+        }
+
+        // Emit any already-buffered complete gRPC message before polling HTTP/2 again.
+        if let Some(raw_msg) = try_pop_grpc_frame(&mut self.data_buf)? {
+            return self.decode_frame_to_ndjson(&raw_msg).await.map(Some);
+        }
+
+        loop {
+            let frame_opt = {
+                let Some(body) = self.resp_body.as_mut() else {
+                    break;
+                };
+                let next_frame = body.frame();
+                tokio::pin!(next_frame);
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(&mut self.cancel_rx) => {
+                        self.resp_body = None;
+                        self.state = CompletionState::Cancelled;
+                        self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                        return Err(TransportError::new(
+                            TransportErrorKind::Cancelled,
+                            "request cancelled",
+                        ));
+                    }
+                    _ = tokio::time::sleep_until(self.deadline) => {
+                        self.resp_body = None;
+                        self.state = CompletionState::Error;
+                        self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                        return Err(TransportError::new(
+                            TransportErrorKind::Timeout,
+                            format!(
+                                "gRPC stream timed out after {}ms for {}",
+                                self.timeout_total.as_millis(),
+                                self.target.canonical_display()
+                            ),
+                        ));
+                    }
+                    res = &mut next_frame => res,
+                }
+            };
+
+            match frame_opt {
+                None => {
+                    self.resp_body = None;
+                    break;
+                }
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) => {
+                        if self.data_buf.len().saturating_add(data.len()) > MAX_GRPC_RESPONSE_BYTES
+                        {
+                            self.resp_body = None;
+                            self.state = CompletionState::Error;
+                            self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                            return Err(TransportError::new(
+                                TransportErrorKind::Protocol,
+                                format!(
+                                    "gRPC stream message exceeded maximum buffered size ({MAX_GRPC_RESPONSE_BYTES} bytes)"
+                                ),
+                            ));
+                        }
+                        self.data_buf.extend_from_slice(&data);
+                        if let Some(raw_msg) = try_pop_grpc_frame(&mut self.data_buf)? {
+                            return self.decode_frame_to_ndjson(&raw_msg).await.map(Some);
+                        }
+                    }
+                    Err(frame) => {
+                        if let Ok(trailers) = frame.into_trailers() {
+                            match &mut self.trailer_headers {
+                                Some(existing) => existing.extend(trailers),
+                                None => self.trailer_headers = Some(trailers),
+                            }
+                        }
+                    }
+                },
+                Some(Err(status_err)) => {
+                    self.resp_body = None;
+                    self.state = CompletionState::Error;
+                    self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+                    if let Some(te) = classify_status_transport_source(&status_err, &self.scrubber)
+                    {
+                        if should_evict_channel(&te) {
+                            self.evict_channel();
+                        }
+                        return Err(te);
+                    }
+                    return Err(TransportError::new(
+                        TransportErrorKind::IncompleteTransfer,
+                        format!(
+                            "gRPC response stream interrupted for {}: {}",
+                            self.target.canonical_display(),
+                            sanitize_grpc_message(status_err.message(), Some(&self.scrubber))
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Stream ended cleanly on HTTP/2: verify zero truncated trailing frame bytes and require grpc-status trailer.
+        if !self.data_buf.is_empty() {
+            self.state = CompletionState::Error;
+            self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+            return Err(TransportError::new(
+                TransportErrorKind::Protocol,
+                "truncated gRPC message frame at end of server stream",
+            ));
+        }
+        let Some(ref tr_map) = self.trailer_headers else {
+            self.state = CompletionState::Error;
+            self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+            let http_note = self
+                .head
+                .http_status()
+                .map(|c| format!(" (HTTP {c})"))
+                .unwrap_or_default();
+            return Err(TransportError::new(
+                TransportErrorKind::Protocol,
+                format!(
+                    "incomplete gRPC stream for {}: missing grpc-status trailer{http_note}",
+                    self.target.canonical_display()
+                ),
+            ));
+        };
+        let (code, raw_msg) = parse_grpc_status_headers(tr_map, &self.scrubber)?;
+        let sanitized_msg = sanitize_grpc_message(&raw_msg, Some(&self.scrubber));
+        let trailers = extract_metadata_headers(tr_map, true);
+        self.head.finalize_grpc_server_stream(
+            code,
+            sanitized_msg,
+            trailers,
+            self.messages_received,
+        );
+        self.state = CompletionState::Closed;
+        self.total_ms = Some(elapsed_ms(self.started_at).max(self.headers_ms));
+        Ok(None)
+    }
+}
+
+/// Pop one complete 5-byte length-prefixed gRPC frame from the front of `buf`, if available.
+fn try_pop_grpc_frame(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, TransportError> {
+    if buf.len() < 5 {
+        return Ok(None);
+    }
+    let compressed_flag = buf[0];
+    if compressed_flag != 0 {
+        return Err(TransportError::new(
+            TransportErrorKind::Protocol,
+            format!(
+                "unsupported gRPC compressed message frame (flag {compressed_flag}); custom compression is not supported"
+            ),
+        ));
+    }
+    let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    if msg_len > MAX_GRPC_RESPONSE_BYTES {
+        return Err(TransportError::new(
+            TransportErrorKind::Protocol,
+            format!(
+                "gRPC message frame length ({msg_len} bytes) exceeds maximum allowed ({MAX_GRPC_RESPONSE_BYTES} bytes)"
+            ),
+        ));
+    }
+    if buf.len() < 5 + msg_len {
+        return Ok(None);
+    }
+    let payload = buf[5..5 + msg_len].to_vec();
+    buf.drain(..5 + msg_len);
+    Ok(Some(payload))
 }
 
 fn should_evict_channel(err: &TransportError) -> bool {
@@ -1741,8 +2190,8 @@ service Secondary {
             // Secondary was in the same demo.proto file so still 2 reflection calls total!
             assert_eq!(refl_hits.load(Ordering::SeqCst), 2);
 
-            // 4. All three streaming modes are rejected BEFORE invoking the RPC (exit code 2)
-            for method in ["ServerStream", "ClientStream", "BidiStream"] {
+            // 4. Client-streaming and bidirectional-streaming modes are rejected BEFORE invoking the RPC (exit code 2)
+            for method in ["ClientStream", "BidiStream"] {
                 let sreq = make_req(
                     addr,
                     GrpcSecurity::Plaintext,

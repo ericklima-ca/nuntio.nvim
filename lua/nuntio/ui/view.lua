@@ -222,6 +222,33 @@ end
 local function prepare_body(resp, active_filter, max_size)
   local raw_body = resp.body or ""
   if resp.stream and active_filter == "" then
+    if resp.stream.kind == "grpc" then
+      local trimmed = raw_body:gsub("\r?\n$", "")
+      local lines = trimmed ~= "" and Utils.split_lines(trimmed) or {}
+      if #lines == 0 then
+        if resp.stream.state == "open" then
+          lines = { "Waiting for gRPC stream messages…" }
+        else
+          lines = {
+            string.format("No gRPC stream messages received (%s)", Format.format_status(resp, false)),
+          }
+          if resp.grpc_message and resp.grpc_message ~= "" then
+            local safe_msg = Sensitive.sanitize_grpc_message(resp.grpc_message, resp.secret_values)
+            if safe_msg ~= "" then
+              table.insert(lines, "Message: " .. safe_msg)
+            end
+          end
+        end
+      end
+      return {
+        lines = lines,
+        filetype = trimmed ~= "" and "json" or "text",
+        is_binary = false,
+        is_empty = trimmed == "",
+        is_filtered = false,
+        label = "gRPC STREAM",
+      }
+    end
     local lines = Utils.split_lines(raw_body)
     if raw_body == "" then
       lines = { resp.stream.state == "open" and "Waiting for events…" or "No events received." }
@@ -1435,12 +1462,24 @@ function M.refresh_chrome(notice)
   if not resp then return end
 
   if resp.stream then
-    local stream_status = ({
-      open = "Streaming events",
-      closed = "Event stream ended",
-      cancelled = "Event stream cancelled",
-      error = "Event stream interrupted",
-    })[resp.stream.state]
+    local stream_status
+    if resp.stream.kind == "grpc" then
+      local count = tonumber(resp.stream.messages) or 0
+      local suffix = string.format(" (%d %s)", count, count == 1 and "msg" or "msgs")
+      stream_status = (({
+        open = "gRPC stream active",
+        closed = "gRPC stream ended",
+        cancelled = "gRPC stream cancelled",
+        error = "gRPC stream interrupted",
+      })[resp.stream.state] or "gRPC stream") .. suffix
+    else
+      stream_status = ({
+        open = "Streaming events",
+        closed = "Event stream ended",
+        cancelled = "Event stream cancelled",
+        error = "Event stream interrupted",
+      })[resp.stream.state]
+    end
     if resp.stream.bytes > #(resp.raw_body or "") then
       stream_status = stream_status .. " · showing latest " .. Format.format_bytes(#(resp.raw_body or ""))
     end
@@ -1509,7 +1548,9 @@ local function render_view(resp, force)
 
   local view_id = resolve_effective_view(resp, Session.get_active_view())
   local active_filter = Session.get_filter(resp) or ""
-  local stream_sig = resp.stream and (resp.stream.state .. "|" .. resp.stream.bytes) or ""
+  local stream_sig = resp.stream
+    and (resp.stream.state .. "|" .. resp.stream.bytes .. "|" .. tostring(resp.stream.messages or 0))
+    or ""
   local render_sig = string.format("%s|%s|%s|%d|%s", tostring(resp.id), view_id, active_filter, #(resp.body or ""), stream_sig)
 
   if not force and Session.state.last_render_sig == render_sig and Session.state.displayed_id == resp.id then
