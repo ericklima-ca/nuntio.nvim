@@ -1,4 +1,4 @@
-# Unary gRPC Example Document (Beta)
+# Unary and Server-Streaming gRPC Example Document (Beta)
 #
 # Start the local deterministic test server in another terminal:
 #   cargo run --manifest-path cli/Cargo.toml --example grpc_test_server -- --port 50051
@@ -11,6 +11,10 @@
 #   nuntio run examples/grpc.http chained_echo
 #   nuntio run examples/grpc.http admin_info
 #   nuntio run examples/grpc.http hello_local_proto
+#   nuntio run examples/grpc.http server_stream
+#   nuntio run examples/grpc.http server_stream --output json
+#   nuntio run examples/grpc.http server_stream --output jsonl
+#   nuntio run examples/grpc.http chained_from_stream
 #
 # Local .proto requests also work when reflection is disabled:
 #   cargo run --manifest-path cli/Cargo.toml --example grpc_test_server -- --port 50051 --reflection none
@@ -109,4 +113,30 @@ GRPC {{grpc_host}}/nuntio.test.v1.EchoService/SayHello
 
 {
   "name": "LocalProto"
+}
+
+### 7. Server-streaming gRPC (NDJSON output, live streaming, trailers, JSONPath index assertions)
+# @name server_stream
+# @assert status == OK
+# @assert header x-stream-initial == started
+# @assert header x-stream-trailer == done
+# @assert header x-shared-meta == from-trailer
+# @assert body $[0].message == "Hello #1, Ada!"
+# @assert body $[2].message == "Hello #3, Ada!"
+GRPC {{grpc_host}}/nuntio.test.v1.EchoService/ServerStream
+x-request-id: {{request_id}}
+
+{
+  "name": "Ada"
+}
+
+### 8. Chained request consuming an item and trailer from a server-streaming gRPC response
+# @name chained_from_stream
+# @assert status == OK
+# @assert body $.message == "Hello, Hello #2, Ada!!"
+GRPC {{grpc_host}}/nuntio.test.v1.EchoService/SayHello
+x-from-stream: {{server_stream.response.headers.x-stream-trailer}}
+
+{
+  "name": "{{server_stream.response.body.$[1].message}}"
 }

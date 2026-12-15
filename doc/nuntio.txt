@@ -23,7 +23,7 @@ CONTENTS                                                     *nuntio-contents*
   18. Interactive JSON Explorer ............................. |nuntio-json-explorer|
   19. Automatic Assertion Generation ........................ |nuntio-generate-tests|
   20. Standalone CLI & Native Transport ..................... |nuntio-native|
-  21. Unary gRPC Requests (Beta) ............................ |nuntio-grpc|
+  21. Unary & Server-Streaming gRPC (Beta) .................. |nuntio-grpc|
 
 ==============================================================================
 1. OVERVIEW                                                  *nuntio-overview*
@@ -735,17 +735,17 @@ resolution, assertions, chaining, SSE view, and history):
   option; Nuntio never silently falls back between backends.
 
 ==============================================================================
-21. UNARY gRPC REQUESTS (BETA)                                 *nuntio-grpc*
+21. UNARY & SERVER-STREAMING gRPC (BETA)                       *nuntio-grpc*
 
-Nuntio supports first-class unary gRPC requests directly in `.http` and
-`.rest` documents using server reflection (`grpc.reflection.v1`, falling back
-to `v1alpha` strictly on `UNIMPLEMENTED`) or local `# @proto` / `# @protoset`
-schemas (compiled in pure Rust via `protox`, no system `protoc` required) and
-canonical protobuf JSON bodies.
+Nuntio supports first-class unary and server-streaming gRPC requests directly
+in `.http` and `.rest` documents using server reflection (`grpc.reflection.v1`,
+falling back to `v1alpha` strictly on `UNIMPLEMENTED`) or local `# @proto` /
+`# @protoset` schemas (compiled in pure Rust via `protox`, no system `protoc`
+required) and canonical protobuf JSON bodies.
 
 REQUIREMENTS & CONFIGURATION                              *nuntio-grpc-config*
 
-Unary gRPC requests require `transport = "native"` and a `nuntio` binary built
+gRPC requests require `transport = "native"` and a `nuntio` binary built
 with the default `grpc` feature: >lua
     require("nuntio").setup({
       transport = "native",
@@ -823,7 +823,13 @@ ASSERTIONS & CHAINING                                 *nuntio-grpc-assertions*
   against symbolic names (`status >= OK`) are invalid.
 - `header <key>` checks initial metadata followed by trailers (trailers take
   precedence, case-insensitive last-value-wins, canonical base64 for `-bin`).
-- Non-OK responses have an empty body (`body $.field !exists` passes).
+- Non-OK unary responses have an empty body (`body $.field !exists` passes).
+- Server-streaming RPCs stream canonical protobuf JSON lines (NDJSON) live
+  into the response window (with `gRPC STREAMING` status while open and
+  message count in the chrome) and preserve received partial messages if a
+  stream ends with a non-OK trailer status or is cancelled mid-stream with
+  `:Nuntio cancel`. Multi-message NDJSON bodies are addressable via zero-based
+  JSONPath array indices (`body $[0].message`, `{{req.response.body.$[1].message}}`).
 - Cross-protocol chaining works across HTTP -> gRPC, gRPC -> HTTP, and
   gRPC -> gRPC via `{{req.response.body.$.path}}`,
   `{{req.response.headers.key}}`, `{{req.response.status}}`,
@@ -859,8 +865,8 @@ HEALTH DIAGNOSTICS                                        *nuntio-grpc-health*
 Run `:checkhealth nuntio` to inspect:
   - Whether the native `nuntio` binary is available.
   - Whether it supports `nuntio capabilities --json`.
-  - Whether unary gRPC execution, server reflection, and local `.proto` /
-    protoset support are compiled in.
+  - Whether unary gRPC, server-streaming gRPC, server reflection, and local
+    `.proto` / protoset support are compiled in.
   - Whether stdio protocol v2 is supported.
   - Whether the configured Neovim `transport` permits gRPC execution.
 
@@ -868,8 +874,10 @@ Missing gRPC support or older v1-only binaries do not break HTTP workflows.
 
 UNSUPPORTED OPERATIONS                               *nuntio-grpc-limitations*
 
-- Streaming RPCs (server, client, bidirectional) are rejected before RPC
-  invocation (`Streaming gRPC methods are not supported yet.`).
+- Client-streaming and bidirectional-streaming RPCs are rejected before RPC
+  invocation (`Client-streaming and bidirectional-streaming gRPC methods are
+  not supported yet.`). Server-streaming RPCs (`returns (stream Reply)`) are
+  supported.
 - `:Nuntio curl` / `gY` (copy as cURL) reports:
   `Copy as curl is not available for gRPC requests.`
 - `:Nuntio load` / `nuntio load` rejects GRPC requests (direct, scenario, and
@@ -880,9 +888,9 @@ UNSUPPORTED OPERATIONS                               *nuntio-grpc-limitations*
 
 STDIO PROTOCOL V2 CONTRACT                             *nuntio-grpc-stdio-v2*
 
-HTTP requests continue using stdio protocol v1 unchanged. Unary gRPC requests
-use `nuntio transport --stdio` with protocol v2 (JSON on stdin, JSONL on
-stdout):
+HTTP requests continue using stdio protocol v1 unchanged. Unary and
+server-streaming gRPC requests use `nuntio transport --stdio` with protocol v2
+(JSON on stdin, JSONL on stdout):
 
 Request (stdin): >json
     {
@@ -910,19 +918,23 @@ Request (stdin): >json
 Note: `schema` is optional and omitted when using server reflection.
 Response records (stdout, one JSON object per line):
   1. `headers`:
-     `{"version":2,"protocol":"grpc","type":"headers","http_status":200,`
-     `"http_version":"HTTP/2","initial_metadata":[...]}`
-  2. `chunk` (0 or more, omitted when body is empty or status is non-OK):
+     `{"version":2,"protocol":"grpc","type":"headers","streaming":true,`
+     `"http_status":200,"http_version":"HTTP/2","initial_metadata":[...]}`
+     (`streaming` is omitted on unary RPCs.)
+  2. `chunk` (0 or more; one base64 NDJSON line per streamed message, omitted
+     when unary body is empty or unary status is non-OK):
      `{"version":2,"protocol":"grpc","type":"chunk","encoding":"base64",`
      `"data":"..."}`
   3. `end` (terminal record — carries final gRPC status and trailers):
      - Completed (both OK and server-provided non-OK):
        `{"version":2,"protocol":"grpc","type":"end","state":"closed",`
        `"grpc_status":0,"grpc_status_name":"OK","grpc_message":"",`
-       `"trailers":[...],"body_bytes":24,"timing":{"headers_ms":5,"total_ms":12}}`
+       `"trailers":[...],"messages":3,"body_bytes":84,`
+       `"timing":{"headers_ms":5,"total_ms":12}}`
+       (`messages` is omitted on unary RPCs.)
      - Cancelled:
        `{"version":2,"protocol":"grpc","type":"end","state":"cancelled",`
-       `"body_bytes":0,"timing":{"total_ms":40}}`
+       `"messages":1,"body_bytes":28,"timing":{"total_ms":40}}`
      - Error (validation, `feature_unavailable`, reflection, TLS, transport):
        `{"version":2,"protocol":"grpc","type":"end","state":"error",`
        `"code":"...","message":"...","body_bytes":0,"timing":{"total_ms":4}}`
