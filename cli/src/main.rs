@@ -24,8 +24,8 @@ use nuntio::chain::{
     resolve_dependency_order,
 };
 use nuntio::cli::{
-    Cli, Command, LoadArgs, LoadOutputFormat, OpenApiCommand, OutputFormat, RunArgs,
-    parse_file_location,
+    Cli, Command, GrpcCommand, GrpcIntrospectArgs, LoadArgs, LoadOutputFormat, OpenApiCommand,
+    OutputFormat, RunArgs, parse_file_location,
 };
 use nuntio::curl::CurlTransport;
 use nuntio::document::parse_document;
@@ -100,6 +100,7 @@ async fn main() -> ExitCode {
             AppContext::load_default().and_then(|ctx| run_history_command(&ctx, cmd, &mut stdout))
         }
         Command::Openapi(cmd) => run_openapi_command(cmd),
+        Command::Grpc(cmd) => run_grpc_command(cmd).await,
     };
 
     match result {
@@ -1306,5 +1307,83 @@ fn validate_effective_grpc_schema(
             "--proto-import requires at least one .proto file (# @proto or --proto)".to_string(),
         ));
     }
+    Ok(())
+}
+
+async fn run_grpc_command(cmd: GrpcCommand) -> Result<(), NuntioError> {
+    match cmd {
+        GrpcCommand::Introspect(args) => run_grpc_introspect(args).await,
+    }
+}
+
+#[cfg(not(feature = "grpc"))]
+async fn run_grpc_introspect(_args: GrpcIntrospectArgs) -> Result<(), NuntioError> {
+    Err(NuntioError::Transport(
+        nuntio::transport::TransportError::new(
+            nuntio::transport::TransportErrorKind::FeatureUnavailable,
+            nuntio::grpc::GRPC_FEATURE_DISABLED_MESSAGE,
+        ),
+    ))
+}
+
+#[cfg(feature = "grpc")]
+async fn run_grpc_introspect(args: GrpcIntrospectArgs) -> Result<(), NuntioError> {
+    use std::io::Read;
+    use std::time::Duration;
+
+    use nuntio::grpc::GrpcTransport;
+    use nuntio::grpc::introspect::{IntrospectParams, format_introspect_text, introspect_grpc};
+
+    let default_timeout = args.timeout.unwrap_or_else(|| Duration::from_secs(5));
+    let params = if args.stdio {
+        let mut raw = String::new();
+        io::stdin()
+            .read_to_string(&mut raw)
+            .map_err(|e| NuntioError::InvalidArgument(format!("failed reading stdin: {e}")))?;
+        IntrospectParams::from_stdio_json(&raw, default_timeout)?
+    } else {
+        let mut metadata = Vec::with_capacity(args.metadata.len());
+        for entry in &args.metadata {
+            let Some((k, v)) = entry.split_once(':') else {
+                return Err(NuntioError::InvalidArgument(format!(
+                    "invalid --metadata value '{entry}': expected 'key: value'"
+                )));
+            };
+            metadata.push((k.trim().to_string(), v.trim().to_string()));
+        }
+        IntrospectParams {
+            target: args.target,
+            metadata,
+            schema: GrpcSchemaConfig {
+                proto_files: args.proto_files,
+                import_paths: args.proto_imports,
+                protoset_files: args.protoset_files,
+            },
+            service: args.service,
+            timeout: default_timeout,
+        }
+    };
+
+    let (cancel_handle, cancel_rx) = CancelHandle::new();
+    let cancel_task = spawn_cancel_listener(cancel_handle);
+
+    let transport = GrpcTransport::new();
+    let res = introspect_grpc(&transport, &params, cancel_rx).await;
+    cancel_task.abort();
+
+    let schema = res?;
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if args.stdio || args.json {
+        serde_json::to_writer(&mut handle, &schema)
+            .map_err(|e| NuntioError::Output(e.to_string()))?;
+        writeln!(handle).map_err(|e| NuntioError::Output(e.to_string()))?;
+    } else {
+        write!(handle, "{}", format_introspect_text(&schema))
+            .map_err(|e| NuntioError::Output(e.to_string()))?;
+    }
+    handle
+        .flush()
+        .map_err(|e| NuntioError::Output(e.to_string()))?;
     Ok(())
 }

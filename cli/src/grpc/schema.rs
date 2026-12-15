@@ -60,19 +60,14 @@ impl LocalSchemaCache {
         Self::default()
     }
 
-    /// Load (or reuse cached) local protobuf descriptors and resolve the requested unary method.
-    ///
-    /// Runs filesystem I/O and pure-Rust `protox` compilation on a blocking worker while
-    /// honoring the unified execution deadline and cancellation handle.
-    pub async fn resolve_unary_method(
+    pub async fn load_pool(
         &self,
         schema: &GrpcSchemaConfig,
-        target: &GrpcTarget,
         deadline: Instant,
         timeout_total: Duration,
         cancel_rx: &mut watch::Receiver<bool>,
         scrubber: &SecretScrubber,
-    ) -> Result<ResolvedMethod, TransportError> {
+    ) -> Result<DescriptorPool, TransportError> {
         if *cancel_rx.borrow() {
             return Err(TransportError::new(
                 TransportErrorKind::Cancelled,
@@ -88,34 +83,46 @@ impl LocalSchemaCache {
         });
         tokio::pin!(join_fut);
 
-        let pool = tokio::select! {
+        tokio::select! {
             biased;
-            _ = wait_cancelled(cancel_rx) => {
-                return Err(TransportError::new(
-                    TransportErrorKind::Cancelled,
-                    "request cancelled",
-                ));
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                return Err(TransportError::new(
-                    TransportErrorKind::Timeout,
-                    format!(
-                        "gRPC local schema compilation timed out after {}ms for {}",
-                        timeout_total.as_millis(),
-                        target.canonical_display()
-                    ),
-                ));
-            }
+            _ = wait_cancelled(cancel_rx) => Err(TransportError::new(
+                TransportErrorKind::Cancelled,
+                "request cancelled",
+            )),
+            _ = tokio::time::sleep_until(deadline) => Err(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!(
+                    "gRPC local schema compilation timed out after {}ms",
+                    timeout_total.as_millis()
+                ),
+            )),
             res = &mut join_fut => {
                 res.map_err(|err| {
                     TransportError::new(
                         TransportErrorKind::Setup,
                         format!("local protobuf schema loader task failed: {err}"),
                     )
-                })??
+                })?
             }
-        };
+        }
+    }
 
+    /// Load (or reuse cached) local protobuf descriptors and resolve the requested unary method.
+    ///
+    /// Runs filesystem I/O and pure-Rust `protox` compilation on a blocking worker while
+    /// honoring the unified execution deadline and cancellation handle.
+    pub async fn resolve_unary_method(
+        &self,
+        schema: &GrpcSchemaConfig,
+        target: &GrpcTarget,
+        deadline: Instant,
+        timeout_total: Duration,
+        cancel_rx: &mut watch::Receiver<bool>,
+        scrubber: &SecretScrubber,
+    ) -> Result<ResolvedMethod, TransportError> {
+        let pool = self
+            .load_pool(schema, deadline, timeout_total, cancel_rx, scrubber)
+            .await?;
         extract_local_unary_method(&pool, target)
     }
 

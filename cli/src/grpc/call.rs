@@ -76,7 +76,7 @@ impl GrpcTransport {
         }
     }
 
-    async fn get_or_connect_channel(
+    pub(crate) async fn get_or_connect_channel(
         &self,
         target: &GrpcTarget,
         deadline: Instant,

@@ -548,6 +548,12 @@ function M.openapi(...)
   require("nuntio.openapi").command(...)
 end
 
+--- Introspect, trust, clear, or check status of gRPC LSP reflection/local schemas
+---@param ... string "introspect" | "trust" | "clear" | "status"
+function M.grpc(...)
+  require("nuntio.lsp.grpc_completion").command(...)
+end
+
 --- Open contextual JSON Explorer actions at cursor (or tree explorer outside JSON body)
 function M.explore()
   require("nuntio.ui.json_explorer").open_actions()

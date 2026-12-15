@@ -112,6 +112,16 @@ local M = {}
 ---@field completion? NuntioFilterCompletionConfig
 ---@field live_preview? { debounce_ms?: integer }
 
+---@class NuntioGrpcLspReflectionConfig
+---@field enabled? boolean Enable reflection/local-schema gRPC LSP completion (default true)
+---@field trust_localhost? boolean Automatically reflect localhost/127.0.0.1/[::1] endpoints in background (default true)
+---@field auto_reflect_remote? boolean Automatically reflect non-localhost remote endpoints in background without explicit trust (default false)
+---@field ttl_ms? integer In-memory reflection schema cache TTL in milliseconds (default 60000)
+---@field timeout_ms? integer Per-introspection deadline in milliseconds (default 5000)
+
+---@class NuntioGrpcConfig
+---@field lsp_reflection? NuntioGrpcLspReflectionConfig
+
 ---@class NuntioConfig
 ---@field default_env? string
 ---@field environment_scope? "b"|"g"
@@ -265,6 +275,15 @@ M.defaults = {
     completion = true,
     hover = true,
     document_symbols = true,
+  },
+  grpc = {
+    lsp_reflection = {
+      enabled = true,
+      trust_localhost = true,
+      auto_reflect_remote = false,
+      ttl_ms = 60000,
+      timeout_ms = 5000,
+    },
   },
   ui = {
     preset = "minimal",

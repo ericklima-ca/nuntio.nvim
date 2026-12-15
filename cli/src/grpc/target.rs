@@ -175,6 +175,74 @@ fn parse_authority(
     Ok(format!("{}:{port}", host.to_ascii_lowercase()))
 }
 
+/// Parse a gRPC endpoint (authority + security), optionally followed by `/...` path segments.
+///
+/// Accepts `localhost:50051`, `[::1]:50051`, `grpc://localhost:50051`, `grpcs://api.example.com`,
+/// as well as partial or full targets like `localhost:50051/pkg.Service/Method` or `localhost:50051/`.
+pub fn parse_grpc_endpoint(raw: &str) -> Result<(String, GrpcSecurity), GrpcTargetError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(GrpcTargetError::new("gRPC target cannot be empty"));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(GrpcTargetError::new(
+            "gRPC target must not contain whitespace or control characters",
+        ));
+    }
+    if trimmed.contains('?') {
+        return Err(GrpcTargetError::new(
+            "query strings are not allowed in gRPC targets",
+        ));
+    }
+    if trimmed.contains('#') {
+        return Err(GrpcTargetError::new(
+            "URL fragments are not allowed in gRPC targets",
+        ));
+    }
+
+    let (security, default_port, rest) = if let Some(scheme_idx) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_idx];
+        let after_scheme = &trimmed[scheme_idx + 3..];
+        match scheme.to_ascii_lowercase().as_str() {
+            "grpc" => (
+                GrpcSecurity::Plaintext,
+                Some(GrpcSecurity::Plaintext.default_port()),
+                after_scheme,
+            ),
+            "grpcs" => (
+                GrpcSecurity::Tls,
+                Some(GrpcSecurity::Tls.default_port()),
+                after_scheme,
+            ),
+            "" => {
+                return Err(GrpcTargetError::new(
+                    "missing scheme before '://' in gRPC target (expected grpc:// or grpcs://)",
+                ));
+            }
+            other => {
+                return Err(GrpcTargetError::new(format!(
+                    "unsupported scheme '{other}' in gRPC target (expected grpc://, grpcs://, or scheme-less host:port)"
+                )));
+            }
+        }
+    } else {
+        (GrpcSecurity::Plaintext, None, trimmed)
+    };
+
+    if rest.starts_with('/') {
+        return Err(GrpcTargetError::new("gRPC target is missing an authority"));
+    }
+    let raw_authority = match rest.find('/') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    let authority = parse_authority(raw_authority, default_port)?;
+    Ok((authority, security))
+}
+
 /// Parse and strictly validate a fully resolved gRPC target string.
 ///
 /// Supported forms:

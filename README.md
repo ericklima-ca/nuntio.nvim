@@ -883,6 +883,9 @@ nuntio list examples/grpc.http
 nuntio run examples/grpc.http hello
 nuntio run examples/grpc.http echo_metadata --output json
 nuntio run examples/grpc.http expected_not_found --output jsonl
+# 4. Introspect gRPC services/methods/messages (reflection or local .proto/protoset)
+nuntio grpc introspect localhost:50051 --json
+nuntio grpc introspect --proto ./cli/tests/fixtures/grpc/echo.proto --proto-import ./cli/tests/fixtures/grpc --json
 ```
 
 In Neovim, gRPC requires `transport = "native"` and the `nuntio` binary (Nuntio never silently switches away from `curl` or calls `grpcurl`):
@@ -891,8 +894,18 @@ In Neovim, gRPC requires `transport = "native"` and the `nuntio` binary (Nuntio 
 require("nuntio").setup({
   transport = "native",
   native_path = "nuntio", -- or absolute path to built binary
+  grpc = {
+    lsp_reflection = {
+      enabled = true,
+      trust_localhost = true,       -- auto-reflect localhost / 127.0.0.1 / [::1] in background
+      auto_reflect_remote = false,  -- require explicit `:Nuntio grpc trust` for remote endpoints
+      ttl_ms = 60000,
+    },
+  },
 })
 ```
+
+**Reflection & local-schema LSP completion**: Inside `GRPC` blocks, Nuntio's in-process LSP completes service names, method names (unary sorted first, streaming labeled), protobuf JSON body fields (including nested messages, canonical `json_name` camelCase, 64-bit string placeholders, and well-known types), enum values, and target hover signatures asynchronously via `nuntio grpc introspect --stdio` (auth metadata is sent over stdin, never `argv`). Local `# @proto` / `# @protoset` schemas introspect offline with automatic file-stat invalidation. Use `:Nuntio grpc introspect`, `:Nuntio grpc trust`, `:Nuntio grpc status`, or `:Nuntio grpc clear` to manage schemas and remote endpoint trust explicitly.
 
 Run `:checkhealth nuntio` to verify native binary availability, `capabilities --json`, compiled gRPC support, stdio v2 support, and configured Neovim transport.
 

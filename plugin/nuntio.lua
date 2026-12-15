@@ -28,6 +28,7 @@ local subcommands = {
   generate_tests = function() require("nuntio").generate_tests() end,
   endpoints = function(src) require("nuntio").endpoints(src) end,
   openapi = function(...) require("nuntio").openapi(...) end,
+  grpc = function(...) require("nuntio").grpc(...) end,
   help = function(ctx) require("nuntio").help(ctx) end,
   inspect = function() require("nuntio").inspect() end,
   curl = function() require("nuntio").copy_as_curl() end,
@@ -112,6 +113,8 @@ end, {
       return filter_completions({ "response", "http", "load" }, arglead)
     elseif sub == "openapi" then
       return filter_completions({ "status", "reload", "clear", "auth", "trust" }, arglead)
+    elseif sub == "grpc" then
+      return filter_completions({ "introspect", "trust", "clear", "status" }, arglead)
     elseif sub == "load" then
       return filter_completions({ "requests=", "iterations=", "concurrency=", "duration=", "timeout=" }, arglead)
     end

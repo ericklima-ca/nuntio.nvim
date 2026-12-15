@@ -3,6 +3,7 @@ local Dynamic = require("nuntio.parser.dynamic")
 local Env = require("nuntio.env")
 local Format = require("nuntio.ui.format")
 local Grpc = require("nuntio.grpc")
+local GrpcCompletion = require("nuntio.lsp.grpc_completion")
 local OpenApi = require("nuntio.openapi")
 local OpenApiSpec = require("nuntio.openapi.spec")
 local RequestId = require("nuntio.request_id")
@@ -263,8 +264,14 @@ function M.get_hover(bufnr, lnum, col)
   local m_start, m_end, method, url_part = line:find("^%s*([A-Z]+)%s+(.*)$")
   if method then
     local c = col + 1
-    -- If cursor is past the method keyword on the URL/path, prefer OpenAPI endpoint docs when available
+    -- If cursor is past the method keyword on the URL/path, prefer gRPC schema or OpenAPI endpoint docs when available
     if c > (m_start + #method) and url_part and url_part ~= "" then
+      if method == "GRPC" then
+        local grpc_hover = GrpcCompletion.hover_target(bufnr, lines, lnum, col)
+        if grpc_hover then
+          return grpc_hover
+        end
+      end
       local oa_spec = OpenApi.get_for_buffer(bufnr)
       if oa_spec then
         local ep = OpenApiSpec.match_request(oa_spec, method, url_part)

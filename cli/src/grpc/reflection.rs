@@ -1181,6 +1181,516 @@ fn handle_v1alpha_response(
     }
 }
 
+/// Internal server reflection services excluded from default `list_services` discovery
+/// unless explicitly targeted.
+fn is_internal_reflection_service(name: &str) -> bool {
+    matches!(
+        name,
+        "grpc.reflection.v1.ServerReflection" | "grpc.reflection.v1alpha.ServerReflection"
+    )
+}
+
+/// Discover services and build a `DescriptorPool` via gRPC server reflection (`v1` with
+/// narrow `Unimplemented`-only fallback to `v1alpha`).
+///
+/// When `service_filter` is `None`, queries `list_services` first and then fetches file
+/// descriptors + transitive dependencies for every non-reflection service on the same stream.
+/// When `service_filter` is `Some(svc)`, fetches descriptors for that service directly.
+#[allow(clippy::too_many_arguments)]
+pub async fn introspect_via_reflection(
+    channel: Channel,
+    service_filter: Option<&str>,
+    metadata: &[GrpcMetadataEntry],
+    deadline: Instant,
+    timeout_total: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+    scrubber: &SecretScrubber,
+) -> Result<(DescriptorPool, Vec<String>), TransportError> {
+    let (files, services) = match introspect_via_v1(
+        channel.clone(),
+        service_filter,
+        metadata,
+        deadline,
+        timeout_total,
+        cancel_rx,
+        scrubber,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(ReflectionFetchError::Unimplemented) => introspect_via_v1alpha(
+            channel,
+            service_filter,
+            metadata,
+            deadline,
+            timeout_total,
+            cancel_rx,
+            scrubber,
+        )
+        .await
+        .map_err(|err| match err {
+            ReflectionFetchError::Unimplemented => {
+                TransportError::new(TransportErrorKind::Reflection, REFLECTION_REQUIRED_MESSAGE)
+            }
+            ReflectionFetchError::Fatal(te) => te,
+        })?,
+        Err(ReflectionFetchError::Fatal(te)) => return Err(te),
+    };
+
+    let fds = FileDescriptorSet {
+        file: files.into_values().collect(),
+    };
+    let mut pool = DescriptorPool::new();
+    pool.add_file_descriptor_set(fds).map_err(|err| {
+        let safe_err = sanitize_grpc_message(&err.to_string(), Some(scrubber));
+        TransportError::new(
+            TransportErrorKind::Reflection,
+            format!("failed to build protobuf descriptor pool from reflection: {safe_err}"),
+        )
+    })?;
+    Ok((pool, services))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn introspect_via_v1(
+    channel: Channel,
+    service_filter: Option<&str>,
+    metadata: &[GrpcMetadataEntry],
+    deadline: Instant,
+    timeout_total: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+    scrubber: &SecretScrubber,
+) -> Result<(BTreeMap<String, FileDescriptorProto>, Vec<String>), ReflectionFetchError> {
+    if *cancel_rx.borrow() {
+        return Err(ReflectionFetchError::Fatal(TransportError::new(
+            TransportErrorKind::Cancelled,
+            "request cancelled",
+        )));
+    }
+    let remaining =
+        remaining_or_timeout(deadline, timeout_total).map_err(ReflectionFetchError::Fatal)?;
+
+    let (tx, rx) = mpsc::channel::<refl_v1::ServerReflectionRequest>(8);
+    let mut req = Request::new(ReceiverStream::new(rx));
+    attach_reflection_metadata(&mut req, metadata, scrubber, remaining)
+        .map_err(ReflectionFetchError::Fatal)?;
+
+    let initial_req = match service_filter {
+        Some(svc) => refl_v1::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                refl_v1::server_reflection_request::MessageRequest::FileContainingSymbol(
+                    svc.to_string(),
+                ),
+            ),
+        },
+        None => refl_v1::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                refl_v1::server_reflection_request::MessageRequest::ListServices(String::new()),
+            ),
+        },
+    };
+    tx.send(initial_req).await.map_err(|_| {
+        ReflectionFetchError::Fatal(TransportError::new(
+            TransportErrorKind::Reflection,
+            "reflection request channel closed unexpectedly",
+        ))
+    })?;
+
+    let mut client = refl_v1::server_reflection_client::ServerReflectionClient::new(channel);
+    let open_fut = client.server_reflection_info(req);
+    tokio::pin!(open_fut);
+
+    let mut stream = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => {
+            return Err(ReflectionFetchError::Fatal(TransportError::new(
+                TransportErrorKind::Cancelled,
+                "request cancelled",
+            )));
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            return Err(ReflectionFetchError::Fatal(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("gRPC reflection timed out after {}ms", timeout_total.as_millis()),
+            )));
+        }
+        res = &mut open_fut => {
+            res.map_err(|st| classify_reflection_status(st, service_filter.unwrap_or("list_services"), scrubber))?.into_inner()
+        }
+    };
+
+    let empty_cache: BTreeMap<String, FileDescriptorProto> = BTreeMap::new();
+    let mut collected: BTreeMap<String, FileDescriptorProto> = BTreeMap::new();
+    let mut pending_deps: VecDeque<String> = VecDeque::new();
+    let mut queued_deps: BTreeSet<String> = BTreeSet::new();
+
+    let services: Vec<String> = if let Some(svc) = service_filter {
+        let first_msg = next_reflection_msg_v1(
+            &mut stream,
+            deadline,
+            timeout_total,
+            cancel_rx,
+            svc,
+            scrubber,
+        )
+        .await?;
+        handle_v1_response(
+            first_msg,
+            svc,
+            false,
+            &empty_cache,
+            &mut collected,
+            &mut pending_deps,
+            &mut queued_deps,
+            scrubber,
+        )?;
+        vec![svc.to_string()]
+    } else {
+        let list_msg = next_reflection_msg_v1(
+            &mut stream,
+            deadline,
+            timeout_total,
+            cancel_rx,
+            "list_services",
+            scrubber,
+        )
+        .await?;
+        let discovered: Vec<String> = match list_msg.message_response {
+            Some(refl_v1::server_reflection_response::MessageResponse::ListServicesResponse(
+                resp,
+            )) => resp
+                .service
+                .into_iter()
+                .map(|s| s.name)
+                .filter(|n| !n.is_empty() && !is_internal_reflection_service(n))
+                .collect(),
+            Some(refl_v1::server_reflection_response::MessageResponse::ErrorResponse(err)) => {
+                if err.error_code == Code::Unimplemented as i32 {
+                    return Err(ReflectionFetchError::Unimplemented);
+                }
+                let safe = sanitize_grpc_message(&err.error_message, Some(scrubber));
+                return Err(ReflectionFetchError::Fatal(TransportError::new(
+                    TransportErrorKind::Reflection,
+                    format!(
+                        "gRPC reflection list_services failed (code {}): {safe}",
+                        err.error_code
+                    ),
+                )));
+            }
+            _ => {
+                return Err(ReflectionFetchError::Fatal(TransportError::new(
+                    TransportErrorKind::Reflection,
+                    "unexpected response payload from gRPC reflection list_services",
+                )));
+            }
+        };
+
+        for svc in &discovered {
+            tx.send(refl_v1::ServerReflectionRequest {
+                host: String::new(),
+                message_request: Some(
+                    refl_v1::server_reflection_request::MessageRequest::FileContainingSymbol(
+                        svc.clone(),
+                    ),
+                ),
+            })
+            .await
+            .map_err(|_| {
+                ReflectionFetchError::Fatal(TransportError::new(
+                    TransportErrorKind::Reflection,
+                    "reflection stream closed while fetching service descriptors",
+                ))
+            })?;
+            let svc_msg = next_reflection_msg_v1(
+                &mut stream,
+                deadline,
+                timeout_total,
+                cancel_rx,
+                svc,
+                scrubber,
+            )
+            .await?;
+            handle_v1_response(
+                svc_msg,
+                svc,
+                false,
+                &empty_cache,
+                &mut collected,
+                &mut pending_deps,
+                &mut queued_deps,
+                scrubber,
+            )?;
+        }
+        discovered
+    };
+
+    while let Some(dep_name) = pending_deps.pop_front() {
+        if collected.contains_key(&dep_name) {
+            continue;
+        }
+        tx.send(refl_v1::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                refl_v1::server_reflection_request::MessageRequest::FileByFilename(
+                    dep_name.clone(),
+                ),
+            ),
+        })
+        .await
+        .map_err(|_| {
+            ReflectionFetchError::Fatal(TransportError::new(
+                TransportErrorKind::Reflection,
+                "reflection stream closed while fetching dependencies",
+            ))
+        })?;
+        let dep_msg = next_reflection_msg_v1(
+            &mut stream,
+            deadline,
+            timeout_total,
+            cancel_rx,
+            &dep_name,
+            scrubber,
+        )
+        .await?;
+        handle_v1_response(
+            dep_msg,
+            &dep_name,
+            true,
+            &empty_cache,
+            &mut collected,
+            &mut pending_deps,
+            &mut queued_deps,
+            scrubber,
+        )?;
+    }
+
+    drop(tx);
+    Ok((collected, services))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn introspect_via_v1alpha(
+    channel: Channel,
+    service_filter: Option<&str>,
+    metadata: &[GrpcMetadataEntry],
+    deadline: Instant,
+    timeout_total: Duration,
+    cancel_rx: &mut watch::Receiver<bool>,
+    scrubber: &SecretScrubber,
+) -> Result<(BTreeMap<String, FileDescriptorProto>, Vec<String>), ReflectionFetchError> {
+    if *cancel_rx.borrow() {
+        return Err(ReflectionFetchError::Fatal(TransportError::new(
+            TransportErrorKind::Cancelled,
+            "request cancelled",
+        )));
+    }
+    let remaining =
+        remaining_or_timeout(deadline, timeout_total).map_err(ReflectionFetchError::Fatal)?;
+
+    let (tx, rx) = mpsc::channel::<refl_v1alpha::ServerReflectionRequest>(8);
+    let mut req = Request::new(ReceiverStream::new(rx));
+    attach_reflection_metadata(&mut req, metadata, scrubber, remaining)
+        .map_err(ReflectionFetchError::Fatal)?;
+
+    let initial_req = match service_filter {
+        Some(svc) => refl_v1alpha::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                refl_v1alpha::server_reflection_request::MessageRequest::FileContainingSymbol(
+                    svc.to_string(),
+                ),
+            ),
+        },
+        None => refl_v1alpha::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                refl_v1alpha::server_reflection_request::MessageRequest::ListServices(String::new()),
+            ),
+        },
+    };
+    tx.send(initial_req).await.map_err(|_| {
+        ReflectionFetchError::Fatal(TransportError::new(
+            TransportErrorKind::Reflection,
+            "reflection v1alpha request channel closed unexpectedly",
+        ))
+    })?;
+
+    let mut client = refl_v1alpha::server_reflection_client::ServerReflectionClient::new(channel);
+    let open_fut = client.server_reflection_info(req);
+    tokio::pin!(open_fut);
+
+    let mut stream = tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => {
+            return Err(ReflectionFetchError::Fatal(TransportError::new(
+                TransportErrorKind::Cancelled,
+                "request cancelled",
+            )));
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            return Err(ReflectionFetchError::Fatal(TransportError::new(
+                TransportErrorKind::Timeout,
+                format!("gRPC reflection timed out after {}ms", timeout_total.as_millis()),
+            )));
+        }
+        res = &mut open_fut => {
+            res.map_err(|st| classify_reflection_status(st, service_filter.unwrap_or("list_services"), scrubber))?.into_inner()
+        }
+    };
+
+    let empty_cache: BTreeMap<String, FileDescriptorProto> = BTreeMap::new();
+    let mut collected: BTreeMap<String, FileDescriptorProto> = BTreeMap::new();
+    let mut pending_deps: VecDeque<String> = VecDeque::new();
+    let mut queued_deps: BTreeSet<String> = BTreeSet::new();
+
+    let services: Vec<String> = if let Some(svc) = service_filter {
+        let first_msg = next_reflection_msg_v1alpha(
+            &mut stream,
+            deadline,
+            timeout_total,
+            cancel_rx,
+            svc,
+            scrubber,
+        )
+        .await?;
+        handle_v1alpha_response(
+            first_msg,
+            svc,
+            false,
+            &empty_cache,
+            &mut collected,
+            &mut pending_deps,
+            &mut queued_deps,
+            scrubber,
+        )?;
+        vec![svc.to_string()]
+    } else {
+        let list_msg = next_reflection_msg_v1alpha(
+            &mut stream,
+            deadline,
+            timeout_total,
+            cancel_rx,
+            "list_services",
+            scrubber,
+        )
+        .await?;
+        let discovered: Vec<String> = match list_msg.message_response {
+            Some(
+                refl_v1alpha::server_reflection_response::MessageResponse::ListServicesResponse(
+                    resp,
+                ),
+            ) => resp
+                .service
+                .into_iter()
+                .map(|s| s.name)
+                .filter(|n| !n.is_empty() && !is_internal_reflection_service(n))
+                .collect(),
+            Some(refl_v1alpha::server_reflection_response::MessageResponse::ErrorResponse(err)) => {
+                if err.error_code == Code::Unimplemented as i32 {
+                    return Err(ReflectionFetchError::Unimplemented);
+                }
+                let safe = sanitize_grpc_message(&err.error_message, Some(scrubber));
+                return Err(ReflectionFetchError::Fatal(TransportError::new(
+                    TransportErrorKind::Reflection,
+                    format!(
+                        "gRPC reflection v1alpha list_services failed (code {}): {safe}",
+                        err.error_code
+                    ),
+                )));
+            }
+            _ => {
+                return Err(ReflectionFetchError::Fatal(TransportError::new(
+                    TransportErrorKind::Reflection,
+                    "unexpected response payload from gRPC reflection v1alpha list_services",
+                )));
+            }
+        };
+
+        for svc in &discovered {
+            tx.send(refl_v1alpha::ServerReflectionRequest {
+                host: String::new(),
+                message_request: Some(
+                    refl_v1alpha::server_reflection_request::MessageRequest::FileContainingSymbol(
+                        svc.clone(),
+                    ),
+                ),
+            })
+            .await
+            .map_err(|_| {
+                ReflectionFetchError::Fatal(TransportError::new(
+                    TransportErrorKind::Reflection,
+                    "reflection v1alpha stream closed while fetching service descriptors",
+                ))
+            })?;
+            let svc_msg = next_reflection_msg_v1alpha(
+                &mut stream,
+                deadline,
+                timeout_total,
+                cancel_rx,
+                svc,
+                scrubber,
+            )
+            .await?;
+            handle_v1alpha_response(
+                svc_msg,
+                svc,
+                false,
+                &empty_cache,
+                &mut collected,
+                &mut pending_deps,
+                &mut queued_deps,
+                scrubber,
+            )?;
+        }
+        discovered
+    };
+
+    while let Some(dep_name) = pending_deps.pop_front() {
+        if collected.contains_key(&dep_name) {
+            continue;
+        }
+        tx.send(refl_v1alpha::ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(
+                refl_v1alpha::server_reflection_request::MessageRequest::FileByFilename(
+                    dep_name.clone(),
+                ),
+            ),
+        })
+        .await
+        .map_err(|_| {
+            ReflectionFetchError::Fatal(TransportError::new(
+                TransportErrorKind::Reflection,
+                "reflection v1alpha stream closed while fetching dependencies",
+            ))
+        })?;
+        let dep_msg = next_reflection_msg_v1alpha(
+            &mut stream,
+            deadline,
+            timeout_total,
+            cancel_rx,
+            &dep_name,
+            scrubber,
+        )
+        .await?;
+        handle_v1alpha_response(
+            dep_msg,
+            &dep_name,
+            true,
+            &empty_cache,
+            &mut collected,
+            &mut pending_deps,
+            &mut queued_deps,
+            scrubber,
+        )?;
+    }
+
+    drop(tx);
+    Ok((collected, services))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

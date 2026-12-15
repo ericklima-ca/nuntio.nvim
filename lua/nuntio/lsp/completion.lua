@@ -1,5 +1,6 @@
 local Document = require("nuntio.parser.document")
 local Env = require("nuntio.env")
+local GrpcCompletion = require("nuntio.lsp.grpc_completion")
 local OpenApi = require("nuntio.openapi")
 local OpenApiSpec = require("nuntio.openapi.spec")
 local RequestIndex = require("nuntio.parser.request_index")
@@ -487,8 +488,16 @@ function M.get_completions(bufnr, lnum, col)
 
   local oa_spec = OpenApi.get_for_buffer(bufnr)
 
-  -- 5a. OpenAPI endpoint path & query parameter completions on HTTP request line
+  -- 5a. Reflection / local-schema gRPC service & method completions on GRPC request line
   local url_prefix = is_method_line and prefix:match("^%s*[A-Za-z]+%s+(.*)$") or nil
+  if is_method_line and req_method == "GRPC" and url_prefix ~= nil then
+    local grpc_res = GrpcCompletion.complete_target(bufnr, lines, lnum, col)
+    if grpc_res then
+      return grpc_res
+    end
+  end
+
+  -- 5a'. OpenAPI endpoint path & query parameter completions on HTTP request line
   if is_method_line and oa_spec and req_method and req_method ~= "GRPC" and url_prefix ~= nil then
     -- Query parameter completions after `?` or `&`
     if url_prefix:find("?", 1, true) then
@@ -616,7 +625,15 @@ function M.get_completions(bufnr, lnum, col)
     end
   end
 
-  -- 5b. OpenAPI JSON request-body property & enum completions
+  -- 5b. Reflection / local-schema protobuf JSON body field & enum completions on GRPC blocks
+  if in_body and req_method == "GRPC" then
+    local grpc_body = GrpcCompletion.complete_body(bufnr, lines, lnum, col)
+    if grpc_body then
+      return grpc_body
+    end
+  end
+
+  -- 5b'. OpenAPI JSON request-body property & enum completions
   if in_body and oa_spec and req_method and req_method ~= "GRPC" and req_url then
     local ep = OpenApiSpec.match_request(oa_spec, req_method, req_url)
     if ep and ep.request_body and ep.request_body.schema and type(ep.request_body.schema.properties) == "table" then

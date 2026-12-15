@@ -22,6 +22,7 @@ pub struct GrpcCapabilities {
     pub reflection: bool,
     pub proto_files: bool,
     pub protoset: bool,
+    pub introspect: bool,
     pub streaming: bool,
 }
 
@@ -48,6 +49,7 @@ pub fn current_capabilities() -> Capabilities {
                 reflection: GRPC_FEATURE_ENABLED,
                 proto_files: GRPC_FEATURE_ENABLED,
                 protoset: GRPC_FEATURE_ENABLED,
+                introspect: GRPC_FEATURE_ENABLED,
                 streaming: false,
             },
         },
@@ -72,6 +74,7 @@ mod tests {
             assert!(caps.features.grpc.reflection);
             assert!(caps.features.grpc.proto_files);
             assert!(caps.features.grpc.protoset);
+            assert!(caps.features.grpc.introspect);
         } else {
             assert_eq!(caps.protocols, vec!["http"]);
             assert_eq!(caps.stdio_versions, vec![1]);
@@ -79,6 +82,7 @@ mod tests {
             assert!(!caps.features.grpc.reflection);
             assert!(!caps.features.grpc.proto_files);
             assert!(!caps.features.grpc.protoset);
+            assert!(!caps.features.grpc.introspect);
         }
 
         let json: serde_json::Value = serde_json::to_value(&caps).unwrap();
