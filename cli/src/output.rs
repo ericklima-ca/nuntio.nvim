@@ -54,8 +54,6 @@ pub async fn write_body_response<W: Write>(
     stream: &mut ResponseStream,
     out: &mut W,
 ) -> Result<ResponseSummary, NuntioError> {
-    let status = stream.head().status;
-
     loop {
         match stream.next_chunk().await {
             Ok(Some(chunk)) => {
@@ -78,7 +76,7 @@ pub async fn write_body_response<W: Write>(
         .map_err(|e| NuntioError::Output(e.to_string()))?;
 
     Ok(ResponseSummary {
-        status,
+        status: stream.head().status,
         body_bytes: stream.body_bytes(),
         timing: stream.timing(),
     })
@@ -153,12 +151,16 @@ struct JsonGrpcStatusInfo {
 struct JsonGrpcResponseInfo {
     status: JsonGrpcStatusInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
+    streaming: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     http_version: Option<String>,
     initial_metadata: Vec<JsonHeader>,
     trailers: Vec<JsonHeader>,
     body: JsonBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages: Option<Vec<serde_json::Value>>,
     body_bytes: u64,
 }
 
@@ -270,6 +272,27 @@ pub fn write_json_from_buffered<W: Write>(
             .map(|h| encode_grpc_metadata_header(h, true, Some(&scrubber)))
             .collect();
 
+        let (streaming, messages) = if head.is_grpc_server_stream() {
+            let parsed_msgs: Vec<serde_json::Value> = if body.encoding == "utf8" {
+                body.data
+                    .lines()
+                    .filter_map(|line| {
+                        let t = line.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            serde_json::from_str::<serde_json::Value>(t).ok()
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (Some(true), Some(parsed_msgs))
+        } else {
+            (None, None)
+        };
+
         let doc = JsonGrpcOutputV2 {
             version: JSON_GRPC_OUTPUT_VERSION,
             protocol: "grpc",
@@ -284,11 +307,13 @@ pub fn write_json_from_buffered<W: Write>(
                     name: grpc_code.canonical_name(),
                     message: grpc_msg,
                 },
+                streaming,
                 http_status: head.http_status(),
                 http_version: head.grpc.as_ref().and_then(|g| g.http_version.clone()),
                 initial_metadata,
                 trailers,
                 body,
+                messages,
                 body_bytes,
             },
             timing,
@@ -468,6 +493,8 @@ struct JsonlV2HeadersRecord {
     #[serde(rename = "type")]
     record_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    streaming: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     http_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     http_version: Option<String>,
@@ -500,6 +527,8 @@ struct JsonlV2EndRecord<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     trailers: Option<Vec<JsonHeader>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    messages: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'a str>,
@@ -524,6 +553,7 @@ pub fn write_jsonl_v2_pre_header_error<W: Write>(
         grpc_status_name: None,
         grpc_message: None,
         trailers: None,
+        messages: None,
         code: Some(code),
         message: Some(message),
         body_bytes: 0,
@@ -549,6 +579,7 @@ pub fn write_jsonl_v2_pre_header_cancelled<W: Write>(
         grpc_status_name: None,
         grpc_message: None,
         trailers: None,
+        messages: None,
         code: None,
         message: None,
         body_bytes: 0,
@@ -621,6 +652,11 @@ async fn write_jsonl_response_internal<W: Write>(
             version: STREAM_PROTOCOL_V2,
             protocol: "grpc",
             record_type: "headers",
+            streaming: if head.is_grpc_server_stream() {
+                Some(true)
+            } else {
+                None
+            },
             http_status: head.http_status(),
             http_version: head.grpc.as_ref().and_then(|g| g.http_version.clone()),
             initial_metadata,
@@ -645,10 +681,13 @@ async fn write_jsonl_response_internal<W: Write>(
                     }
                 }
                 Ok(None) => {
+                    // Read the finalized head AFTER draining so server-streaming terminal status,
+                    // sanitized message, trailers, and decoded message count are authoritative.
+                    let final_head = stream.head();
                     let timing = stream.timing();
-                    let grpc_code = head.grpc_status().unwrap_or(GrpcCode::Unknown);
-                    let grpc_message = head.grpc_message().unwrap_or_default();
-                    let trailers: Vec<JsonHeader> = head
+                    let grpc_code = final_head.grpc_status().unwrap_or(GrpcCode::Unknown);
+                    let grpc_message = final_head.grpc_message().unwrap_or_default();
+                    let trailers: Vec<JsonHeader> = final_head
                         .trailers
                         .iter()
                         .map(|h| encode_grpc_metadata_header(h, redact_grpc_metadata, scrubber))
@@ -662,6 +701,7 @@ async fn write_jsonl_response_internal<W: Write>(
                         grpc_status_name: Some(grpc_code.canonical_name()),
                         grpc_message: Some(grpc_message),
                         trailers: Some(trailers),
+                        messages: final_head.grpc_stream_messages(),
                         code: None,
                         message: None,
                         body_bytes: stream.body_bytes(),
@@ -672,7 +712,7 @@ async fn write_jsonl_response_internal<W: Write>(
                     };
                     write_jsonl_line(out, &end_record)?;
                     return Ok(ResponseSummary {
-                        status: head.status,
+                        status: final_head.status,
                         body_bytes: stream.body_bytes(),
                         timing,
                     });
@@ -689,6 +729,7 @@ async fn write_jsonl_response_internal<W: Write>(
                         grpc_status_name: None,
                         grpc_message: None,
                         trailers: None,
+                        messages: stream.head().grpc_stream_messages(),
                         code: if is_cancelled {
                             None
                         } else {

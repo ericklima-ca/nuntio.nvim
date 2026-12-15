@@ -85,7 +85,8 @@ fn reflection_context_metadata<'a>(
 }
 
 pub const REFLECTION_REQUIRED_MESSAGE: &str = "gRPC server reflection is unavailable; enable reflection on the server or configure a local schema with # @proto or # @protoset.";
-pub const STREAMING_UNSUPPORTED_MESSAGE: &str = "Streaming gRPC methods are not supported yet.";
+pub const STREAMING_UNSUPPORTED_MESSAGE: &str =
+    "Client-streaming and bidirectional-streaming gRPC methods are not supported yet.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct AuthContextId([u8; 32]);
@@ -342,7 +343,7 @@ fn extract_unary_method(
             )
         })?;
 
-    if method.is_client_streaming() || method.is_server_streaming() {
+    if method.is_client_streaming() {
         return Err(TransportError::new(
             TransportErrorKind::UnsupportedFeature,
             STREAMING_UNSUPPORTED_MESSAGE,

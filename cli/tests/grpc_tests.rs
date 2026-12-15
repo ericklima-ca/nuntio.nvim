@@ -945,8 +945,8 @@ x-bin-bin: AQID
         };
         assert_eq!(cancel_err.kind, TransportErrorKind::Cancelled);
 
-        // 4. All 3 streaming methods rejected BEFORE invoking the application RPC
-        for method in ["ServerStream", "ClientStream", "BidiStream"] {
+        // 4. Client-streaming and bidirectional-streaming methods rejected BEFORE invoking the application RPC
+        for method in ["ClientStream", "BidiStream"] {
             let req = grpc_request(srv.addr, ECHO_SERVICE_NAME, method, "{}", vec![], false);
             let err = match executor
                 .execute(&req, ExecuteOptions::default(), rx.clone())
@@ -957,8 +957,9 @@ x-bin-bin: AQID
             };
             assert_eq!(err.kind, TransportErrorKind::UnsupportedFeature);
             assert!(
-                err.message
-                    .contains("Streaming gRPC methods are not supported yet."),
+                err.message.contains(
+                    "Client-streaming and bidirectional-streaming gRPC methods are not supported yet."
+                ),
                 "got: {}",
                 err.message
             );
@@ -1159,9 +1160,9 @@ GRPC {{{{grpc_host}}}}/nuntio.test.v1.EchoService/SayHello
   "name": "{{{{expected_not_found.response.status}}}}"
 }}
 
-### 10. Streaming Method
+### 10. Unsupported Client-Streaming Method
 # @name stream_rpc
-GRPC {{{{grpc_host}}}}/nuntio.test.v1.EchoService/ServerStream
+GRPC {{{{grpc_host}}}}/nuntio.test.v1.EchoService/ClientStream
 
 {{}}
 "#,
@@ -1177,6 +1178,7 @@ GRPC {{{{grpc_host}}}}/nuntio.test.v1.EchoService/ServerStream
         assert_eq!(caps["protocols"], serde_json::json!(["http", "grpc"]));
         assert_eq!(caps["stdio_versions"], serde_json::json!([1, 2]));
         assert_eq!(caps["features"]["grpc"]["unary"], true);
+        assert_eq!(caps["features"]["grpc"]["server_streaming"], true);
         assert_eq!(caps["features"]["grpc"]["reflection"], true);
         assert_eq!(caps["features"]["grpc"]["streaming"], false);
 
@@ -1323,16 +1325,15 @@ GRPC {{{{grpc_host}}}}/nuntio.test.v1.EchoService/ServerStream
             Some(exit_code::INVALID_INPUT as i32)
         );
 
-        // 13. Streaming RPC rejected with exit 2
+        // 13. Unsupported client-streaming RPC rejected with exit 2
         let out_stream = run_cli(&["run", doc, "stream_rpc"], &tmp, None).await;
         assert_eq!(
             out_stream.status.code(),
             Some(exit_code::INVALID_INPUT as i32)
         );
-        assert!(
-            String::from_utf8_lossy(&out_stream.stderr)
-                .contains("Streaming gRPC methods are not supported yet.")
-        );
+        assert!(String::from_utf8_lossy(&out_stream.stderr).contains(
+            "Client-streaming and bidirectional-streaming gRPC methods are not supported yet."
+        ));
 
         // 14. `--transport curl` rejected on gRPC target AND on HTTP target with gRPC prerequisite (exit 2)
         let out_curl_direct = run_cli(
@@ -1925,9 +1926,9 @@ GRPC {{{{grpc_host}}}}/{ADMIN_SERVICE_NAME}/GetInfo
 
 {{"component": "{{{{hello_local.response.body.$.message}}}}"}}
 
-### 3. Streaming rejected offline via local @proto
+### 3. Client-streaming rejected offline via local @proto
 # @name stream_local
-GRPC 127.0.0.1:1/{ECHO_SERVICE_NAME}/ServerStream
+GRPC 127.0.0.1:1/{ECHO_SERVICE_NAME}/ClientStream
 
 {{}}
 "#,
@@ -1952,7 +1953,7 @@ GRPC 127.0.0.1:1/{ECHO_SERVICE_NAME}/ServerStream
         let out_json: serde_json::Value = serde_json::from_slice(&out_chain.stdout).unwrap();
         assert_eq!(out_json["detail"]["label"], "admin:Hello, Local!");
 
-        // Streaming method is rejected offline BEFORE attempting to connect to 127.0.0.1:1 -> exit code 2!
+        // Client-streaming method is rejected offline BEFORE attempting to connect to 127.0.0.1:1 -> exit code 2!
         let out_stream = run_cli(
             &["run", doc_str, "stream_local", "--no-history"],
             &tmp,
@@ -1963,10 +1964,9 @@ GRPC 127.0.0.1:1/{ECHO_SERVICE_NAME}/ServerStream
             out_stream.status.code(),
             Some(exit_code::INVALID_INPUT as i32)
         );
-        assert!(
-            String::from_utf8_lossy(&out_stream.stderr)
-                .contains("Streaming gRPC methods are not supported yet.")
-        );
+        assert!(String::from_utf8_lossy(&out_stream.stderr).contains(
+            "Client-streaming and bidirectional-streaming gRPC methods are not supported yet."
+        ));
 
         // 4. Plain .http file (no directives) executed with CLI `--proto` / `--proto-import` and `--protoset`
         let plain_doc = tmp.path().join("plain_grpc.http");

@@ -93,9 +93,7 @@ impl ChainRecord {
         response_trailers: Vec<ResponseHeader>,
         response_body: Vec<u8>,
     ) -> Self {
-        let response_json = std::str::from_utf8(&response_body)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok());
+        let response_json = crate::jsonpath::parse_json_or_ndjson(&response_body);
         let cookies = parse_set_cookie_headers(&response_headers);
         Self {
             request_method,

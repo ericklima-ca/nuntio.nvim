@@ -740,8 +740,7 @@ async fn executor_reuses_client_and_supports_cancellation_and_output_error() {
     let err = executor
         .execute(&slow_req, ExecuteOptions::default(), rx)
         .await
-        .err()
-        .expect("expected cancellation");
+        .expect_err("expected cancellation");
     assert_eq!(err.kind, TransportErrorKind::Cancelled);
     assert_eq!(
         nuntio::error::NuntioError::from(err).exit_code(),

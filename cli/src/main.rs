@@ -176,8 +176,11 @@ fn run_capabilities(as_json: bool) -> Result<(), NuntioError> {
             .map_err(|e| NuntioError::Output(e.to_string()))?;
         writeln!(
             handle,
-            "grpc: unary={} reflection={} streaming={}",
-            caps.features.grpc.unary, caps.features.grpc.reflection, caps.features.grpc.streaming
+            "grpc: unary={} server_streaming={} reflection={} streaming={}",
+            caps.features.grpc.unary,
+            caps.features.grpc.server_streaming,
+            caps.features.grpc.reflection,
+            caps.features.grpc.streaming
         )
         .map_err(|e| NuntioError::Output(e.to_string()))?;
     }
@@ -736,22 +739,7 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
         }
     };
 
-    let head = stream.head().clone();
     let req_scrubber = resolved.secret_scrubber();
-    let resp_headers_opt = if effective.store_headers.value {
-        Some(
-            head.all_metadata()
-                .map(|h| {
-                    (
-                        h.name.clone(),
-                        redact_metadata_value(&h.name, &h.canonical_text(), Some(&req_scrubber)),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-    } else {
-        None
-    };
     let req_headers_opt = if effective.store_headers.value {
         Some(
             resolved
@@ -794,12 +782,13 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             .await
             {
                 Ok(summary) => {
+                    let final_head = stream.head();
                     if !plan.assertions.is_empty() {
                         let target = AssertionTarget {
-                            status: head.status,
+                            status: final_head.status,
                             duration_ms: summary.timing.total_ms,
-                            headers: &head.headers,
-                            trailers: &head.trailers,
+                            headers: &final_head.headers,
+                            trailers: &final_head.trailers,
                             body: &captured,
                         };
                         assertions_summary = Some(run_assertions_with_scrubber(
@@ -828,13 +817,14 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
             match read_res {
                 Err(err) => Err(err),
                 Ok(()) => {
+                    let final_head = stream.head().clone();
                     let timing = stream.timing();
                     if !plan.assertions.is_empty() {
                         let target = AssertionTarget {
-                            status: head.status,
+                            status: final_head.status,
                             duration_ms: timing.total_ms,
-                            headers: &head.headers,
-                            trailers: &head.trailers,
+                            headers: &final_head.headers,
+                            trailers: &final_head.trailers,
                             body: &raw_body,
                         };
                         assertions_summary = Some(run_assertions_with_scrubber(
@@ -866,14 +856,14 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
                                 .flush()
                                 .map_err(|e| NuntioError::Output(e.to_string()))?;
                             Ok(ResponseSummary {
-                                status: head.status,
+                                status: final_head.status,
                                 body_bytes: stream.body_bytes(),
                                 timing,
                             })
                         }
                         OutputFormat::Json => write_json_from_buffered(
                             resolved,
-                            &head,
+                            &final_head,
                             timing,
                             display_body,
                             assertions_summary.as_ref(),
@@ -887,6 +877,24 @@ async fn run_request(args: RunArgs) -> Result<(), NuntioError> {
     };
 
     signal_task.abort();
+
+    // Read finalized head AFTER draining the stream so server-streaming gRPC terminal status
+    // and trailers are accurately persisted to history and used for exit-code evaluation.
+    let head = stream.head().clone();
+    let resp_headers_opt = if effective.store_headers.value {
+        Some(
+            head.all_metadata()
+                .map(|h| {
+                    (
+                        h.name.clone(),
+                        redact_metadata_value(&h.name, &h.canonical_text(), Some(&req_scrubber)),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
 
     if let Some(store) = &mut history_store {
         let timing = stream.timing();

@@ -17,7 +17,7 @@
 //! 2. `{"version":1,"type":"chunk","encoding":"base64","data":"..."}` (0 or more)
 //! 3. `{"version":1,"type":"end","state":"closed"|"cancelled"|"error","code"?:...,"message"?:...,"body_bytes":N,"timing":{...}}`
 //!
-//! # Protocol v2 (Unary gRPC)
+//! # Protocol v2 (Unary & Server-Streaming gRPC)
 //! Request on `stdin` (single JSON object):
 //! - `version`: `2`
 //! - `protocol`: `"grpc"` (required; HTTP requests submitted as v2 are rejected)
@@ -29,13 +29,16 @@
 //!   (when `proto_files` or `protoset_files` is non-empty, resolves descriptors locally without server reflection)
 //!
 //! Responses on `stdout` (JSONL):
-//! 1. `{"version":2,"protocol":"grpc","type":"headers","http_status"?:200,"http_version"?:"HTTP/2","initial_metadata":[...]}`
-//!    (Does not publish speculative terminal gRPC status or trailers.)
+//! 1. `{"version":2,"protocol":"grpc","type":"headers","streaming"?:true,"http_status"?:200,"http_version"?:"HTTP/2","initial_metadata":[...]}`
+//!    (`streaming: true` is emitted only for server-streaming RPCs; omitted for unary RPCs.
+//!    Does not publish speculative terminal gRPC status or trailers.)
 //! 2. `{"version":2,"protocol":"grpc","type":"chunk","encoding":"base64","data":"..."}`
-//!    (Canonical protobuf JSON bytes on `OK`; omitted when body is empty or status is non-OK.)
+//!    (Unary: canonical protobuf JSON bytes on `OK`; omitted when body is empty or status is non-OK.
+//!    Server-streaming: emitted incrementally per decoded protobuf message as `<json>\n` NDJSON.)
 //! 3. Terminal `end` record:
 //!    - Completed RPC (both OK and non-OK server-provided gRPC status):
-//!      `{"version":2,"protocol":"grpc","type":"end","state":"closed","grpc_status":0,"grpc_status_name":"OK","grpc_message":"...","trailers":[...],"body_bytes":N,"timing":{"headers_ms":...,"total_ms":...}}`
+//!      `{"version":2,"protocol":"grpc","type":"end","state":"closed","grpc_status":0,"grpc_status_name":"OK","grpc_message":"...","trailers":[...],"messages"?:N,"body_bytes":N,"timing":{"headers_ms":...,"total_ms":...}}`
+//!      (`messages` is emitted only for server-streaming RPCs; omitted for unary RPCs.)
 //!    - Local cancellation:
 //!      `{"version":2,"protocol":"grpc","type":"end","state":"cancelled","body_bytes":0,"timing":{...}}`
 //!    - Error (validation, feature unavailable, reflection, TLS, connection, timeout, protocol):
