@@ -34,11 +34,37 @@ local function unescape_quoted_key(value)
   return table.concat(result)
 end
 
+--- Decode either a single JSON document or newline-delimited JSON (NDJSON, 2+ JSON lines)
+--- into a Lua value. Single JSON documents retain their exact shape; NDJSON responses
+--- (such as server-streaming gRPC bodies) decode to a 1-indexed Lua list of decoded messages.
+---@param data any
+---@return any value, string|nil err
+function M.decode_json_or_ndjson(data)
+  if type(data) ~= "string" then return data, nil end
+  local trimmed = vim.trim(data)
+  if trimmed == "" then return nil, "invalid" end
+  local ok, value = pcall(vim.json.decode, trimmed)
+  if ok then return value, nil end
+
+  local items = {}
+  for line in trimmed:gmatch("[^\r\n]+") do
+    local lt = vim.trim(line)
+    if lt ~= "" then
+      local lok, lval = pcall(vim.json.decode, lt)
+      if not lok then
+        return nil, "invalid"
+      end
+      items[#items + 1] = lval
+    end
+  end
+  if #items >= 2 then
+    return items, nil
+  end
+  return nil, "invalid"
+end
+
 local function decode(data)
-  if type(data) ~= "string" then return data end
-  local ok, value = pcall(vim.json.decode, data)
-  if not ok then return nil, "invalid" end
-  return value
+  return M.decode_json_or_ndjson(data)
 end
 
 local function parse_path(path)

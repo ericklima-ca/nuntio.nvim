@@ -52,13 +52,15 @@ function M.check()
 
       local grpc_feat = type(data.features) == "table" and type(data.features.grpc) == "table" and data.features.grpc or {}
       local grpc_unary = grpc_feat.unary == true
+      local grpc_server_streaming = grpc_feat.server_streaming == true
       local grpc_reflection = grpc_feat.reflection == true
       local grpc_local_schemas = grpc_feat.proto_files == true and grpc_feat.protoset == true
       local grpc_introspect = grpc_feat.introspect == true
 
       if grpc_unary and has_v2 then
         vim.health.ok(string.format(
-          "gRPC unary execution compiled in (stdio v2 supported, server reflection: %s, local .proto/protoset: %s, LSP introspect: %s)",
+          "gRPC unary execution compiled in (stdio v2 supported, server-streaming: %s, server reflection: %s, local .proto/protoset: %s, LSP introspect: %s)",
+          grpc_server_streaming and "enabled" or "disabled",
           grpc_reflection and "enabled" or "disabled",
           grpc_local_schemas and "enabled" or "disabled",
           grpc_introspect and "enabled" or "disabled"

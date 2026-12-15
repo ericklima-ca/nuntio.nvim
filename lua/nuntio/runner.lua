@@ -3,6 +3,7 @@ local Env = require("nuntio.env")
 local Format = require("nuntio.ui.format")
 local Grpc = require("nuntio.grpc")
 local Inlay = require("nuntio.ui.inlay")
+local JsonPath = require("nuntio.parser.jsonpath")
 local Processors = require("nuntio.processors")
 local Request = require("nuntio.request")
 local RequestId = require("nuntio.request_id")
@@ -352,11 +353,11 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
       return
     end
 
-    -- Build StoredResponse
+    -- Build StoredResponse (supports single JSON objects and server-streaming NDJSON)
     local decoded_json = nil
     if raw_res.body and raw_res.body ~= "" then
-      local ok, j = pcall(vim.json.decode, raw_res.body)
-      if ok and type(j) == "table" then
+      local j = JsonPath.decode_json_or_ndjson(raw_res.body)
+      if type(j) == "table" then
         decoded_json = j
       end
     end
@@ -485,7 +486,10 @@ function M.run_block(block, doc_vars, bufnr, buffer_dir, shared_block, on_comple
 
     local interrupted = stored.stream and stored.stream.state ~= "closed"
     if interrupted then
-      local message = stored.stream.state == "cancelled" and "Event stream cancelled" or "Event stream interrupted"
+      local stream_label = stored.stream.kind == "grpc" and "gRPC stream" or "Event stream"
+      local message = stored.stream.state == "cancelled"
+        and (stream_label .. " cancelled")
+        or (stream_label .. " interrupted")
       Inlay.set_error(bufnr, status_line, message)
     else
       Processors.process(resolved, stored)
