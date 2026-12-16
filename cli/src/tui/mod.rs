@@ -20,6 +20,7 @@ pub mod terminal;
 pub mod theme;
 pub mod views;
 pub mod workbench;
+pub mod workspace_admin;
 
 use std::fs;
 use std::sync::{Arc, Mutex};

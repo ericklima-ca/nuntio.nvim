@@ -240,6 +240,11 @@ impl RequestOverrideStore {
             .retain(|(p, _, r), _| !(p == project_id && r.starts_with(&prefix)));
     }
 
+    /// Forget the overrides of every request in a project, in all environments.
+    pub fn forget_project(&mut self, project_id: &str) {
+        self.entries.retain(|(p, _, _), _| p != project_id);
+    }
+
     pub fn cleanup_empty(&mut self, project_id: &str, env: &str, request_id: &str) {
         let key = override_key(project_id, env, request_id);
         if self

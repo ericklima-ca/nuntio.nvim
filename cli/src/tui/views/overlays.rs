@@ -4,6 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, List, ListItem, Paragraph, Wrap};
 
+use crate::app::paths::display_compact_path;
 use crate::app::sanitize::sanitize_terminal_inline;
 use crate::tui::action::{Overlay, OverrideEditTarget};
 use crate::tui::app::TuiApp;
@@ -15,7 +16,7 @@ use crate::tui::registry::{
     PaletteDisplayRow, build_palette_display_rows, help_sections, palette_categories,
     resolve_palette_actions,
 };
-use crate::tui::switcher::DraftChoice;
+use crate::tui::switcher::{DraftChoice, WorkspaceTarget};
 use crate::tui::views::{format_bytes, format_duration_clock, panel_block};
 
 pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: &Overlay) {
@@ -162,6 +163,143 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                     Span::raw("              "),
                     Span::styled(" [ Remove ] ", remove_style),
                 ]),
+            ];
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+
+        Overlay::ConfirmDeleteWorkspace {
+            slug: _,
+            name,
+            saved_requests,
+            draft_count,
+            confirm_focused,
+        } => {
+            let modal = fixed_modal_rect(72, 11, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("DELETE WORKSPACE", true, theme);
+            let inner = block.inner(modal).inner(Margin::new(2, 0));
+            frame.render_widget(block, modal);
+
+            let restores_drafts = app.effective_config.restore_drafts.value;
+            let count =
+                |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+            let mut moved = Vec::new();
+            match saved_requests {
+                Some(0) => {}
+                Some(n) => moved.push(count(*n, "saved request")),
+                None => moved.push("all its saved requests".to_string()),
+            }
+            if *draft_count > 0 && restores_drafts {
+                moved.push(count(*draft_count, "draft"));
+            }
+            let mut contents = Vec::new();
+            if !moved.is_empty() {
+                contents.push(format!("Moves {} to the trash.", moved.join(" and ")));
+            }
+            if *draft_count > 0 && !restores_drafts {
+                contents.push(format!(
+                    "{} will be lost (restore_drafts is off).",
+                    count(*draft_count, "draft")
+                ));
+            }
+            let (contents, contents_color) = if contents.is_empty() {
+                (
+                    "It has no saved requests or drafts.".to_string(),
+                    theme.secondary_foreground,
+                )
+            } else {
+                (contents.join(" "), theme.warning)
+            };
+
+            let muted = Style::default().fg(theme.muted);
+            let cancel_style = if *confirm_focused {
+                muted
+            } else {
+                Style::default()
+                    .fg(theme.selection_foreground)
+                    .bg(theme.selection_background)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let delete_style = if *confirm_focused {
+                Style::default()
+                    .fg(theme.selection_foreground)
+                    .bg(theme.error)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.error)
+            };
+            let lines = vec![
+                Line::from(Span::styled(
+                    format!("Delete '{}'?", sanitize_terminal_inline(name)),
+                    Style::default()
+                        .fg(theme.foreground)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(contents, Style::default().fg(contents_color))),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Its cookies are deleted. Execution history is kept.",
+                    muted,
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "Trash: {}",
+                        display_compact_path(&app.ctx.paths.trash_dir())
+                    ),
+                    muted,
+                )),
+            ];
+            // The buttons have their own row, so long paths can never push them out of view
+            let [text_area, buttons_area] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), text_area);
+            let buttons = Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" [ Cancel ] ", cancel_style),
+                Span::raw("              "),
+                Span::styled(" [ Delete ] ", delete_style),
+            ]);
+            frame.render_widget(Paragraph::new(buttons), buttons_area);
+        }
+
+        Overlay::RenameWorkspace {
+            target,
+            name,
+            error,
+        } => {
+            let modal = fixed_modal_rect(64, 7, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("RENAME WORKSPACE", true, theme);
+            let inner = block.inner(modal).inner(Margin::new(2, 0));
+            frame.render_widget(block, modal);
+
+            let unchanged = match target {
+                WorkspaceTarget::Local { slug, .. } => {
+                    format!("Its folder and `--workspace {slug}` stay the same.")
+                }
+                _ => "Its alias and folder stay the same.".to_string(),
+            };
+            let footer = match error {
+                Some(e) => Span::styled(
+                    sanitize_terminal_inline(e),
+                    Style::default().fg(theme.error),
+                ),
+                None => Span::styled(
+                    "Enter rename · Ctrl+U clear · Esc cancel",
+                    Style::default().fg(theme.muted),
+                ),
+            };
+            let lines = vec![
+                Line::from(vec![
+                    Span::styled("Name: ", Style::default().fg(theme.accent)),
+                    Span::styled(
+                        format!("{}_", sanitize_terminal_inline(name)),
+                        Style::default().fg(theme.foreground),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(unchanged, Style::default().fg(theme.muted))),
+                Line::from(footer),
             ];
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }

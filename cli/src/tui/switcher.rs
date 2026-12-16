@@ -18,7 +18,7 @@ use crate::app::projects::{ProjectEntry, unregistered_workspace_id};
 use crate::app::workspace::WorkspaceDocument;
 use crate::app::workspaces::{
     DEFAULT_PERSONAL_NAME, DEFAULT_PERSONAL_SLUG, PersonalWorkspaceInfo, WorkspaceKind,
-    ensure_personal_workspace, personal_workspace_id, slugify_workspace_name,
+    ensure_personal_workspace, personal_workspace_id, workspace_slug_for_name,
 };
 use crate::document::parse_document;
 use crate::error::NuntioError;
@@ -96,7 +96,7 @@ impl HubEntry {
         }
     }
 
-    fn target(&self) -> WorkspaceTarget {
+    pub(crate) fn target(&self) -> WorkspaceTarget {
         match self {
             Self::Local(info) => WorkspaceTarget::Local {
                 slug: info.slug.clone(),
@@ -205,14 +205,20 @@ impl TuiApp {
         };
     }
 
-    /// Keep the highlight on a project whose position in the list may have changed.
-    pub(crate) fn highlight_project(&mut self, project_alias: &str) {
+    /// Keep the highlight on a workspace whose position in the list may have changed.
+    pub(crate) fn highlight_workspace(&mut self, workspace_id: &str) {
         if let Some(idx) = self
             .hub_entries()
             .iter()
-            .position(|e| matches!(e, HubEntry::Project { alias, .. } if alias == project_alias))
+            .position(|e| e.workspace_id() == workspace_id)
         {
             self.project_selected = idx;
+        }
+    }
+
+    pub(crate) fn highlight_project(&mut self, project_alias: &str) {
+        if let Some(id) = self.registry.get(project_alias).map(|e| e.id.clone()) {
+            self.highlight_workspace(&id);
         }
     }
 
@@ -333,7 +339,7 @@ impl TuiApp {
         target
     }
 
-    fn target_workspace_id(&self, target: &WorkspaceTarget) -> String {
+    pub(crate) fn target_workspace_id(&self, target: &WorkspaceTarget) -> String {
         match target {
             WorkspaceTarget::Local { slug, .. } => personal_workspace_id(slug),
             WorkspaceTarget::Registered { alias, .. } => self
@@ -395,7 +401,7 @@ impl TuiApp {
     }
 
     /// Composed drafts of a workspace that is not active.
-    fn stored_drafts(&self, workspace_id: &str) -> Vec<String> {
+    pub(crate) fn stored_drafts(&self, workspace_id: &str) -> Vec<String> {
         if let Some(parked) = self.parked.get(workspace_id) {
             return parked.composed.clone();
         }
@@ -468,7 +474,7 @@ impl TuiApp {
 
     /// Move the active workspace's drafts into a local workspace, creating it if needed.
     fn move_drafts_to_local_workspace(&mut self, display_name: &str) -> Result<(), NuntioError> {
-        let slug = slugify_workspace_name(display_name)?;
+        let slug = workspace_slug_for_name(&self.ctx.paths, display_name)?;
         let id = personal_workspace_id(&slug);
         if self.is_active_workspace(&id) {
             return Err(NuntioError::InvalidArgument(
@@ -556,12 +562,12 @@ impl TuiApp {
                     Some(target) => self
                         .move_drafts_to_local_workspace(&display_name)
                         .map(|()| target),
-                    None => {
-                        slugify_workspace_name(&display_name).map(|slug| WorkspaceTarget::Local {
+                    None => workspace_slug_for_name(&self.ctx.paths, &display_name).map(|slug| {
+                        WorkspaceTarget::Local {
                             slug,
                             name: display_name,
-                        })
-                    }
+                        }
+                    }),
                 };
                 match outcome {
                     Ok(target) => return self.request_workspace_switch(target),
