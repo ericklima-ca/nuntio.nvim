@@ -27,19 +27,29 @@ local function parse_dotenv(content)
   return res
 end
 
---- Find all parent directories from start_dir up to root
+--- Entries that mark the top folder of a project
+local PROJECT_MARKERS = { ".git", "nuntio.toml" }
+
+--- Folders searched for environment files: start_dir up to the top of its project.
+--- Folders above the project are never searched, because their variables and default
+--- headers (which may hold credentials) belong to something else. Outside any project,
+--- only start_dir is searched.
 ---@param start_dir string
 ---@return string[]
-local function get_parent_dirs(start_dir)
+local function get_env_dirs(start_dir)
+  start_dir = vim.fs.normalize(start_dir)
   local dirs = {}
-  local curr = vim.fs.normalize(start_dir)
+  local curr = start_dir
   while curr and curr ~= "" do
     table.insert(dirs, curr)
+    for _, marker in ipairs(PROJECT_MARKERS) do
+      if vim.uv.fs_stat(vim.fs.joinpath(curr, marker)) then return dirs end
+    end
     local parent = vim.fs.dirname(curr)
     if not parent or parent == curr then break end
     curr = parent
   end
-  return dirs
+  return { start_dir }
 end
 
 --- Discover and list available environment names in the directory tree
@@ -48,7 +58,7 @@ end
 function M.list_available_envs(start_dir)
   local dir = start_dir or vim.fn.expand("%:p:h")
   if not dir or dir == "" then dir = vim.uv.cwd() end
-  local dirs = get_parent_dirs(dir)
+  local dirs = get_env_dirs(dir)
 
   local env_set = {}
   for _, d in ipairs(dirs) do
@@ -126,7 +136,7 @@ end
 --- 2. .env files
 --- 3. http-client.env.json ($shared / $kulalaShared then active env)
 --- 4. http-client.private.env.json ($shared / $kulalaShared then active env)
---- Closer files in the directory tree override farther ones.
+--- Closer files in the directory tree override farther ones. Files above the project are ignored.
 ---@param start_dir? string
 ---@param bufnr? integer
 ---@return table<string, any> env_vars
@@ -146,9 +156,9 @@ function M.resolve(start_dir, bufnr)
     env_vars[k] = v
   end
 
-  -- Search parent directories from root DOWN to current dir so closer files win
-  local parent_dirs = get_parent_dirs(dir)
-  -- Reverse so furthest root is processed first
+  -- Search from the project root DOWN to the current dir so closer files win
+  local parent_dirs = get_env_dirs(dir)
+  -- Reverse so the project root is processed first
   local dirs = {}
   for i = #parent_dirs, 1, -1 do
     table.insert(dirs, parent_dirs[i])

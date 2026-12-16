@@ -214,6 +214,7 @@ fn env_layering_and_outer_to_inner_precedence() {
     let root = tmp.path();
     let sub = root.join("services").join("api");
     fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("nuntio.toml"), "").unwrap(); // marks the top of the project
 
     // Outer dir files
     fs::write(
@@ -470,6 +471,42 @@ fn rejects_unsupported_features_and_unresolved_vars_without_leaking_secrets() {
         "leaked secret: {msg_hdr}"
     );
     assert!(msg_hdr.contains("Authorization"), "msg: {msg_hdr}");
+}
+
+#[test]
+fn env_files_above_the_project_are_ignored() {
+    for marker in [Some(".git"), Some("nuntio.toml"), None] {
+        let tmp = TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        let requests = project.join("api");
+        fs::create_dir_all(&requests).unwrap();
+        match marker {
+            Some(".git") => fs::create_dir(project.join(".git")).unwrap(),
+            Some(file) => fs::write(project.join(file), "").unwrap(),
+            None => {}
+        }
+        fs::write(tmp.path().join(".env"), "ABOVE=leaked\n").unwrap();
+        fs::write(
+            tmp.path().join("http-client.env.json"),
+            r#"{"$shared":{"ABOVE_JSON":"leaked","$default_headers":{"X-Above":"leaked"}}}"#,
+        )
+        .unwrap();
+        fs::write(project.join(".env"), "PROJECT=yes\n").unwrap();
+        fs::write(requests.join(".env"), "REQUESTS=yes\n").unwrap();
+
+        let env = resolve_env(&requests, "dev", Some(&BTreeMap::new())).unwrap();
+
+        assert!(env.vars.contains_key("REQUESTS"), "{marker:?}");
+        // Without a marker there is no telling where the project starts
+        assert_eq!(
+            env.vars.contains_key("PROJECT"),
+            marker.is_some(),
+            "{marker:?}"
+        );
+        assert!(!env.vars.contains_key("ABOVE"), "{marker:?}");
+        assert!(!env.vars.contains_key("ABOVE_JSON"), "{marker:?}");
+        assert_eq!(env.header("X-Above"), None, "{marker:?}");
+    }
 }
 
 #[test]

@@ -476,7 +476,9 @@ Format `.http` files via `gq`, `vim.lsp.buf.format()`, `:Nuntio format`, or `:Nu
 
 ## Environments & Secrets
 
-`nuntio.nvim` discovers and merges environment files up the directory tree to the workspace root.
+Environment files are merged from the workspace root down to the request's folder, so closer files win. Files above the workspace root are ignored.
+
+The workspace root is the folder opened in `nuntio tui`. In Neovim and `nuntio run`/`load`, it is the nearest folder containing `.git` or `nuntio.toml`. If there is none, only the request's own folder is searched; add an empty `nuntio.toml` to a parent folder to include its files.
 
 | Format | File Pattern | Typical Use Case |
 | :--- | :--- | :--- |
