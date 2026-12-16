@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nuntio::app::AppContext;
@@ -576,4 +577,105 @@ fn changing_environment_does_not_hide_a_draft() {
     open_folder(&mut app, folder.path());
     choose(&mut app, "Bring it to");
     assert_eq!(selected_url(&app), "https://api.example.com/mine");
+}
+
+#[test]
+fn quitting_takes_two_presses_in_a_row() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, _) = launch_personal(&app_dir);
+
+    press(&mut app, key(KeyCode::Char('q')));
+    assert!(!app.should_quit);
+    assert!(screen(&app).contains("Press q again to quit"));
+
+    // Any other key cancels, so the next `q` only asks again
+    press(&mut app, key(KeyCode::Char('j')));
+    assert!(!screen(&app).contains("again to quit"));
+    press(&mut app, key(KeyCode::Char('q')));
+    assert!(!app.should_quit);
+
+    // So does waiting too long
+    assert!(!app.expire_quit_prompt());
+    app.quit_prompt.as_mut().unwrap().expires_at = Instant::now();
+    assert!(app.expire_quit_prompt());
+    assert!(!screen(&app).contains("again to quit"));
+    press(&mut app, key(KeyCode::Char('q')));
+    app.quit_prompt.as_mut().unwrap().expires_at = Instant::now();
+    press(&mut app, key(KeyCode::Char('q')));
+    assert!(!app.should_quit, "the first press had expired");
+
+    press(&mut app, key(KeyCode::Char('q')));
+    assert!(app.should_quit);
+}
+
+#[test]
+fn quit_key_still_closes_other_screens_with_one_press() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, _) = launch_personal(&app_dir);
+    press(&mut app, key(KeyCode::Char('H')));
+    assert_eq!(app.screen, Screen::History);
+    press(&mut app, key(KeyCode::Char('q')));
+    assert_eq!(app.screen, Screen::Workspace);
+    assert!(app.quit_prompt.is_none());
+}
+
+#[test]
+fn quitting_from_the_palette_is_immediate() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, _) = launch_personal(&app_dir);
+    press(&mut app, key(KeyCode::Char(':')));
+    type_str(&mut app, "quit nuntio");
+    press(&mut app, key(KeyCode::Enter));
+    assert!(app.should_quit);
+}
+
+#[test]
+fn quit_prompt_warns_about_edits_that_would_be_lost() {
+    let app_dir = TempDir::new().unwrap();
+    let folder = project_dir("cart");
+    let (mut app, _) = launch_personal(&app_dir);
+    let prompt = |app: &mut TuiApp| {
+        app.quit_prompt = None;
+        press(app, key(KeyCode::Char('q')));
+        app.quit_prompt.clone().expect("a prompt").text
+    };
+
+    // Drafts are restored on the next launch, so there is nothing to warn about
+    compose_draft(&mut app, "api.example.com/mine");
+    assert_eq!(prompt(&mut app), "Press q again to quit");
+
+    // Edits to a saved request are lost, even after moving to another workspace
+    open_folder(&mut app, folder.path());
+    choose(&mut app, "Keep it in Personal");
+    press(&mut app, ctrl('l'));
+    type_str(&mut app, "/edited");
+    press(&mut app, key(KeyCode::Enter));
+    let warning = "Unsaved edits in 1 request will be lost. Press q again to quit";
+    assert_eq!(prompt(&mut app), warning);
+    assert!(screen(&app).contains(warning));
+    open_hub_entry(&mut app, "Personal");
+    assert_eq!(prompt(&mut app), warning);
+
+    // Saving clears the warning
+    open_folder(&mut app, folder.path());
+    choose(&mut app, "Keep it in Personal");
+    press(&mut app, ctrl('s'));
+    assert_eq!(prompt(&mut app), "Press q again to quit");
+}
+
+#[test]
+fn quit_prompt_counts_drafts_when_they_are_not_restored() {
+    let app_dir = TempDir::new().unwrap();
+    let folder = project_dir("cart");
+    let paths = AppPaths::from_root(app_dir.path());
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(paths.config_file(), "[tui]\nrestore_drafts = false\n").unwrap();
+    let (mut app, _) = launch_personal(&app_dir);
+    compose_draft(&mut app, "api.example.com/mine");
+    open_folder(&mut app, folder.path());
+    choose(&mut app, "Keep it in Personal");
+    compose_draft(&mut app, "api.example.com/other");
+
+    press(&mut app, key(KeyCode::Char('q')));
+    assert!(screen(&app).contains("Unsaved edits in 2 requests will be lost."));
 }

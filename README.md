@@ -705,7 +705,7 @@ Defaults provide explicit **Normal**, **Insert**, and **Jump** modes with Vim-fr
 | `F` / `Space` | Toggle SSE follow-tail (or favorites filter in Workspace) / toggle selected Param or Header enabled/disabled (or pause SSE display while keeping stream open) |
 | `y` / `x` / `*` / `R` | Contextual copy / export raw bytes / toggle favorite / async refresh workspace from disk |
 | `a` / `u` / `U` | Add parameter/header/assertion/override / reset tab draft / reset all unsaved drafts |
-| `?` / `Esc` / `q` | Searchable **Keyboard Shortcuts** palette / close overlay or view / quit (persists sanitized `[Scratchpad]` drafts under `~/.local/state/nuntio/drafts/` when `[tui] restore_drafts = true`; prompts if requests are active) |
+| `?` / `Esc` / `q` | Searchable **Keyboard Shortcuts** palette / close overlay or view / quit (press twice within 2 seconds; warns if unsaved edits would be lost; persists sanitized `[Scratchpad]` drafts under `~/.local/state/nuntio/drafts/` when `[tui] restore_drafts = true`; prompts if requests are active) |
 
 Unsaved drafts belong to the workspace they were written in. Opening another workspace while you have some asks whether to keep them there (default), bring them along, or put them in a new local workspace. Drafts you keep are restored, with their tabs, when you return.
 

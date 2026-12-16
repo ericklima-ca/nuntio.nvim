@@ -222,6 +222,17 @@ impl RequestOverrideStore {
             .is_some()
     }
 
+    /// Number of saved requests with edits, in any project. Edits made to one request in several
+    /// environments count once. Drafts are not included.
+    pub fn edited_saved_requests(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|((_, env, _), ov)| env != ALL_ENVIRONMENTS && !ov.is_empty())
+            .map(|((project_id, _, request_id), _)| (project_id, request_id))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
     /// Forget the overrides of every request in one document, in all environments.
     pub fn forget_document(&mut self, project_id: &str, rel_path: &str) {
         let prefix = format!("{project_id}::{rel_path}::");

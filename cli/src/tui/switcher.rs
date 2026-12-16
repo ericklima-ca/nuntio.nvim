@@ -237,6 +237,12 @@ impl TuiApp {
         }
     }
 
+    /// Unsaved drafts held in memory, across every workspace visited since launch.
+    pub(crate) fn draft_count_in_session(&self) -> usize {
+        let parked: usize = self.parked.values().map(|p| p.composed.len()).sum();
+        self.composed_draft_count() + parked
+    }
+
     // ---- Switching ---------------------------------------------------------------------------
 
     pub fn is_active_workspace(&self, workspace_id: &str) -> bool {
