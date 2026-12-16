@@ -58,39 +58,29 @@
 
 ## Installation
 
-### Quick Interactive Installer (Standalone App, LazyVim, or Both)
-
-Run the installer to interactively choose:
-1. **Standalone app only** (`nuntio` TUI & CLI binary with SHA-256 verification)
-2. **Neovim / LazyVim setup only** (`lua/plugins/nuntio.lua`, never overwrites existing config silently)
-3. **Both** (binary + LazyVim spec pre-wired with `transport = "native"`)
-
-**macOS / Linux:**
+The interactive installer verifies SHA-256 checksums and lets you choose **Standalone app only**, **Neovim / LazyVim only**, or **Both** (pre-wired with `transport = "native"`):
 
 ```bash
+# macOS / Linux (optional flags: --standalone | --lazyvim | --both)
 curl -fsSL https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.sh | bash
 ```
 
-Non-interactive flags: `... | bash -s -- --standalone` (or `--lazyvim`, `--both`, `--version v1.5.0-beta.1`).
-
-**Windows (PowerShell):**
-
 ```powershell
+# Windows PowerShell (optional: -Mode standalone | lazyvim | both)
 irm https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.ps1 | iex
 ```
 
-Non-interactive flags: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.ps1))) -Mode both` (or `standalone` / `lazyvim`).
+For Neovim syntax highlighting, run `:TSInstall http` after `:Lazy sync`.
 
-### Manual Neovim Setup ([lazy.nvim](https://github.com/folke/lazy.nvim) / LazyVim)
-
-Using [lazy.nvim](https://github.com/folke/lazy.nvim) (LazyVim-compatible keymaps):
+<details>
+<summary>Manual Neovim setup (lazy.nvim / LazyVim)</summary>
 
 ```lua
 {
   "ericklima-ca/nuntio.nvim",
   ft = { "http", "rest" },
   cmd = { "Nuntio", "NuntioFormat" },
-  opts = {},
+  opts = {}, -- or { transport = "native" } when `nuntio` binary is installed
   keys = {
     { "<leader>rr", "<cmd>Nuntio run<cr>", desc = "Run HTTP Request", mode = { "n", "v" } },
     { "<leader>ra", "<cmd>Nuntio run_all<cr>", desc = "Run All HTTP Requests" },
@@ -116,11 +106,28 @@ Using [lazy.nvim](https://github.com/folke/lazy.nvim) (LazyVim-compatible keymap
 }
 ```
 
-Install the Tree-sitter `http` grammar for rich syntax highlighting:
+</details>
 
-```vim
-:TSInstall http
+<details>
+<summary>Manual binary downloads &amp; build from source (Cargo)</summary>
+
+Download archives (`Windows x64`, `macOS ARM64/Intel`, `Linux x64/ARM64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/ericklima-ca/nuntio.nvim/releases), or build from source:
+
+```bash
+# Linux / macOS
+cargo install --path cli --locked
 ```
+
+```powershell
+# Windows PowerShell (full HTTP + gRPC; requires Rust MSVC + CMake)
+$env:AWS_LC_SYS_PREBUILT_NASM = "1"
+cargo install --path cli --locked
+
+# Windows HTTP-only (no gRPC, no CMake/NASM needed)
+cargo install --path cli --no-default-features --locked
+```
+
+</details>
 
 ---
 
@@ -637,50 +644,7 @@ GET {{baseUrl}}/products/{{data.sku}}?store={{data.store}}&i={{$iteration}}
 > [!NOTE]
 > The standalone TUI and CLI are currently in **Beta (active development)**. Core workflows are functional, while UI polish, keybindings, and CLI ergonomics continue to evolve. Prebuilt binaries for Windows, macOS, and Linux are built via [`.github/workflows/release.yml`](.github/workflows/release.yml) on `v*` tags (and manual workflow runs), or you can build locally from source with Rust/Cargo.
 
-The repository includes a standalone Rust binary under [cli/](cli/) tested across **Linux, macOS, and Windows**. It consumes the exact same `.http` / `.rest` files and environment hierarchy as `nuntio.nvim`, and also powers Neovim's optional `transport = "native"` backend.
-
-### Install Prebuilt Binaries (Windows, macOS, Linux)
-
-Use the interactive installer ([`install.sh`](install.sh) / [`install.ps1`](install.ps1)), which automatically fetches the latest release archive and verifies its SHA-256 checksum against `SHA256SUMS.txt`:
-
-```bash
-# macOS / Linux (standalone binary only)
-curl -fsSL https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.sh | bash -s -- --standalone
-```
-
-```powershell
-# Windows PowerShell (standalone binary only + adds to User PATH)
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.ps1))) -Mode standalone
-```
-
-Or download the matching archive manually from [GitHub Releases](https://github.com/ericklima-ca/nuntio.nvim/releases) along with `SHA256SUMS.txt`:
-
-- **Windows (x64):** `nuntio-<version>-x86_64-pc-windows-msvc.zip` — extract `nuntio.exe` to a folder on your `PATH` (e.g. `%LOCALAPPDATA%\Programs\nuntio\`) and run `nuntio tui` in Windows Terminal.
-- **macOS (Apple Silicon / Intel):** `nuntio-<version>-aarch64-apple-darwin.tar.gz` or `nuntio-<version>-x86_64-apple-darwin.tar.gz`
-- **Linux (x64 / ARM64):** `nuntio-<version>-x86_64-unknown-linux-gnu.tar.gz` or `nuntio-<version>-aarch64-unknown-linux-gnu.tar.gz`
-
-### Build from Source
-
-**Linux / macOS:**
-
-```bash
-# Install `nuntio` locally to ~/.cargo/bin
-cargo install --path cli --locked
-
-# Or build locally at cli/target/release/nuntio
-cargo build --manifest-path cli/Cargo.toml --release --locked
-```
-
-**Windows (PowerShell):**
-
-```powershell
-# Full build (HTTP + gRPC; uses prebuilt NASM objects for aws-lc-sys — requires Rust MSVC + CMake)
-$env:AWS_LC_SYS_PREBUILT_NASM = "1"
-cargo install --path cli --locked
-
-# Or lightweight HTTP-only build (no gRPC, no CMake/NASM needed)
-cargo install --path cli --no-default-features --locked
-```
+The repository includes a standalone Rust binary under [cli/](cli/) tested across **Linux, macOS, and Windows**. It consumes the exact same `.http` / `.rest` files and environment hierarchy as `nuntio.nvim`, and also powers Neovim's optional `transport = "native"` backend. See [Installation](#installation) for the one-line installer, prebuilt archives, or Cargo build instructions.
 
 ### Launching the Standalone TUI
 
