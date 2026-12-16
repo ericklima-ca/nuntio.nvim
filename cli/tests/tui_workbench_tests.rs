@@ -1527,3 +1527,69 @@ fn pre_send_resolution_error_is_clearly_surfaced_and_headers_never_collide() {
     app.handle_key(key(KeyCode::Char('u')));
     assert!(app.inspected_env.non_os_variables().is_empty());
 }
+
+/// On Windows (and Kitty keyboard protocol), crossterm emits both `KeyEventKind::Press` and
+/// `KeyEventKind::Release` for every keystroke. Release events MUST be ignored so typing and
+/// shortcuts never register twice, while `KeyEventKind::Repeat` still functions normally.
+#[test]
+fn windows_key_release_events_are_ignored_to_prevent_double_typing() {
+    use crossterm::event::{KeyEventKind, KeyEventState};
+
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, _, _) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            workspace_slug: Some("personal".to_string()),
+            ..Default::default()
+        },
+    );
+
+    let send_press_and_release = |app: &mut TuiApp, code: KeyCode, mods: KeyModifiers| {
+        let press = KeyEvent {
+            code,
+            modifiers: mods,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        };
+        let release = KeyEvent {
+            code,
+            modifiers: mods,
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+        };
+        app.handle_key(press);
+        app.handle_key(release);
+    };
+
+    // 1. Open blank request tab (Ctrl+N with Press+Release must create only 1 draft, not 2!)
+    send_press_and_release(&mut app, KeyCode::Char('n'), KeyModifiers::CONTROL);
+    assert_eq!(app.scratchpad_snippets.len(), 1);
+    assert!(app.url_editor.is_some());
+
+    // 2. Type "api.test" with Press+Release per char -> must NOT double to "aappii..tteesstt"
+    for ch in "api.test".chars() {
+        send_press_and_release(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    assert_eq!(app.url_editor.as_ref().unwrap().text, "https://api.test");
+
+    // 3. KeyEventKind::Repeat (holding a key down) still registers normally
+    app.handle_key(KeyEvent {
+        code: KeyCode::Char('!'),
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Repeat,
+        state: KeyEventState::NONE,
+    });
+    assert_eq!(app.url_editor.as_ref().unwrap().text, "https://api.test!");
+
+    // 4. Commit URL (Enter Press+Release) and open Command Palette (`:` Press+Release)
+    send_press_and_release(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.url_editor.is_none());
+    send_press_and_release(&mut app, KeyCode::Char(':'), KeyModifiers::NONE);
+    for ch in "save".chars() {
+        send_press_and_release(&mut app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    match &app.overlay {
+        Some(Overlay::CommandPalette { query, .. }) => assert_eq!(query, "save"),
+        _ => panic!("expected CommandPalette overlay with single-typed query 'save'"),
+    }
+}

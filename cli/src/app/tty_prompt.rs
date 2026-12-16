@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
 use crate::app::sanitize::sanitize_terminal_inline;
@@ -78,7 +78,7 @@ fn read_secret_line(stderr: &mut impl Write) -> Result<String, NuntioError> {
     let mut buf = String::new();
     let res = loop {
         match event::read() {
-            Ok(Event::Key(key)) => {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                     break Err(NuntioError::Cancelled);
                 }
@@ -218,7 +218,7 @@ pub fn pick_request_interactive_tty(doc: &ParsedDocument) -> Result<usize, Nunti
         drawn_lines = lines_out;
 
         match event::read() {
-            Ok(Event::Key(key)) => {
+            Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                     break Err(NuntioError::Cancelled);
                 }

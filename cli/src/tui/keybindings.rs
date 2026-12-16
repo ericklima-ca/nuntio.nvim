@@ -88,6 +88,22 @@ impl KeyChord {
     }
 }
 
+/// Windows reports AltGr as `CONTROL | ALT` alongside the character it produced (e.g. `/` on ABNT2
+/// or `@` on German layouts). Strip both so the character is handled as plain text.
+///
+/// ASCII letters and digits are left alone: AltGr produces symbols and accented letters, so those
+/// are real Ctrl-Alt chords. Stripping them would turn Ctrl-Alt-r into `r` (execute request) and
+/// make custom `Ctrl-Alt-*` bindings unreachable.
+pub fn normalize_altgr(mut ev: KeyEvent) -> KeyEvent {
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    if ev.modifiers.contains(altgr)
+        && matches!(ev.code, KeyCode::Char(c) if !c.is_control() && !c.is_ascii_alphanumeric())
+    {
+        ev.modifiers.remove(altgr);
+    }
+    ev
+}
+
 pub fn parse_key_chord(raw: &str) -> Result<KeyChord, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -552,6 +568,31 @@ impl KeyMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn altgr_symbols_become_plain_text_but_ctrl_alt_chords_survive() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        for c in ['/', '@', '{', '\\', '€', 'ą'] {
+            let ev = normalize_altgr(KeyEvent::new(KeyCode::Char(c), altgr));
+            assert_eq!(ev.code, KeyCode::Char(c));
+            assert_eq!(ev.modifiers, KeyModifiers::NONE, "AltGr symbol {c:?}");
+        }
+
+        // Real chords keep their modifiers, so Ctrl-Alt-r never resolves to `r` (execute request)
+        let km = KeyMap::defaults(true);
+        for c in ['r', 'c', 'R', '1'] {
+            let ev = normalize_altgr(KeyEvent::new(KeyCode::Char(c), altgr));
+            assert_eq!(ev.modifiers, altgr, "Ctrl-Alt chord {c:?}");
+            assert_eq!(km.resolve(ev), None);
+        }
+
+        // A lone Ctrl or Alt is never AltGr
+        for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let ev = normalize_altgr(KeyEvent::new(KeyCode::Char('/'), mods));
+            assert_eq!(ev.modifiers, mods);
+        }
+    }
 
     #[test]
     fn parses_chords_and_detects_custom_conflicts() {

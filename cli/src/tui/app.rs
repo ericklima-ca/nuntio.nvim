@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::app::AppContext;
 use crate::app::config::{
@@ -66,7 +68,7 @@ use crate::tui::file_picker::{
 };
 use crate::tui::json_view::{JsonTableView, JsonTreeState};
 use crate::tui::jump::JumpState;
-use crate::tui::keybindings::{BindableAction, KeyMap};
+use crate::tui::keybindings::{BindableAction, KeyMap, normalize_altgr};
 use crate::tui::layout::{
     LayoutMode, LayoutOrientation, WorkbenchLayoutOptions, WorkspaceLayout,
     compute_workbench_layout,
@@ -2485,6 +2487,17 @@ impl TuiApp {
     /// Primary keyboard event entry point. Strictly separates text-input mode and overlays
     /// from normal navigation so typing NEVER triggers global request execution shortcuts!
     pub fn handle_key(&mut self, ev: KeyEvent) -> Vec<Effect> {
+        // Windows Console / Windows Terminal (and Kitty keyboard protocol) emit `KeyEventKind::Release`
+        // on key-up in addition to `Press`/`Repeat`. Ignore releases so every keypress registers once.
+        if ev.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        let ev = if cfg!(windows) {
+            normalize_altgr(ev)
+        } else {
+            ev
+        };
+
         // Ctrl-C always interrupts/closes safely
         if ev.modifiers.contains(KeyModifiers::CONTROL) && ev.code == KeyCode::Char('c') {
             return self.request_quit();
