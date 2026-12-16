@@ -627,8 +627,11 @@ cargo build --manifest-path cli/Cargo.toml --release --locked
 ### Launching the Standalone TUI
 
 ```bash
-# Launch TUI (restores last safe session if enabled, otherwise opens Project Selector)
+# Launch TUI (restores last safe session if enabled, otherwise opens Welcome & Workspaces hub)
 nuntio tui
+
+# Open a Nuntio-managed Personal local workspace directly (no project required)
+nuntio tui --workspace personal
 
 # Open a directory or single .http/.rest file directly
 nuntio tui ./examples/
@@ -639,46 +642,51 @@ nuntio tui ./examples/ --env staging
 nuntio tui --project catalog
 ```
 
-Execution in the TUI is strictly explicit: browsing requests, switching environments, inspecting history, or restoring a saved session **never** sends HTTP requests.
+Execution in the TUI is strictly explicit: browsing requests, switching tabs, using Jump Mode, saving requests, switching environments, inspecting history, or restoring a saved session **never** sends HTTP requests. Similarly, executing a modified request never saves it implicitly.
 
-### TUI Keyboard Navigation
+### TUI Workbench Keyboard Navigation
 
-Defaults match Vim-friendly and arrow-key navigation (customizable in `~/.config/nuntio/keybindings.toml`; see [examples/config/keybindings.toml](examples/config/keybindings.toml)):
+Defaults provide explicit **Normal**, **Insert**, and **Jump** modes with Vim-friendly and arrow-key navigation (customizable in `~/.config/nuntio/keybindings.toml`; see [examples/config/keybindings.toml](examples/config/keybindings.toml)). Iconography can be configured via `[tui.icons] mode = "nerd" | "unicode" | "ascii" | "none"` in `~/.config/nuntio/config.toml`:
 
 | Key | Action |
 | --- | --- |
 | `j` / `k` / `↑` / `↓` | Move selection or scroll vertically |
 | `h` / `l` / `←` / `→` | Switch inspector tabs or collapse/expand tree nodes |
 | `Tab` / `Shift-Tab` / `1`–`3` | Switch focused panel (Workspace, Request, Response) |
-| `Enter` | Open/inspect selection, toggle tree node, or edit temporary override |
-| `/` | Contextual search (Projects, Workspace, Response, History, SSE Events) |
+| `Ctrl-o` | **Jump Mode** — display unique prefix-free hints over visible targets for 1-key focus (`Esc` cancels; never executes requests) |
+| `:` or `Ctrl-p` then `>` | Open **`Nuntio Commands`** — searchable unified contextual command palette (`Ctrl-g` category filter, flat 4-tier fuzzy search, dimmed unavailable actions with explicit reasons, preserves originating request context) |
 | `Ctrl-p` | Fuzzy-find any request in the workspace |
-| `:` | Open searchable command palette |
+| `Ctrl-n` / `Ctrl-w` | Open new blank request draft tab (auto-opens Personal workspace from Welcome) / close active tab (prompts if modified) |
+| `Ctrl-l` / `m` | Edit URL inline with `{{var}}` autocomplete (secrets always masked) & cURL paste-as-data / pick HTTP or gRPC method |
+| `Ctrl-s` | **Lossless, conflict-aware Save** back to `.http` source (preserves comments, unknown directives, `### Shared`, CRLF/LF, and sibling blocks; detects external edits via SHA-256 and opens `Cancel / Reload / Save as Copy` conflict modal — never silently overwrites) |
+| `\` / `Ctrl-b` / `z` | Toggle Stacked ↔ Side-by-Side layout / toggle Workspace sidebar (Distraction-Free mode) / maximize focused panel |
+| `Alt-1`–`Alt-6` | Switch primary navigation rail destination (`Workspaces`, `Environments`, `History`, `Catalog`, `Sessions`, `Settings`) |
+| `Enter` | Open/inspect selection, toggle tree node, or edit item (`Params`, `Auth`, `Headers`, `Tests`, `Variables`) |
+| `/` | Contextual search (Workspaces, Tree, Response, History, SSE Events) |
 | `r` | Execute selected request explicitly (prompts on chained dependencies, `# @prompt`/`# @secret`, protected environments, or destructive ops) |
 | `c` | Cancel active execution or SSE stream |
 | `A` | Open Active Requests / Streams drawer (`Enter` inspect, `c` cancel selected, `C` cancel all active) |
 | `e` | Open request source at exact line in external editor (`config.general.editor` → `$VISUAL` → `$EDITOR`) |
-| `Ctrl-e` | Open **in-TUI syntax-highlighted multi-line Body Editor** (`Ctrl-s` apply temp override, `Ctrl-f` format JSON, `Ctrl-o` pick file, `Ctrl-z`/`y` undo/redo, `F2`/`Alt-s` cycle syntax; never modifies `.http` files) |
-| `Ctrl-o` / `f` (Body tab) | Open **ergonomic File Upload & Include Picker** (folder browser + `Tab` workspace fuzzy search, file size & MIME auto-detection, relative path formatting; swaps/adds multipart fields or `<`/`<@` includes as temp overrides) |
-| `N` | New in-memory **`[Scratchpad]`** request (Quick Builder or `Ctrl-t` **Paste cURL** import; `d` in Workspace tree removes scratchpad item) |
-| `J` | Open **Cookie Jar Inspector** (`v` reveal/mask values, `/` filter, `d` delete, `D` clear jar, `r` reload) |
+| `Ctrl-e` | Open **in-TUI syntax-highlighted multi-line Body Editor** (`Ctrl-s` apply draft body, `Ctrl-f` format JSON, `Ctrl-o` pick file, `Ctrl-z`/`y` undo/redo, `F2`/`Alt-s` cycle syntax) |
+| `N` | New scratchpad request or **Paste cURL** import (`Ctrl-t` toggles Quick Builder / Paste cURL; parsed strictly as data) |
+| `J` | Open **Workspace & Environment-Isolated Cookie Jar Inspector** (`v` reveal/mask values, `/` filter, `d` delete, `D` clear isolated jar, `r` reload) |
 | `L` (or `r` on `# @load`/`# @scenario`) | Launch **embedded Load Benchmark TUI** (`# @load` / `# @data` / `# @scenario` / `# @load-mix`): edit temporary options in the Request **`Load`** tab (`Enter`/`u`), confirm, and inspect live progress, throughput, latency/TTFB percentiles, histogram, `Scenarios` & `Errors` tabs right in the Response panel (`c` cancel, `y` copy, `x` export JSON) |
-| `O` | Open **OpenAPI / Swagger Explorer** (auto-discovers `openapi.yaml`/`.json` or `[openapi] spec` in `nuntio.toml`; `Enter` generates `[Scratchpad]` request with example JSON body, `Ctrl-y` copies `.http` snippet) |
-| `z` / `[` `]` / `{` `}` | Zoom/maximize focused panel (`z`/`Esc` restore) / resize sidebar width / adjust Request–Response split (mouse drag-resize, hover-scroll, and clickable tabs/rows also supported) |
+| `O` | Open **OpenAPI / Swagger Explorer** (auto-discovers workspace specs or prompts for a local path / `http(s)://` URL; persisted per workspace with offline cache under `~/.cache/nuntio/openapi/`; `Enter` generates draft request, `Ctrl-y` copies `.http`, `Ctrl-r` refreshes, `Ctrl-l` loads another file/URL) |
+| `[` `]` / `{` `}` | Resize sidebar width / adjust Request–Response split (mouse drag-resize, hover-scroll, and clickable chrome/tabs/rows also supported) |
 | `C` | Copy selected request as a POSIX-quoted `curl` command (secrets redacted by default unless `v` revealed) |
 | `E` | Open Environment Manager & variable provenance inspector (`v` temporary secret reveal, `a`/`d`/`X` session overrides; includes `# @env-json-key`/`# @env-header-key` exported vars) |
-| `p` | Open Project Selector (`a` register, `d` remove without deleting files, `.` open CWD; switches use cancellable async workspace indexing) |
+| `p` | Open Welcome & Workspaces Hub (`P` Personal workspace, `a` register project, `d` remove without deleting files, `.` open CWD) |
 | `H` | Open paginated persistent SQLite Execution History (`Enter` inspect read-only, `D` diff) |
 | `S` | Open Settings & configuration provenance (`T` cycle theme live, `t` switch HTTP transport `Native ↔ Curl` explicitly) |
 | `f` / `X` | Open **inline live `jq>` filter bar** pinned above the response (live debounced filtering, `Tab` JSON key autocomplete, `↑`/`↓` saved & recent filters, `PgUp`/`PgDn` scroll response while typing, `Ctrl-s` save, `Enter` keep, `Esc` cancel) / clear filter |
 | `P` / `t` / `b` / `w` | Toggle pretty JSON vs raw / interactive lazy JSON Tree (`Y` copy JSONPath) / JSON Table view (for arrays of objects) / line wrap |
-| `F` / `Space` | Toggle SSE follow-tail (or favorites filter in Workspace) / toggle selected Param or Header enabled/disabled temporarily (or pause SSE display while keeping stream open) |
+| `F` / `Space` | Toggle SSE follow-tail (or favorites filter in Workspace) / toggle selected Param or Header enabled/disabled (or pause SSE display while keeping stream open) |
 | `y` / `x` / `*` / `R` | Contextual copy / export raw bytes / toggle favorite / async refresh workspace from disk |
-| `a` / `u` / `U` | Add temporary override / reset tab override / reset all temporary overrides |
-| `?` / `Esc` / `q` | Contextual help / close overlay or view / quit (prompts if requests are active) |
+| `a` / `u` / `U` | Add parameter/header/assertion/override / reset tab draft / reset all unsaved drafts |
+| `?` / `Esc` / `q` | Searchable **Keyboard Shortcuts** palette / close overlay or view / quit (persists sanitized `[Scratchpad]` drafts under `~/.local/state/nuntio/drafts/` when `[tui] restore_drafts = true`; prompts if requests are active) |
 
-Request Inspector tabs: `Params | Headers | Body | Variables | Preview | Source` (`Body` provides structured multipart upload rows, file-include preview, and syntax-highlighted payloads; `Preview` renders non-mutating `<dynamic: $uuid>` / `<chain: ...>` placeholders and masked headers; `Source` renders syntax-highlighted `.http`/`.rest` source; external edits auto-reload automatically without sending requests).
-Response Inspector tabs: `Body | Headers | Stats | Tests | History | Events` (`Tests` displays `# @assert` pass/fail badges persisted in SQLite v2).
+Request Composer tabs: `Params | Auth | Headers | Body | Tests | Variables | Preview | Source` (`Auth` projects `None` / `Bearer` / `Basic` / `API Key` over standard HTTP headers; `Tests` manages `# @assert` rules directly; `Body` provides structured multipart upload rows, file-include preview, and syntax-highlighted payloads; `Preview` renders non-mutating `<dynamic: $uuid>` / `<chain: ...>` placeholders and masked headers; `Source` renders syntax-highlighted `.http`/`.rest` source).
+Response Workbench tabs: `Body | Headers | Stats | Tests | History | Events` (prominent status pill, timing, payload size, and pass/fail test badges sit in a dedicated status bar outside panel borders).
 
 ### Application Management Commands
 
@@ -956,6 +964,8 @@ Key design decisions for the standalone application are documented under [docs/a
 - [ADR 0006 — Environment Scope, Provenance, and Protection](docs/adr/0006-environment-scope-and-protection.md)
 - [ADR 0007 — First-Class Unary gRPC Requests (Beta)](docs/adr/0007-grpc-unary-requests.md)
 - [ADR 0008 — First-Class Server-Streaming gRPC (Beta)](docs/adr/0008-grpc-server-streaming.md)
+- [ADR 0009 — Standalone Personal Workspaces and Lossless Source Editing](docs/adr/0009-standalone-workspaces-and-lossless-source-editing.md)
+- [ADR 0010 — TUI 2.0 Workbench Shell, Action Registry, Glyphs, and Cookie Isolation](docs/adr/0010-tui-workbench-architecture-and-cookie-isolation.md)
 
 ### Choosing `curl` vs `native` in Neovim
 
