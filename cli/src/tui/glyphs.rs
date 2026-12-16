@@ -459,6 +459,8 @@ pub struct Icons {
     pub nav_settings: &'static str,
     pub caret_open: &'static str,
     pub caret_closed: &'static str,
+    /// Vertical guide linking tree rows to the node they belong to.
+    pub indent_guide: &'static str,
     pub dropdown: &'static str,
     pub send: &'static str,
     pub check: &'static str,
@@ -487,6 +489,11 @@ impl Icons {
             caret_closed: match mode {
                 IconMode::None => "+",
                 _ => Glyph::ChevronRight.str(mode),
+            },
+            indent_guide: match mode {
+                IconMode::Ascii => "|",
+                IconMode::None => " ",
+                _ => "│",
             },
             dropdown: match mode {
                 IconMode::None => "",

@@ -184,13 +184,24 @@ pub struct RequestOverrideStore {
     entries: BTreeMap<(String, String, String), RequestOverride>,
 }
 
+/// Environment under which edits to `[Scratchpad]` drafts are stored.
+const ALL_ENVIRONMENTS: &str = "";
+
+/// Edits are kept per environment, except for drafts: a draft has no saved source to fall back to,
+/// so hiding its edits after an environment change would leave a blank request.
+fn override_key(project_id: &str, env: &str, request_id: &str) -> (String, String, String) {
+    let is_draft = request_id.starts_with(&format!("{project_id}::[Scratchpad]::"));
+    let env = if is_draft { ALL_ENVIRONMENTS } else { env };
+    (
+        project_id.to_string(),
+        env.to_string(),
+        request_id.to_string(),
+    )
+}
+
 impl RequestOverrideStore {
     pub fn get(&self, project_id: &str, env: &str, request_id: &str) -> Option<&RequestOverride> {
-        self.entries.get(&(
-            project_id.to_string(),
-            env.to_string(),
-            request_id.to_string(),
-        ))
+        self.entries.get(&override_key(project_id, env, request_id))
     }
 
     pub fn get_or_create_mut(
@@ -201,30 +212,25 @@ impl RequestOverrideStore {
         fingerprint: &str,
     ) -> &mut RequestOverride {
         self.entries
-            .entry((
-                project_id.to_string(),
-                env.to_string(),
-                request_id.to_string(),
-            ))
+            .entry(override_key(project_id, env, request_id))
             .or_insert_with(|| RequestOverride::new(fingerprint.to_string()))
     }
 
     pub fn reset_request(&mut self, project_id: &str, env: &str, request_id: &str) -> bool {
         self.entries
-            .remove(&(
-                project_id.to_string(),
-                env.to_string(),
-                request_id.to_string(),
-            ))
+            .remove(&override_key(project_id, env, request_id))
             .is_some()
     }
 
+    /// Forget the overrides of every request in one document, in all environments.
+    pub fn forget_document(&mut self, project_id: &str, rel_path: &str) {
+        let prefix = format!("{project_id}::{rel_path}::");
+        self.entries
+            .retain(|(p, _, r), _| !(p == project_id && r.starts_with(&prefix)));
+    }
+
     pub fn cleanup_empty(&mut self, project_id: &str, env: &str, request_id: &str) {
-        let key = (
-            project_id.to_string(),
-            env.to_string(),
-            request_id.to_string(),
-        );
+        let key = override_key(project_id, env, request_id);
         if self
             .entries
             .get(&key)
@@ -236,7 +242,7 @@ impl RequestOverrideStore {
 
     pub fn clear_scope(&mut self, project_id: &str, env: &str) {
         self.entries
-            .retain(|(p, e, _), _| !(p == project_id && e == env));
+            .retain(|(p, e, _), _| !(p == project_id && (e == env || e == ALL_ENVIRONMENTS)));
     }
 }
 
