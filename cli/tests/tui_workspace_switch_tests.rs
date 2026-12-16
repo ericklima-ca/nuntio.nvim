@@ -7,6 +7,7 @@ use std::path::Path;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nuntio::app::AppContext;
 use nuntio::app::drafts::{load_workspace_drafts, save_workspace_drafts};
+use nuntio::app::execution::ExecutionService;
 use nuntio::app::paths::AppPaths;
 use nuntio::app::workspace::discover_workspace;
 use nuntio::tui::action::{Effect, Overlay, Screen};
@@ -504,6 +505,272 @@ fn every_kind_of_workspace_can_be_opened_from_the_list() {
     press(&mut app, key(KeyCode::Enter));
     press(&mut app, key(KeyCode::Enter));
     assert_eq!(active_id(&app), "personal:commerce-apis");
+}
+
+/// Highlight an entry of the Workspaces screen by name.
+fn highlight(app: &mut TuiApp, name: &str) {
+    if app.screen != Screen::ProjectSelector {
+        press(app, key(KeyCode::Char('p')));
+    }
+    for _ in 0..20 {
+        press(app, key(KeyCode::Char('k')));
+    }
+    for _ in 0..20 {
+        if screen(app).contains(&format!("▸ {name}")) {
+            return;
+        }
+        press(app, key(KeyCode::Char('j')));
+    }
+    panic!("'{name}' cannot be highlighted:\n{}", screen(app));
+}
+
+fn create_workspace(app: &mut TuiApp, name: &str) {
+    press(app, key(KeyCode::Char(':')));
+    type_str(app, "create personal");
+    press(app, key(KeyCode::Enter));
+    type_str(app, name);
+    press(app, key(KeyCode::Enter));
+    if asks_about_drafts(app) {
+        choose(app, "Keep it");
+    }
+}
+
+fn confirm_delete(app: &mut TuiApp) {
+    press(app, key(KeyCode::Char('d')));
+    press(app, key(KeyCode::Tab));
+    press(app, key(KeyCode::Enter));
+}
+
+fn trashed(paths: &AppPaths) -> Vec<std::path::PathBuf> {
+    fs::read_dir(paths.trash_dir())
+        .map(|dir| dir.map(|e| e.unwrap().path()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn deleting_the_current_workspace_moves_files_and_drafts_to_the_trash() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, paths) = launch_personal(&app_dir);
+    create_workspace(&mut app, "Tesst");
+    let id = "personal:tesst";
+    let dir = paths.personal_workspace_dir("tesst");
+    fs::write(
+        dir.join("api.http"),
+        "### a\nGET https://a.test\n\n### b\nGET https://b.test\n",
+    )
+    .unwrap();
+    compose_draft(&mut app, "api.example.com/mine?token=sk_literal_secret_42");
+    let cookies = nuntio::cookies::isolated_cookie_jar_path(&paths, id, &app.active_env);
+    fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+    fs::write(&cookies, "secret cookie").unwrap();
+
+    // Cancel is the default, and Esc works too
+    highlight(&mut app, "Tesst");
+    press(&mut app, key(KeyCode::Char('d')));
+    assert!(screen(&app).contains("Moves 2 saved requests and 1 draft to the trash."));
+    press(&mut app, key(KeyCode::Enter));
+    assert!(app.overlay.is_none() && dir.is_dir());
+    press(&mut app, key(KeyCode::Char('d')));
+    press(&mut app, key(KeyCode::Tab));
+    press(&mut app, key(KeyCode::Esc));
+    assert!(app.overlay.is_none() && dir.is_dir());
+
+    confirm_delete(&mut app);
+    assert_eq!(app.screen, Screen::ProjectSelector);
+    assert_eq!(active_id(&app), PERSONAL_ID);
+    assert!(!dir.exists());
+    let list = screen(&app);
+    assert!(list.contains("Moved Tesst to the trash"), "{list}");
+    assert!(!list.contains("Tesst  Local workspace"), "{list}");
+
+    let trash = trashed(&paths);
+    assert_eq!(trash.len(), 1);
+    assert!(trash[0].join("api.http").is_file());
+    let drafts = fs::read_to_string(trash[0].join("unsaved-drafts.http")).unwrap();
+    assert!(drafts.contains("api.example.com/mine"), "{drafts}");
+    assert!(!drafts.contains("sk_literal_secret_42"), "{drafts}");
+
+    // A new workspace with the same name inherits nothing
+    assert!(!cookies.exists());
+    assert!(!app.session.projects.contains_key(id));
+    create_workspace(&mut app, "Tesst");
+    assert_eq!(active_id(&app), id);
+    assert_eq!(app.draft_count_for(id), 0);
+    assert_eq!(app.workspace.as_ref().unwrap().total_requests(), 0);
+}
+
+#[test]
+fn deleting_another_workspace_leaves_the_current_one_alone() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, paths) = launch_personal(&app_dir);
+    create_workspace(&mut app, "Old");
+    create_workspace(&mut app, "Keep");
+    compose_draft(&mut app, "api.example.com/mine");
+
+    highlight(&mut app, "Old");
+    press(&mut app, key(KeyCode::Char('d')));
+    assert!(screen(&app).contains("It has no saved requests or drafts."));
+    press(&mut app, key(KeyCode::Esc));
+    confirm_delete(&mut app);
+
+    assert_eq!(trashed(&paths).len(), 1);
+    assert_eq!(active_id(&app), "personal:keep");
+    assert_eq!(selected_url(&app), "https://api.example.com/mine");
+}
+
+#[tokio::test]
+async fn a_workspace_with_running_requests_cannot_be_deleted() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, paths) = launch_personal(&app_dir);
+    create_workspace(&mut app, "Busy");
+    // Accepts the connection but never answers, so the request keeps running
+    let silent_server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    compose_draft(
+        &mut app,
+        &format!("{}/slow", silent_server.local_addr().unwrap()),
+    );
+    let (events, _keep_open) = tokio::sync::mpsc::channel(8);
+    for effect in app.handle_key(key(KeyCode::Char('r'))) {
+        if let Effect::StartExecution(prepared) = effect {
+            let (live, cancel) = ExecutionService::new(None)
+                .unwrap()
+                .spawn(*prepared, events.clone());
+            app.register_started_execution(live, cancel);
+        }
+    }
+    assert_eq!(app.active_execution_count(), 1);
+
+    // Still true after moving to another workspace
+    for _ in 0..2 {
+        highlight(&mut app, "Busy");
+        press(&mut app, key(KeyCode::Char('d')));
+        assert!(app.overlay.is_none());
+        assert!(screen(&app).contains("Cancel the running requests in Busy first"));
+        press(&mut app, key(KeyCode::Char('P')));
+        if asks_about_drafts(&app) {
+            choose(&mut app, "Keep it");
+        }
+    }
+    assert!(paths.personal_workspace_dir("busy").is_dir());
+}
+
+#[test]
+fn deleting_says_when_drafts_cannot_be_recovered() {
+    let app_dir = TempDir::new().unwrap();
+    let paths = AppPaths::from_root(app_dir.path());
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    fs::write(paths.config_file(), "[tui]\nrestore_drafts = false\n").unwrap();
+    let (mut app, _) = launch_personal(&app_dir);
+    create_workspace(&mut app, "Tesst");
+    compose_draft(&mut app, "api.example.com/mine");
+
+    highlight(&mut app, "Tesst");
+    press(&mut app, key(KeyCode::Char('d')));
+    assert!(screen(&app).contains("1 draft will be lost (restore_drafts is off)."));
+    press(&mut app, key(KeyCode::Esc));
+    confirm_delete(&mut app);
+    assert!(!trashed(&paths)[0].join("unsaved-drafts.http").exists());
+}
+
+#[test]
+fn removing_never_deletes_files_nuntio_does_not_own() {
+    let app_dir = TempDir::new().unwrap();
+    let folder = project_dir("loose");
+    let shop = project_dir("cart");
+    let name = folder.path().file_name().unwrap().to_str().unwrap();
+    let (mut app, paths) = launch_personal(&app_dir);
+    register(&mut app, "shop", shop.path());
+    open_folder(&mut app, folder.path());
+
+    // The open folder cannot be taken off the list, but it can once another one is open
+    highlight(&mut app, name);
+    press(&mut app, key(KeyCode::Char('d')));
+    assert!(app.overlay.is_none());
+    assert_eq!(app.opened_paths.len(), 1);
+    press(&mut app, key(KeyCode::Char('P')));
+    highlight(&mut app, name);
+    press(&mut app, key(KeyCode::Char('d')));
+    assert!(app.opened_paths.is_empty());
+
+    highlight(&mut app, "shop");
+    press(&mut app, key(KeyCode::Char('d')));
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::ConfirmRemoveProject { .. })
+    ));
+    press(&mut app, key(KeyCode::Esc));
+
+    // Personal is always there
+    highlight(&mut app, "Personal");
+    press(&mut app, key(KeyCode::Char('d')));
+    assert!(app.overlay.is_none());
+    assert!(screen(&app).contains("cannot be deleted"));
+
+    assert!(folder.path().join("api.http").is_file());
+    assert!(shop.path().join("api.http").is_file());
+    assert!(paths.personal_workspace_dir("personal").is_dir());
+    assert!(trashed(&paths).is_empty());
+}
+
+#[test]
+fn renaming_a_workspace_keeps_its_drafts_and_folder() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, paths) = launch_personal(&app_dir);
+    create_workspace(&mut app, "tesst");
+    compose_draft(&mut app, "api.example.com/mine");
+
+    highlight(&mut app, "tesst");
+    press(&mut app, key(KeyCode::Char('r')));
+    assert!(screen(&app).contains("Name: tesst_"));
+    assert!(screen(&app).contains("`--workspace tesst` stay the same"));
+
+    // A taken name is refused and can be corrected
+    press(&mut app, ctrl('u'));
+    type_str(&mut app, "personal");
+    press(&mut app, key(KeyCode::Enter));
+    assert!(screen(&app).contains("already called"), "{}", screen(&app));
+    press(&mut app, ctrl('u'));
+    type_str(&mut app, "Quick tests");
+    press(&mut app, key(KeyCode::Enter));
+
+    assert!(app.overlay.is_none());
+    assert!(screen(&app).contains("▸ Quick tests"), "still highlighted");
+    assert_eq!(app.active_project.as_ref().unwrap().name, "Quick tests");
+    assert_eq!(active_id(&app), "personal:tesst");
+    assert_eq!(selected_url(&app), "https://api.example.com/mine");
+    assert!(paths.personal_workspace_dir("tesst").is_dir());
+
+    // The name survives a restart, and so does the draft
+    app.save_session_now();
+    let (mut app, _) = launch_personal(&app_dir);
+    open_hub_entry(&mut app, "Quick tests");
+    assert_eq!(active_id(&app), "personal:tesst");
+    assert_eq!(app.active_project.as_ref().unwrap().name, "Quick tests");
+    assert_eq!(app.draft_count_for("personal:tesst"), 1);
+
+    // The old name is free again and does not lead back to the renamed workspace
+    create_workspace(&mut app, "tesst");
+    assert_eq!(active_id(&app), "personal:tesst-2");
+    assert_eq!(app.draft_count_for("personal:tesst-2"), 0);
+}
+
+#[test]
+fn renaming_a_registered_project_keeps_its_alias_and_files() {
+    let app_dir = TempDir::new().unwrap();
+    let shop = project_dir("cart");
+    let (mut app, _) = launch_personal(&app_dir);
+    register(&mut app, "shop", shop.path());
+
+    highlight(&mut app, "shop");
+    press(&mut app, key(KeyCode::Char('r')));
+    press(&mut app, ctrl('u'));
+    type_str(&mut app, "Web shop");
+    press(&mut app, key(KeyCode::Enter));
+
+    assert!(screen(&app).contains("▸ Web shop  (shop)"));
+    let (app, _) = launch_personal(&app_dir);
+    assert_eq!(app.registry.get("shop").unwrap().name, "Web shop");
+    assert_eq!(fs::read_dir(shop.path()).unwrap().count(), 1);
 }
 
 #[test]

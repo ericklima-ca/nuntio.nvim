@@ -79,7 +79,7 @@ use crate::tui::registry::{
     palette_categories, resolve_palette_actions,
 };
 use crate::tui::switcher::{
-    HubEntry, OpenedPath, ParkedWorkspace, WorkspaceTarget, draft_count_label, path_display_name,
+    OpenedPath, ParkedWorkspace, WorkspaceTarget, draft_count_label, path_display_name,
 };
 use crate::tui::tabs::TabBarState;
 use crate::tui::theme::{IconMode, Theme};
@@ -3471,20 +3471,11 @@ impl TuiApp {
                 }
                 KeyCode::Char('n') => Some(self.open_new_request_tab()),
                 KeyCode::Char('d') => {
-                    match self.selected_hub_entry() {
-                        Some(HubEntry::Project { alias, entry }) => {
-                            self.overlay = Some(Overlay::ConfirmRemoveProject {
-                                alias,
-                                name: entry.name,
-                                path: entry.path,
-                                confirm_focused: false,
-                            });
-                        }
-                        Some(_) => {
-                            self.set_status("Only registered projects can be removed here", false);
-                        }
-                        None => {}
-                    }
+                    self.request_remove_hub_entry();
+                    Some(Vec::new())
+                }
+                KeyCode::Char('r') => {
+                    self.request_rename_hub_entry();
                     Some(Vec::new())
                 }
                 KeyCode::Char('.') => {
@@ -8096,6 +8087,25 @@ impl TuiApp {
                 choices,
                 selected,
             } => self.handle_confirm_switch_key(ev, target, draft_count, choices, selected),
+            Overlay::ConfirmDeleteWorkspace {
+                slug,
+                name,
+                saved_requests,
+                draft_count,
+                confirm_focused,
+            } => self.handle_confirm_delete_key(
+                ev,
+                slug,
+                name,
+                saved_requests,
+                draft_count,
+                confirm_focused,
+            ),
+            Overlay::RenameWorkspace {
+                target,
+                name,
+                error,
+            } => self.handle_rename_workspace_key(ev, target, name, error),
         }
     }
 

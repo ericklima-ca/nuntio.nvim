@@ -7,7 +7,9 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::app::paths::{AppPaths, ensure_private_dir, write_atomic_preserving_mode};
+use serde::Deserialize;
+
+use crate::app::paths::{AppPaths, ensure_private_dir, write_atomic, write_atomic_preserving_mode};
 use crate::app::projects::is_http_file;
 use crate::error::NuntioError;
 
@@ -199,6 +201,174 @@ pub fn list_personal_workspaces(paths: &AppPaths) -> Vec<PersonalWorkspaceInfo> 
     results
 }
 
+/// The folder for a workspace name typed by the user: the local workspace that has this name, or
+/// else one that is not in use. A renamed workspace keeps its folder, so its old name is free to
+/// use again even though the folder that name would normally get is taken.
+pub fn workspace_slug_for_name(paths: &AppPaths, name: &str) -> Result<String, NuntioError> {
+    let base = slugify_workspace_name(name)?;
+    let existing = list_personal_workspaces(paths);
+    let same_name = existing
+        .iter()
+        .find(|ws| ws.name.to_lowercase() == name.trim().to_lowercase())
+        .or_else(|| {
+            existing
+                .iter()
+                .find(|ws| slugify_workspace_name(&ws.name).is_ok_and(|slug| slug == base))
+        });
+    if let Some(ws) = same_name {
+        return Ok(ws.slug.clone());
+    }
+
+    let mut slug = base.clone();
+    let mut n = 2;
+    while existing.iter().any(|ws| ws.slug == slug) {
+        let suffix = format!("-{n}");
+        let keep = base.len().min(48 - suffix.len());
+        slug = format!("{}{suffix}", &base[..keep]);
+        n += 1;
+    }
+    Ok(slug)
+}
+
+/// Change the display name of a local workspace, stored in its `nuntio.toml`.
+///
+/// Its folder keeps its name: the folder is the workspace's identity, which drafts, cookies,
+/// history and `--workspace` refer to. Returns the name as saved.
+pub fn rename_personal_workspace(
+    paths: &AppPaths,
+    slug: &str,
+    new_name: &str,
+) -> Result<String, NuntioError> {
+    let name = validate_display_name(new_name)?;
+    if list_personal_workspaces(paths)
+        .iter()
+        .any(|ws| ws.slug != slug && ws.name.to_lowercase() == name.to_lowercase())
+    {
+        return Err(NuntioError::InvalidArgument(format!(
+            "another local workspace is already called '{name}'"
+        )));
+    }
+    let workspace = ensure_personal_workspace(paths, slug, None)?;
+    let cfg_path = workspace.path.join("nuntio.toml");
+    let raw = fs::read_to_string(&cfg_path).map_err(|e| NuntioError::Io {
+        path: cfg_path.clone(),
+        message: format!("failed to read workspace settings: {e}"),
+    })?;
+    let updated = with_project_name(&raw, &name).ok_or_else(|| NuntioError::Config {
+        path: Some(cfg_path.clone()),
+        message: "could not change the name automatically; edit `name` under [project]".into(),
+    })?;
+    write_atomic_preserving_mode(&cfg_path, updated.as_bytes())?;
+    Ok(name)
+}
+
+/// Check a workspace name typed by the user, returning it trimmed.
+pub fn validate_display_name(raw: &str) -> Result<String, NuntioError> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(NuntioError::InvalidArgument(
+            "workspace name must be between 1 and 64 characters".to_string(),
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// Set `[project] name` in the text of a `nuntio.toml`, leaving comments, formatting and other
+/// settings as they are. Returns `None` if that cannot be done reliably.
+fn with_project_name(raw: &str, name: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Config {
+        project: Option<Project>,
+    }
+    #[derive(Deserialize)]
+    struct Project {
+        name: Option<toml::Spanned<String>>,
+    }
+
+    let value = toml::Value::String(name.to_string());
+    let mut updated = raw.to_string();
+    match toml::from_str::<Config>(raw).ok()?.project {
+        Some(Project { name: Some(old) }) => {
+            updated.replace_range(old.span(), &value.to_string());
+        }
+        Some(Project { name: None }) => {
+            let header = raw.find("[project]")? + "[project]".len();
+            updated.insert_str(header, &format!("\nname = {value}"));
+        }
+        None => {
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(&format!("[project]\nname = {value}\n"));
+        }
+    }
+
+    // Only accept the edit if it changed the name and nothing else
+    let mut expected: toml::Table = toml::from_str(raw).ok()?;
+    expected
+        .entry("project")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()?
+        .insert("name".to_string(), value);
+    (toml::from_str::<toml::Table>(&updated).ok()? == expected).then_some(updated)
+}
+
+/// Move a local workspace to the trash, saving `drafts` next to its files so they can be recovered
+/// too. Returns its new location. Refuses `Personal`, which is recreated whenever it is needed.
+pub fn trash_personal_workspace(
+    paths: &AppPaths,
+    slug: &str,
+    drafts: &[String],
+) -> Result<PathBuf, NuntioError> {
+    let slug = validate_workspace_slug(slug)?;
+    if slug == DEFAULT_PERSONAL_SLUG {
+        return Err(NuntioError::InvalidArgument(
+            "the Personal workspace cannot be deleted".to_string(),
+        ));
+    }
+    let dir = paths.personal_workspace_dir(&slug);
+    // `symlink_metadata` does not follow links, so only a real folder is ever moved
+    if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        return Err(NuntioError::InvalidArgument(format!(
+            "local workspace '{slug}' does not exist"
+        )));
+    }
+
+    let trash = paths.trash_dir();
+    ensure_private_dir(&trash)?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let target = first_free_path(&trash, &format!("{slug}-{stamp}"), "");
+
+    let drafts_file = if drafts.is_empty() {
+        None
+    } else {
+        let file = first_free_path(&dir, "unsaved-drafts", ".http");
+        write_atomic(&file, format!("{}\n", drafts.join("\n\n")).as_bytes())?;
+        Some(file)
+    };
+    if let Err(e) = fs::rename(&dir, &target) {
+        if let Some(file) = drafts_file {
+            let _ = fs::remove_file(file);
+        }
+        return Err(NuntioError::Io {
+            path: dir,
+            message: format!("failed to move the workspace to the trash: {e}"),
+        });
+    }
+    Ok(target)
+}
+
+/// `<dir>/<stem><ext>`, or the first of `<stem>-2<ext>`, `<stem>-3<ext>`… that does not exist.
+fn first_free_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let mut candidate = dir.join(format!("{stem}{ext}"));
+    let mut n = 2;
+    while fs::symlink_metadata(&candidate).is_ok() {
+        candidate = dir.join(format!("{stem}-{n}{ext}"));
+        n += 1;
+    }
+    candidate
+}
+
 fn read_workspace_display_name(dir: &Path) -> Option<String> {
     let cfg_path = dir.join("nuntio.toml");
     let raw = fs::read_to_string(&cfg_path).ok()?;
@@ -304,6 +474,128 @@ pub fn resolve_safe_collection_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renaming_changes_only_the_name_in_nuntio_toml() {
+        let cases = [
+            (
+                "# mine\n[project]\nname = \"old\" # shown in the list\n\n[environments.prod]\nprotected = true\n",
+                "# mine\n[project]\nname = \"New\" # shown in the list\n\n[environments.prod]\nprotected = true\n",
+            ),
+            (
+                "[project]\ndescription = \"d\"\n",
+                "[project]\nname = \"New\"\ndescription = \"d\"\n",
+            ),
+            (
+                "[http]\ntimeout = \"5s\"",
+                "[http]\ntimeout = \"5s\"\n[project]\nname = \"New\"\n",
+            ),
+            ("", "[project]\nname = \"New\"\n"),
+            ("project.name = 'old'\r\n", "project.name = \"New\"\r\n"),
+        ];
+        for (before, after) in cases {
+            assert_eq!(with_project_name(before, "New").as_deref(), Some(after));
+        }
+        // Quotes and backslashes are escaped, and a file that cannot be parsed is left alone
+        let tricky = r#"a "b" \ c"#;
+        let updated = with_project_name("[project]\nname = \"old\"\n", tricky).unwrap();
+        let parsed: toml::Table = toml::from_str(&updated).unwrap();
+        assert_eq!(parsed["project"]["name"].as_str(), Some(tricky));
+        assert_eq!(with_project_name("[project\nname = 1", "New"), None);
+    }
+
+    #[test]
+    fn renaming_keeps_the_folder_and_rejects_bad_or_taken_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        ensure_personal_workspace(&paths, "tesst", Some("tesst")).unwrap();
+        ensure_personal_workspace(&paths, "shop", Some("Shop")).unwrap();
+
+        assert_eq!(
+            rename_personal_workspace(&paths, "tesst", "  Test  ").unwrap(),
+            "Test"
+        );
+        let listed = list_personal_workspaces(&paths);
+        let renamed = listed.iter().find(|ws| ws.name == "Test").unwrap();
+        assert_eq!(renamed.slug, "tesst");
+        assert_eq!(renamed.id, "personal:tesst");
+
+        for bad in ["", "   ", "a\nb", "shop", "PERSONAL"] {
+            assert!(
+                rename_personal_workspace(&paths, "tesst", bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        // Changing only the case of its own name is fine
+        rename_personal_workspace(&paths, "tesst", "TEST").unwrap();
+    }
+
+    #[test]
+    fn a_name_finds_the_workspace_showing_it_not_the_folder_it_once_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        let slug_for = |name: &str| workspace_slug_for_name(&paths, name).unwrap();
+        let long = "a".repeat(48);
+        for slug in ["tesst", long.as_str()] {
+            ensure_personal_workspace(&paths, slug, None).unwrap();
+            assert_eq!(slug_for(slug), slug);
+        }
+        rename_personal_workspace(&paths, "tesst", "Quick tests").unwrap();
+        rename_personal_workspace(&paths, &long, "Short").unwrap();
+
+        assert_eq!(slug_for("quick TESTS"), "tesst");
+        assert_eq!(slug_for("quick-tests"), "tesst");
+        assert_eq!(slug_for("tesst"), "tesst-2");
+        assert_eq!(slug_for(&long), format!("{}-2", "a".repeat(46)));
+        assert_eq!(slug_for("Personal"), "personal");
+        assert_eq!(slug_for("Brand new"), "brand-new");
+    }
+
+    #[test]
+    fn deleting_moves_the_whole_workspace_to_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        for _ in 0..2 {
+            let ws = ensure_personal_workspace(&paths, "tesst", None).unwrap();
+            fs::write(ws.path.join("api.http"), "GET https://example.com\n").unwrap();
+            fs::write(ws.path.join("unsaved-drafts.http"), "# mine\n").unwrap();
+            let draft = "### Draft\nGET https://example.com/draft".to_string();
+
+            let trashed = trash_personal_workspace(&paths, "tesst", &[draft]).unwrap();
+
+            assert!(!ws.path.exists());
+            assert!(trashed.starts_with(paths.trash_dir()));
+            let read = |file: &str| fs::read_to_string(trashed.join(file)).unwrap();
+            assert_eq!(read("api.http"), "GET https://example.com\n");
+            assert_eq!(read("unsaved-drafts.http"), "# mine\n", "not overwritten");
+            assert!(read("unsaved-drafts-2.http").contains("example.com/draft"));
+        }
+        // Deleting the same name twice, even within a second, keeps both
+        assert_eq!(fs::read_dir(paths.trash_dir()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn only_real_local_workspaces_can_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+        ensure_personal_workspace(&paths, "personal", None).unwrap();
+        for slug in ["personal", "missing", "../personal", "..", ""] {
+            assert!(
+                trash_personal_workspace(&paths, slug, &[]).is_err(),
+                "{slug:?}"
+            );
+        }
+        assert!(paths.personal_workspace_dir("personal").is_dir());
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let link = paths.personal_workspace_dir("linked");
+            std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+            assert!(trash_personal_workspace(&paths, "linked", &[]).is_err());
+            assert!(outside.path().is_dir());
+        }
+    }
 
     #[test]
     fn initializes_personal_workspace_lazily_and_rejects_path_traversal() {

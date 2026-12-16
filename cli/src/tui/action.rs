@@ -382,6 +382,20 @@ pub enum Overlay {
         path: String,
         confirm_focused: bool,
     },
+    ConfirmDeleteWorkspace {
+        slug: String,
+        name: String,
+        /// `None` if its files could not be read.
+        saved_requests: Option<usize>,
+        draft_count: usize,
+        /// Conservative default: `false` -> Cancel focused!
+        confirm_focused: bool,
+    },
+    RenameWorkspace {
+        target: WorkspaceTarget,
+        name: String,
+        error: Option<String>,
+    },
     ConfirmQuitActive {
         active_count: usize,
         confirm_focused: bool,

@@ -214,6 +214,11 @@ impl AppPaths {
         self.workspaces_dir().join(slug)
     }
 
+    /// Deleted local workspaces, kept until the user empties it.
+    pub fn trash_dir(&self) -> PathBuf {
+        self.data_dir.join("trash")
+    }
+
     pub fn cookies_dir(&self) -> PathBuf {
         self.data_dir.join("cookies")
     }

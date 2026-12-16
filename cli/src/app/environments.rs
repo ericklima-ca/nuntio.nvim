@@ -305,6 +305,11 @@ impl SessionVarOverrides {
             .remove(&(project_id.to_string(), env_name.to_string()));
     }
 
+    /// Forget a project's variables in every environment.
+    pub fn clear_project(&mut self, project_id: &str) {
+        self.scoped.retain(|(p, _), _| p != project_id);
+    }
+
     pub fn get_scope(&self, project_id: &str, env_name: &str) -> Option<&BTreeMap<String, String>> {
         self.scoped
             .get(&(project_id.to_string(), env_name.to_string()))

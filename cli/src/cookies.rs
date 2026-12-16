@@ -55,12 +55,13 @@ pub fn default_cookie_jar_path(paths: &AppPaths) -> PathBuf {
 /// Uses fixed-length SHA-256 hex prefixes so arbitrary workspace/environment names
 /// cannot escape `paths.cookies_dir()` or collide across contexts.
 pub fn isolated_cookie_jar_path(paths: &AppPaths, workspace_id: &str, env_name: &str) -> PathBuf {
-    let ws_hash = short_scope_hash(workspace_id);
     let env_hash = short_scope_hash(&env_name.trim().to_ascii_lowercase());
-    paths
-        .cookies_dir()
-        .join(ws_hash)
-        .join(format!("{env_hash}.jar"))
+    workspace_cookie_dir(paths, workspace_id).join(format!("{env_hash}.jar"))
+}
+
+/// Folder holding one workspace's cookie jars, one per environment.
+pub fn workspace_cookie_dir(paths: &AppPaths, workspace_id: &str) -> PathBuf {
+    paths.cookies_dir().join(short_scope_hash(workspace_id))
 }
 
 fn short_scope_hash(input: &str) -> String {
