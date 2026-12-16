@@ -57,6 +57,23 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Validate Unix Installer Script
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash -n install.sh
+
+      - name: Validate Windows Installer Script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("install.ps1", [ref]$null, [ref]$errors) | Out-Null
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          Write-Host "install.ps1 syntax OK"
+
       - name: Check Formatting
         run: cargo fmt --manifest-path cli/Cargo.toml -- --check
 

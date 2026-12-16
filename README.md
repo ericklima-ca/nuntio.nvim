@@ -58,6 +58,31 @@
 
 ## Installation
 
+### Quick Interactive Installer (Standalone App, LazyVim, or Both)
+
+Run the installer to interactively choose:
+1. **Standalone app only** (`nuntio` TUI & CLI binary with SHA-256 verification)
+2. **Neovim / LazyVim setup only** (`lua/plugins/nuntio.lua`, never overwrites existing config silently)
+3. **Both** (binary + LazyVim spec pre-wired with `transport = "native"`)
+
+**macOS / Linux:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.sh | bash
+```
+
+Non-interactive flags: `... | bash -s -- --standalone` (or `--lazyvim`, `--both`, `--version v1.5.0-beta.1`).
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.ps1 | iex
+```
+
+Non-interactive flags: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.ps1))) -Mode both` (or `standalone` / `lazyvim`).
+
+### Manual Neovim Setup ([lazy.nvim](https://github.com/folke/lazy.nvim) / LazyVim)
+
 Using [lazy.nvim](https://github.com/folke/lazy.nvim) (LazyVim-compatible keymaps):
 
 ```lua
@@ -616,7 +641,19 @@ The repository includes a standalone Rust binary under [cli/](cli/) tested acros
 
 ### Install Prebuilt Binaries (Windows, macOS, Linux)
 
-Download the matching archive from **GitHub Releases** (tagged `v*` builds) along with `SHA256SUMS.txt`:
+Use the interactive installer ([`install.sh`](install.sh) / [`install.ps1`](install.ps1)), which automatically fetches the latest release archive and verifies its SHA-256 checksum against `SHA256SUMS.txt`:
+
+```bash
+# macOS / Linux (standalone binary only)
+curl -fsSL https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.sh | bash -s -- --standalone
+```
+
+```powershell
+# Windows PowerShell (standalone binary only + adds to User PATH)
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/ericklima-ca/nuntio.nvim/main/install.ps1))) -Mode standalone
+```
+
+Or download the matching archive manually from [GitHub Releases](https://github.com/ericklima-ca/nuntio.nvim/releases) along with `SHA256SUMS.txt`:
 
 - **Windows (x64):** `nuntio-<version>-x86_64-pc-windows-msvc.zip` — extract `nuntio.exe` to a folder on your `PATH` (e.g. `%LOCALAPPDATA%\Programs\nuntio\`) and run `nuntio tui` in Windows Terminal.
 - **macOS (Apple Silicon / Intel):** `nuntio-<version>-aarch64-apple-darwin.tar.gz` or `nuntio-<version>-x86_64-apple-darwin.tar.gz`
