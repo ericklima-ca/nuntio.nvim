@@ -1,0 +1,168 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Version label for manual artifact builds (e.g. v0.1.0-beta.1)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: nuntio.exe
+            archive: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: nuntio
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bin_name: nuntio
+            archive: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: nuntio
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin_name: nuntio
+            archive: tar.gz
+
+    env:
+      CARGO_TERM_COLOR: always
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Determine Version Label
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ inputs.version_label }}" ]]; then
+            VERSION="${{ inputs.version_label }}"
+          else
+            VERSION="dev"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Release Binary
+        run: cargo build --manifest-path cli/Cargo.toml --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke Test Built Binary
+        shell: bash
+        run: |
+          BIN="cli/target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          "$BIN" --version
+          "$BIN" capabilities --json
+
+      - name: Package Archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          ASSET_BASE="nuntio-${VERSION}-${{ matrix.target }}"
+          STAGE="dist/${ASSET_BASE}"
+          mkdir -p "${STAGE}"
+          cp "cli/target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "${STAGE}/"
+          cp README.md LICENSE "${STAGE}/"
+          tar -C dist -czf "dist/${ASSET_BASE}.tar.gz" "${ASSET_BASE}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${ASSET_BASE}.tar.gz" > "${ASSET_BASE}.tar.gz.sha256"
+            else
+              shasum -a 256 "${ASSET_BASE}.tar.gz" > "${ASSET_BASE}.tar.gz.sha256"
+            fi
+          )
+          rm -rf "${STAGE}"
+
+      - name: Package Archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $assetBase = "nuntio-$version-${{ matrix.target }}"
+          $stage = Join-Path "dist" $assetBase
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "cli\target\${{ matrix.target }}\release\${{ matrix.bin_name }}" $stage
+          Copy-Item "README.md", "LICENSE" $stage
+          $zipPath = Join-Path "dist" "$assetBase.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash  $assetBase.zip`n")
+          Remove-Item -Recurse -Force $stage
+
+      - name: Upload Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuntio-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download All Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS
+        shell: bash
+        run: |
+          cd release-assets
+          awk '{ sub(/\r$/, ""); print }' *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -lh
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Nuntio ${TAG}" \
+              --generate-notes \
+              ${PRERELEASE_FLAG}
+          fi

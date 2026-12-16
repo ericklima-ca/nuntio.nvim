@@ -2,15 +2,17 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::app::execution::ExecutionPhase;
 use crate::app::history::format_relative_timestamp;
 use crate::app::sanitize::{sanitize_terminal_inline, sanitize_terminal_text};
 use crate::tui::action::{InputPurpose, Panel, ResponseTab};
 use crate::tui::app::{InspectedResponse, TuiApp};
+use crate::tui::components::{fill_surface, modal_block, render_section_tabs, status_pill};
 use crate::tui::json_view::highlight_json_lines;
 use crate::tui::live_jq::LiveJqStatus;
+use crate::tui::theme::Icons;
 use crate::tui::views::{format_bytes, format_duration_clock, panel_block};
 
 pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -19,85 +21,189 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         return;
     }
     let theme = &app.theme;
+    let icons = Icons::for_mode(app.icon_mode);
     let focused = app.focused_panel == Panel::Response;
+    fill_surface(frame, area, theme.canvas);
 
-    let (mut title, has_events) = match &app.inspected_response {
-        Some(InspectedResponse::Live(id)) => {
-            if let Some(exec) = app.executions.get(id) {
-                let status_part = exec
-                    .display_status()
-                    .unwrap_or_else(|| exec.phase.label().to_string());
-                let time_part = if exec.phase.is_active() {
-                    format_duration_clock(exec.elapsed_ms())
-                } else {
-                    format!("{}ms", exec.elapsed_ms())
-                };
-                let state_extra = if exec.is_sse && exec.phase == ExecutionPhase::Streaming {
-                    " · STREAMING"
-                } else if exec.phase == ExecutionPhase::Cancelled {
-                    " · CANCELLED"
-                } else if matches!(exec.phase, ExecutionPhase::Error(_)) {
-                    " · ERROR"
-                } else {
-                    ""
-                };
-                let test_badge = match &exec.assertions {
-                    Some(a) if a.all_passed() => format!(" · PASS {}/{}", a.passed, a.total),
-                    Some(a) => format!(" · FAIL {}/{}", a.failed, a.total),
-                    None => String::new(),
-                };
-                (
-                    format!(
-                        "RESPONSE · {status_part} · {time_part} · {}{state_extra}{test_badge}",
-                        format_bytes(exec.received_bytes)
-                    ),
-                    exec.is_sse,
-                )
-            } else {
-                ("RESPONSE".to_string(), false)
-            }
-        }
-        Some(InspectedResponse::Historical(detail)) => {
-            let rec = &detail.record;
-            let status_part = match rec.protocol {
-                crate::protocol::Protocol::Grpc => {
-                    if rec.grpc_status.is_some() {
-                        rec.display_status()
+    if area.height < 3 || area.width < 12 {
+        return;
+    }
+
+    let mut header_spans: Vec<Span<'static>> = vec![
+        Span::styled(
+            if focused { "▎ " } else { "  " },
+            Style::default().fg(theme.accent).bg(theme.canvas),
+        ),
+        Span::styled(
+            "RESPONSE",
+            Style::default()
+                .fg(if focused { theme.accent } else { theme.muted })
+                .bg(theme.canvas)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    let has_events = if app.active_pre_send_error().is_some() {
+        header_spans.push(Span::styled("   ", Style::default().bg(theme.canvas)));
+        header_spans.push(status_pill("PRE-SEND ERROR", theme.error, theme));
+        false
+    } else {
+        match &app.inspected_response {
+            Some(InspectedResponse::Live(id)) => {
+                if let Some(exec) = app.executions.get(id) {
+                    let status_part = exec
+                        .display_status()
+                        .unwrap_or_else(|| exec.phase.label().to_string());
+                    let pill_color = if exec.phase == ExecutionPhase::Streaming {
+                        theme.streaming
+                    } else if exec.phase == ExecutionPhase::Cancelled {
+                        theme.warning
+                    } else if matches!(exec.phase, ExecutionPhase::Error(_)) {
+                        theme.error
+                    } else if let Some(rs) = exec.response_status {
+                        theme.response_status_color(rs)
+                    } else if let Some(code) = exec.status {
+                        theme.status_color(code)
                     } else {
-                        rec.completion_state.as_str().to_uppercase()
+                        theme.accent
+                    };
+                    let time_part = if exec.phase.is_active() {
+                        format_duration_clock(exec.elapsed_ms())
+                    } else {
+                        format!("{} ms", exec.elapsed_ms())
+                    };
+                    header_spans.push(Span::styled("   ", Style::default().bg(theme.canvas)));
+                    let pill_text = if exec.is_success_status() && !exec.phase.is_active() {
+                        format!("{} {status_part}", icons.check)
+                    } else {
+                        status_part
+                    };
+                    header_spans.push(status_pill(pill_text, pill_color, theme));
+                    header_spans.push(Span::styled(
+                        format!("   {time_part}   {}", format_bytes(exec.received_bytes)),
+                        Style::default()
+                            .fg(theme.secondary_foreground)
+                            .bg(theme.canvas),
+                    ));
+                    if exec.is_sse && exec.phase == ExecutionPhase::Streaming {
+                        header_spans.push(Span::styled(
+                            "   STREAMING",
+                            Style::default()
+                                .fg(theme.streaming)
+                                .bg(theme.canvas)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else if exec.phase == ExecutionPhase::Cancelled {
+                        header_spans.push(Span::styled(
+                            "   CANCELLED",
+                            Style::default()
+                                .fg(theme.warning)
+                                .bg(theme.canvas)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else if matches!(exec.phase, ExecutionPhase::Error(_)) {
+                        header_spans.push(Span::styled(
+                            "   ERROR",
+                            Style::default()
+                                .fg(theme.error)
+                                .bg(theme.canvas)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    }
+                    if let Some(a) = &exec.assertions {
+                        if a.all_passed() {
+                            header_spans.push(Span::styled(
+                                format!("   {} PASS {}/{}", icons.check, a.passed, a.total),
+                                Style::default()
+                                    .fg(theme.success)
+                                    .bg(theme.canvas)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        } else {
+                            header_spans.push(Span::styled(
+                                format!("   ! FAIL {}/{}", a.failed, a.total),
+                                Style::default()
+                                    .fg(theme.error)
+                                    .bg(theme.canvas)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                    }
+                    exec.is_sse
+                } else {
+                    false
+                }
+            }
+            Some(InspectedResponse::Historical(detail)) => {
+                let rec = &detail.record;
+                let (status_part, pill_color) = match rec.protocol {
+                    crate::protocol::Protocol::Grpc => match rec.grpc_status {
+                        Some(0) => (rec.display_status(), theme.success),
+                        Some(_) => (rec.display_status(), theme.error),
+                        None => (rec.completion_state.as_str().to_uppercase(), theme.error),
+                    },
+                    crate::protocol::Protocol::Http => match rec.status {
+                        Some(code) => (code.to_string(), theme.status_color(code)),
+                        None => (rec.completion_state.as_str().to_uppercase(), theme.error),
+                    },
+                };
+                let dur = rec
+                    .total_ms
+                    .map(|m| format!("{m} ms"))
+                    .unwrap_or_else(|| "-".into());
+                header_spans.push(Span::styled(
+                    " [HISTORY]   ",
+                    Style::default()
+                        .fg(theme.warning)
+                        .bg(theme.canvas)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                header_spans.push(status_pill(status_part, pill_color, theme));
+                header_spans.push(Span::styled(
+                    format!("   {dur}   {}", format_bytes(rec.received_bytes)),
+                    Style::default()
+                        .fg(theme.secondary_foreground)
+                        .bg(theme.canvas),
+                ));
+                if let Some(a) = &rec.assertions {
+                    if a.all_passed() {
+                        header_spans.push(Span::styled(
+                            format!("   {} PASS {}/{}", icons.check, a.passed, a.total),
+                            Style::default().fg(theme.success).bg(theme.canvas),
+                        ));
+                    } else {
+                        header_spans.push(Span::styled(
+                            format!("   ! FAIL {}/{}", a.failed, a.total),
+                            Style::default().fg(theme.error).bg(theme.canvas),
+                        ));
                     }
                 }
-                crate::protocol::Protocol::Http => rec
-                    .status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| rec.completion_state.as_str().to_uppercase()),
-            };
-            let dur = rec
-                .total_ms
-                .map(|m| format!("{m}ms"))
-                .unwrap_or_else(|| "-".into());
-            let test_badge = match &rec.assertions {
-                Some(a) if a.all_passed() => format!(" · PASS {}/{}", a.passed, a.total),
-                Some(a) => format!(" · FAIL {}/{}", a.failed, a.total),
-                None => String::new(),
-            };
-            (
-                format!(
-                    "RESPONSE [HISTORY] · {status_part} · {dur} · {}{test_badge}",
-                    format_bytes(rec.received_bytes)
-                ),
-                false,
-            )
+                false
+            }
+            Some(InspectedResponse::LoadBenchmark(_)) | None => false,
         }
-        Some(InspectedResponse::LoadBenchmark(_)) | None => ("RESPONSE".to_string(), false),
     };
 
     if app.zoomed_panel == Some(Panel::Response) {
-        title.push_str(" [ZOOM · z restore]");
+        header_spans.push(Span::styled(
+            "   [ZOOM · z restore]",
+            Style::default().fg(theme.accent).bg(theme.canvas),
+        ));
     }
-    let block = panel_block(title, focused, theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Row 0: Prominent Response Status Bar
+            Constraint::Length(1), // Row 1: Borderless Response Tabs
+            Constraint::Min(1),    // Row 2+: Body sub-toolbar & content
+        ])
+        .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(header_spans)).style(Style::default().bg(theme.canvas)),
+        layout[0],
+    );
 
     let tabs_slice: &[ResponseTab] = if has_events {
         &ResponseTab::WITH_SSE
@@ -105,26 +211,23 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         &ResponseTab::BASE
     };
 
-    let layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
-
     let resp_is_grpc = app.current_inspected_is_grpc();
-    let tab_titles: Vec<Line<'_>> = tabs_slice
+    let header_count = app.current_response_metadata_rows().len();
+    let tab_labels: Vec<String> = tabs_slice
         .iter()
         .map(|t| {
             if *t == ResponseTab::Tests
                 && let Some(a) = app.current_inspected_assertions()
             {
-                let badge = if a.all_passed() {
+                if a.all_passed() {
                     format!("Tests ({}/{})", a.passed, a.total)
                 } else {
                     format!("Tests ({} FAIL)", a.failed)
-                };
-                Line::from(badge)
+                }
+            } else if *t == ResponseTab::Headers && header_count > 0 {
+                format!("{} {header_count}", t.title_for(resp_is_grpc))
             } else {
-                Line::from(t.title_for(resp_is_grpc))
+                t.title_for(resp_is_grpc).to_string()
             }
         })
         .collect();
@@ -132,18 +235,17 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
         .iter()
         .position(|t| *t == app.response_tab)
         .unwrap_or(0);
-    let tabs = Tabs::new(tab_titles)
-        .select(sel_tab_idx)
-        .style(Style::default().fg(theme.muted))
-        .highlight_style(
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        )
-        .divider(" | ");
-    frame.render_widget(tabs, layout[0]);
+    render_section_tabs(
+        frame,
+        layout[1],
+        &tab_labels,
+        sel_tab_idx,
+        focused,
+        theme.canvas,
+        theme,
+    );
 
-    let body_area = layout[1];
+    let body_area = layout[2];
     match app.response_tab {
         ResponseTab::Body => render_response_body_tab(frame, body_area, app),
         ResponseTab::Headers => render_response_headers_tab(frame, body_area, app),
@@ -157,6 +259,41 @@ pub fn render_response_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp
 fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
 
+    if let Some(err_msg) = app.active_pre_send_error() {
+        let mut lines = vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Cannot send request:",
+                Style::default()
+                    .fg(theme.error)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!("  {}", sanitize_terminal_inline(err_msg)),
+                Style::default().fg(theme.foreground),
+            )),
+            Line::from(""),
+        ];
+        if err_msg.contains("unresolved variable") || err_msg.contains("{{") {
+            lines.push(Line::from(Span::styled(
+                "  Tip: Replace {{variable}} placeholders in Headers / Auth / Params / URL, or define them in Environments (E).",
+                Style::default().fg(theme.muted),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "  Fix the request definition above and press `r` or click `Send` to retry.",
+                Style::default().fg(theme.muted),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(Style::default().bg(theme.canvas)),
+            area,
+        );
+        return;
+    }
+
     let Some(inspected) = &app.inspected_response else {
         let p = Paragraph::new(vec![
             Line::from(""),
@@ -165,10 +302,11 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 Style::default().fg(theme.foreground),
             )),
             Line::from(Span::styled(
-                "  Press `r` to execute the selected request explicitly, or inspect History.",
+                "  Press `r` or click `Send` to execute the selected request explicitly, or inspect History.",
                 Style::default().fg(theme.muted),
             )),
-        ]);
+        ])
+        .style(Style::default().bg(theme.canvas));
         frame.render_widget(p, area);
         return;
     };
@@ -195,7 +333,8 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                         "  Press `c` to cancel.",
                         Style::default().fg(theme.muted),
                     )),
-                ]),
+                ])
+                .style(Style::default().bg(theme.canvas)),
                 area,
             );
             return;
@@ -220,6 +359,7 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                         Style::default().fg(theme.foreground),
                     )),
                 ])
+                .style(Style::default().bg(theme.canvas))
                 .wrap(Wrap { trim: false }),
                 area,
             );
@@ -247,15 +387,42 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     Style::default().fg(theme.muted),
                 )),
             ])
+            .style(Style::default().bg(theme.canvas))
             .wrap(Wrap { trim: false }),
             area,
         );
         return;
     }
 
-    // Optional info strip (gRPC status banner, search bar, filter indicator, truncation warning, JSONPath breadcrumb)
-    let searching = matches!(app.active_input, Some((InputPurpose::ResponseSearch, _)));
+    // Compact Body Sub-Toolbar (`Pretty  Raw  Tree  Table   jq  Search  Copy`)
     let mut banners: Vec<Line<'_>> = Vec::new();
+    let mode_style = |active: bool| {
+        if active {
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted).bg(theme.surface)
+        }
+    };
+    let is_pretty = !app.response_tree_mode && !app.response_table_mode && app.response_pretty;
+    let is_raw = !app.response_tree_mode && !app.response_table_mode && !app.response_pretty;
+    banners.push(Line::from(vec![
+        Span::styled("  Pretty", mode_style(is_pretty)),
+        Span::styled("   ", Style::default().bg(theme.surface)),
+        Span::styled("Raw", mode_style(is_raw)),
+        Span::styled("   ", Style::default().bg(theme.surface)),
+        Span::styled("Tree", mode_style(app.response_tree_mode)),
+        Span::styled("   ", Style::default().bg(theme.surface)),
+        Span::styled("Table", mode_style(app.response_table_mode)),
+        Span::styled(
+            "      jq (f)   Search (/)   Copy (y)   Export (x)",
+            Style::default().fg(theme.muted).bg(theme.surface),
+        ),
+    ]));
+
+    let searching = matches!(app.active_input, Some((InputPurpose::ResponseSearch, _)));
     if let InspectedResponse::Live(id) = inspected
         && let Some(exec) = app.executions.get(id)
         && let Some(code) = exec.grpc_code()
@@ -308,7 +475,6 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
         ]));
     }
-    // Inline live `jq>` filter bar (pinned at top of Response Body — never covers the response!)
     if let Some(jq) = &app.live_jq {
         if let Some(save_name) = &jq.saving_name {
             banners.push(Line::from(vec![
@@ -374,7 +540,7 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                     cursor_ch.to_string(),
                     Style::default()
                         .bg(theme.accent)
-                        .fg(theme.selection_foreground)
+                        .fg(theme.on_accent_fg())
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(after, Style::default().fg(theme.foreground)),
@@ -469,7 +635,10 @@ fn render_response_body_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(banners.len() as u16), Constraint::Min(1)])
             .split(area);
-        frame.render_widget(Paragraph::new(banners), split[0]);
+        frame.render_widget(
+            Paragraph::new(banners).style(Style::default().bg(theme.canvas)),
+            split[0],
+        );
         split[1]
     } else {
         area
@@ -494,7 +663,6 @@ fn render_live_jq_completion_popup(frame: &mut Frame<'_>, content_area: Rect, ap
     let popup_h = (visible_rows as u16) + 2;
     let popup_w = content_area.width.saturating_sub(2).clamp(28, 64);
 
-    // Anchor horizontally near the `jq>` cursor while staying strictly inside `content_area`
     let desired_x = content_area
         .x
         .saturating_add(4 + (jq.cursor_col.min(24) as u16));
@@ -506,11 +674,8 @@ fn render_live_jq_completion_popup(frame: &mut Frame<'_>, content_area: Rect, ap
 
     frame.render_widget(Clear, popup_rect);
     let sel = jq.suggestion_idx.min(total.saturating_sub(1));
-    let title = format!(
-        " KEYS ({}/{total}) · ↑/↓ browse · Tab/Enter insert ",
-        sel + 1
-    );
-    let block = panel_block(title, true, theme);
+    let title = format!("KEYS ({}/{total}) · ↑/↓ browse · Tab/Enter insert", sel + 1);
+    let block = modal_block(title, theme);
     let inner = block.inner(popup_rect);
     frame.render_widget(block, popup_rect);
 
@@ -530,7 +695,7 @@ fn render_live_jq_completion_popup(frame: &mut Frame<'_>, content_area: Rect, ap
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.elevated_surface
             };
             let label_fg = if is_sel {
                 theme.selection_foreground
@@ -539,7 +704,7 @@ fn render_live_jq_completion_popup(frame: &mut Frame<'_>, content_area: Rect, ap
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    if is_sel { "> " } else { "  " },
+                    if is_sel { "▸ " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
@@ -602,13 +767,14 @@ fn render_response_body_content(frame: &mut Frame<'_>, content_area: Rect, app: 
                 Style::default().fg(theme.foreground),
             )));
         }
-        let para =
-            Paragraph::new(lines).scroll((0, app.response_hscroll.min(u16::MAX as usize) as u16));
+        let para = Paragraph::new(lines)
+            .style(Style::default().bg(theme.canvas))
+            .scroll((0, app.response_hscroll.min(u16::MAX as usize) as u16));
         frame.render_widget(para, content_area);
         return;
     }
 
-    // Interactive JSON Tree mode (Section 32)
+    // Interactive JSON Tree mode
     if app.response_tree_mode
         && let Some(tree) = &app.json_tree
     {
@@ -629,11 +795,11 @@ fn render_response_body_content(frame: &mut Frame<'_>, content_area: Rect, app: 
                 let bg = if is_sel {
                     theme.selection_background
                 } else {
-                    theme.background
+                    theme.canvas
                 };
                 let indent = "  ".repeat(r.depth);
                 let caret = if r.is_container {
-                    if r.is_expanded { "v " } else { "> " }
+                    if r.is_expanded { "▾ " } else { "▸ " }
                 } else {
                     "  "
                 };
@@ -675,7 +841,10 @@ fn render_response_body_content(frame: &mut Frame<'_>, content_area: Rect, app: 
                 ListItem::new(Line::from(spans))
             })
             .collect();
-        frame.render_widget(List::new(items), content_area);
+        frame.render_widget(
+            List::new(items).style(Style::default().bg(theme.canvas)),
+            content_area,
+        );
         return;
     }
 
@@ -689,22 +858,22 @@ fn render_response_body_content(frame: &mut Frame<'_>, content_area: Rect, app: 
     if raw_bytes.is_empty() {
         let msg = if let Some(exec) = app.current_inspected_live() {
             if exec.is_sse && exec.phase == ExecutionPhase::Streaming {
-                "Connected to SSE stream — waiting for events…".to_string()
+                "  Connected to SSE stream — waiting for events…".to_string()
             } else if let Some(code) = exec.grpc_code()
                 && code != crate::protocol::GrpcCode::Ok
             {
                 format!(
-                    "(empty response body — {})",
+                    "  (empty response body — {})",
                     crate::protocol::ResponseStatus::Grpc(code).display_name()
                 )
             } else {
-                "(empty response body)".to_string()
+                "  (empty response body)".to_string()
             }
         } else {
-            "(empty response body)".to_string()
+            "  (empty response body)".to_string()
         };
         frame.render_widget(
-            Paragraph::new(msg).style(Style::default().fg(theme.muted)),
+            Paragraph::new(msg).style(Style::default().fg(theme.muted).bg(theme.canvas)),
             content_area,
         );
         return;
@@ -720,25 +889,37 @@ fn render_response_body_content(frame: &mut Frame<'_>, content_area: Rect, app: 
         highlight_json_lines(raw_bytes, app.response_pretty, theme, search_opt)
     {
         highlighted
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut line)| {
+                line.spans.insert(
+                    0,
+                    Span::styled(format!("{:>4}  ", i + 1), Style::default().fg(theme.muted)),
+                );
+                line
+            })
+            .collect()
     } else if let Ok(text) = std::str::from_utf8(raw_bytes) {
         let safe = sanitize_terminal_text(text);
         safe.lines()
-            .map(|l| {
-                Line::from(Span::styled(
-                    l.to_string(),
-                    Style::default().fg(theme.foreground),
-                ))
+            .enumerate()
+            .map(|(i, l)| {
+                Line::from(vec![
+                    Span::styled(format!("{:>4}  ", i + 1), Style::default().fg(theme.muted)),
+                    Span::styled(l.to_string(), Style::default().fg(theme.foreground)),
+                ])
             })
             .collect()
     } else {
-        // Binary content: safe hex+ASCII preview (never decodes arbitrary bytes unsafely)
         render_binary_preview_lines(raw_bytes, theme)
     };
 
-    let mut paragraph = Paragraph::new(lines).scroll((
-        app.response_scroll.min(u16::MAX as usize) as u16,
-        app.response_hscroll.min(u16::MAX as usize) as u16,
-    ));
+    let mut paragraph = Paragraph::new(lines)
+        .style(Style::default().bg(theme.canvas))
+        .scroll((
+            app.response_scroll.min(u16::MAX as usize) as u16,
+            app.response_hscroll.min(u16::MAX as usize) as u16,
+        ));
     if app.response_wrap {
         paragraph = paragraph.wrap(Wrap { trim: false });
     }
@@ -809,21 +990,21 @@ fn render_response_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
         let msg = match &app.inspected_response {
             Some(InspectedResponse::Historical(d)) if !d.record.headers_retained => {
                 if is_grpc {
-                    "Response metadata was not retained (history.store_headers = false by default)."
+                    "  Response metadata was not retained (history.store_headers = false by default)."
                 } else {
-                    "Response headers were not retained (history.store_headers = false by default)."
+                    "  Response headers were not retained (history.store_headers = false by default)."
                 }
             }
             _ => {
                 if is_grpc {
-                    "No response metadata or trailers available."
+                    "  No response metadata or trailers available."
                 } else {
-                    "No response headers available."
+                    "  No response headers available."
                 }
             }
         };
         frame.render_widget(
-            Paragraph::new(msg).style(Style::default().fg(theme.muted)),
+            Paragraph::new(msg).style(Style::default().fg(theme.muted).bg(theme.canvas)),
             area,
         );
         return;
@@ -846,7 +1027,7 @@ fn render_response_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.canvas
             };
             if row.is_section_header {
                 return ListItem::new(Line::from(Span::styled(
@@ -859,7 +1040,7 @@ fn render_response_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
             }
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    if is_sel { "> " } else { "  " },
+                    if is_sel { "▎ " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
@@ -879,7 +1060,10 @@ fn render_response_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
             ]))
         })
         .collect();
-    frame.render_widget(List::new(items), area);
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        area,
+    );
 }
 
 fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -1067,8 +1251,8 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         }
         Some(InspectedResponse::LoadBenchmark(_)) | None => {
             frame.render_widget(
-                Paragraph::new("No execution statistics to display.")
-                    .style(Style::default().fg(theme.muted)),
+                Paragraph::new("  No execution statistics to display.")
+                    .style(Style::default().fg(theme.muted).bg(theme.canvas)),
                 area,
             );
             return;
@@ -1088,7 +1272,10 @@ fn render_response_stats_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ])
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.canvas)),
+        area,
+    );
 }
 
 fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -1101,9 +1288,9 @@ fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         };
         frame.render_widget(
             Paragraph::new(format!(
-                "No `# @assert` assertions evaluated for this response.\nAdd `{example_assert}` in your .http file to see pass/fail badges here."
+                "  No `# @assert` assertions evaluated for this response.\n  Add `{example_assert}` in the Request `Tests` tab or .http file."
             ))
-            .style(Style::default().fg(theme.muted))
+            .style(Style::default().fg(theme.muted).bg(theme.canvas))
             .wrap(Wrap { trim: false }),
             area,
         );
@@ -1122,12 +1309,12 @@ fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
     let overall_label = if summary.all_passed() {
         format!(
-            " PASS  {}/{} assertions passed",
+            "  PASS  {}/{} assertions passed",
             summary.passed, summary.total
         )
     } else {
         format!(
-            " FAIL  {}/{} passed, {} failed",
+            "  FAIL  {}/{} passed, {} failed",
             summary.passed, summary.total, summary.failed
         )
     };
@@ -1137,7 +1324,8 @@ fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Style::default()
                 .fg(overall_color)
                 .add_modifier(Modifier::BOLD),
-        ))),
+        )))
+        .style(Style::default().bg(theme.canvas)),
         split[0],
     );
 
@@ -1159,7 +1347,7 @@ fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.canvas
             };
             let (badge, badge_color) = if res.ok {
                 ("[PASS]", theme.success)
@@ -1168,7 +1356,7 @@ fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             };
             let mut spans = vec![
                 Span::styled(
-                    if is_sel { "> " } else { "  " },
+                    if is_sel { "▎ " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
@@ -1201,15 +1389,18 @@ fn render_response_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ListItem::new(Line::from(spans))
         })
         .collect();
-    frame.render_widget(List::new(items), split[1]);
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        split[1],
+    );
 }
 
 fn render_response_history_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
     if app.request_history_rows.is_empty() {
         frame.render_widget(
-            Paragraph::new("No persisted execution history for this request yet.")
-                .style(Style::default().fg(theme.muted)),
+            Paragraph::new("  No persisted execution history for this request yet.")
+                .style(Style::default().fg(theme.muted).bg(theme.canvas)),
             area,
         );
         return;
@@ -1233,7 +1424,7 @@ fn render_response_history_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.canvas
             };
             let (status_str, status_color) = match rec.protocol {
                 crate::protocol::Protocol::Grpc => match rec.grpc_status {
@@ -1258,7 +1449,7 @@ fn render_response_history_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
             let body_tag = rec.response_body_state.as_str();
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    if is_sel { "> " } else { "  " },
+                    if is_sel { "▎ " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
@@ -1292,15 +1483,18 @@ fn render_response_history_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
         })
         .collect();
 
-    frame.render_widget(List::new(items), area);
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        area,
+    );
 }
 
 fn render_response_events_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
     let Some(exec) = app.current_inspected_live() else {
         frame.render_widget(
-            Paragraph::new("No active SSE stream selected.")
-                .style(Style::default().fg(theme.muted)),
+            Paragraph::new("  No active SSE stream selected.")
+                .style(Style::default().fg(theme.muted).bg(theme.canvas)),
             area,
         );
         return;
@@ -1384,7 +1578,10 @@ fn render_response_events_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ),
         ]));
     }
-    frame.render_widget(Paragraph::new(header_lines), split[0]);
+    frame.render_widget(
+        Paragraph::new(header_lines).style(Style::default().bg(theme.canvas)),
+        split[0],
+    );
 
     if events.is_empty() {
         let msg = if exec.phase == ExecutionPhase::Streaming {
@@ -1395,7 +1592,7 @@ fn render_response_events_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             "  Stream closed with no events."
         };
         frame.render_widget(
-            Paragraph::new(msg).style(Style::default().fg(theme.muted)),
+            Paragraph::new(msg).style(Style::default().fg(theme.muted).bg(theme.canvas)),
             split[1],
         );
         return;
@@ -1415,7 +1612,7 @@ fn render_response_events_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.canvas
             };
             let clock = format_duration_clock(ev.elapsed_ms);
             let id_str = ev.id.as_deref().unwrap_or("-");
@@ -1425,7 +1622,7 @@ fn render_response_events_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    if is_sel { "> " } else { "  " },
+                    if is_sel { "▎ " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
@@ -1456,7 +1653,10 @@ fn render_response_events_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ]))
         })
         .collect();
-    frame.render_widget(List::new(items), split[1]);
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        split[1],
+    );
 
     // Selected event detail pane
     if let Some(ev) = events.get(sel) {

@@ -7,8 +7,14 @@ use ratatui::widgets::{Clear, List, ListItem, Paragraph, Wrap};
 use crate::app::sanitize::sanitize_terminal_inline;
 use crate::tui::action::{Overlay, OverrideEditTarget};
 use crate::tui::app::TuiApp;
+use crate::tui::components::{clip_chars, fill_surface, modal_block, render_h_divider};
 use crate::tui::diff::DiffLineKind;
+use crate::tui::glyphs::Glyph;
 use crate::tui::layout::{centered_rect, fixed_modal_rect};
+use crate::tui::registry::{
+    PaletteDisplayRow, build_palette_display_rows, help_sections, palette_categories,
+    resolve_palette_actions,
+};
 use crate::tui::views::{format_bytes, format_duration_clock, panel_block};
 
 pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: &Overlay) {
@@ -368,7 +374,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         let bg = if is_sel {
                             theme.selection_background
                         } else {
-                            theme.background
+                            theme.elevated_surface
                         };
                         let phase_color = if exec.phase.is_active() {
                             theme.streaming
@@ -419,6 +425,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                                     .bg(bg),
                             ),
                         ]))
+                        .style(Style::default().bg(bg))
                     })
                     .collect();
                 frame.render_widget(List::new(items), split[0]);
@@ -435,6 +442,8 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
 
         Overlay::CookieJar {
             path,
+            scope_label,
+            legacy_jar_exists,
             jar,
             selected,
             reveal_values,
@@ -444,7 +453,8 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
             let modal = centered_rect(86, 76, area);
             frame.render_widget(Clear, modal);
             let title = format!(
-                "COOKIE JAR ({} cookie(s)) · values {}",
+                "COOKIE JAR · {} ({} cookie(s)) · values {}",
+                sanitize_terminal_inline(scope_label),
                 jar.cookies.len(),
                 if *reveal_values {
                     "REVEALED"
@@ -459,7 +469,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
             let split = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(2),
+                    Constraint::Length(if *legacy_jar_exists { 3 } else { 2 }),
                     Constraint::Min(1),
                     Constraint::Length(1),
                 ])
@@ -488,19 +498,21 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         .add_modifier(Modifier::BOLD),
                 ))
             };
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(Span::styled(
-                        format!(
-                            " Jar: {}",
-                            sanitize_terminal_inline(&path.display().to_string())
-                        ),
-                        Style::default().fg(theme.muted),
-                    )),
-                    filter_line,
-                ]),
-                split[0],
-            );
+            let mut top_lines = vec![Line::from(Span::styled(
+                format!(
+                    " Isolated jar: {} (0600 local file — isolated by workspace & environment)",
+                    sanitize_terminal_inline(&path.display().to_string())
+                ),
+                Style::default().fg(theme.muted),
+            ))];
+            if *legacy_jar_exists {
+                top_lines.push(Line::from(Span::styled(
+                    " Note: legacy global nuntio_cookies.jar detected and isolated from workspaces.",
+                    Style::default().fg(theme.warning),
+                )));
+            }
+            top_lines.push(filter_line);
+            frame.render_widget(Paragraph::new(top_lines), split[0]);
 
             let q = filter.trim().to_ascii_lowercase();
             let matching: Vec<(usize, &crate::cookies::StoredCookie)> = jar
@@ -540,7 +552,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         let bg = if is_sel {
                             theme.selection_background
                         } else {
-                            theme.background
+                            theme.elevated_surface
                         };
                         let flags = match (c.secure, c.http_only) {
                             (true, true) => "Sec,Http",
@@ -592,6 +604,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                                     .bg(bg),
                             ),
                         ]))
+                        .style(Style::default().bg(bg))
                     })
                     .collect();
                 frame.render_widget(List::new(items), split[1]);
@@ -714,6 +727,18 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                 ])
                 .split(inner);
 
+            let source_display = {
+                let raw_src = spec.source_path.to_string_lossy();
+                if crate::openapi::is_http_url(&raw_src) {
+                    raw_src.into_owned()
+                } else {
+                    spec.source_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                }
+            };
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled(
@@ -727,16 +752,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         Style::default().fg(theme.foreground),
                     ),
                     Span::styled(
-                        format!(
-                            "   [{}]",
-                            sanitize_terminal_inline(
-                                &spec
-                                    .source_path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                            )
-                        ),
+                        format!("   [{}]", sanitize_terminal_inline(&source_display)),
                         Style::default().fg(theme.muted),
                     ),
                 ])),
@@ -785,7 +801,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         let bg = if is_sel {
                             theme.selection_background
                         } else {
-                            theme.background
+                            theme.elevated_surface
                         };
                         let dep_tag = if ep.deprecated { " [DEP]" } else { "" };
                         ListItem::new(Line::from(vec![
@@ -812,6 +828,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                             ),
                             Span::styled(dep_tag, Style::default().fg(theme.warning).bg(bg)),
                         ]))
+                        .style(Style::default().bg(bg))
                     })
                     .collect();
                 frame.render_widget(List::new(items), panes[0]);
@@ -935,10 +952,200 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
 
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    " Type to filter · Up/Down Select · PgUp/PgDn Scroll details · Enter Open in [Scratchpad] · Ctrl-y Copy .http · Esc Close",
+                    " ↑/↓ Select · Enter Open · Ctrl-y Copy · Ctrl-r Refresh · Ctrl-l Load · Esc Close",
                     Style::default().fg(theme.muted),
                 ))),
                 vsplit[2],
+            );
+        }
+
+        Overlay::OpenApiImport {
+            input,
+            loading,
+            error,
+        } => {
+            let modal = fixed_modal_rect(80, 15, area);
+            frame.render_widget(Clear, modal);
+            fill_surface(frame, modal, theme.elevated_surface);
+            let icon = Glyph::ApiCatalog.str(app.icon_mode);
+            let title = if icon.is_empty() {
+                "IMPORT OPENAPI / SWAGGER SPEC".to_string()
+            } else {
+                format!("{icon} IMPORT OPENAPI / SWAGGER SPEC")
+            };
+            let block = modal_block(title, theme);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+            fill_surface(frame, inner, theme.elevated_surface);
+
+            let rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1), // Subtitle
+                    Constraint::Length(1), // Spacer
+                    Constraint::Length(1), // Input box
+                    Constraint::Length(1), // Spacer
+                    Constraint::Length(4), // Examples / Status
+                    Constraint::Min(2),    // Error or hints
+                    Constraint::Length(1), // Footer
+                ])
+                .split(inner);
+
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    " Enter a local .yaml/.json file path or an http(s):// OpenAPI/Swagger URL:",
+                    Style::default().fg(theme.secondary_foreground),
+                )))
+                .style(Style::default().bg(theme.elevated_surface)),
+                rows[0],
+            );
+
+            // Input field with subtle horizontal scroll for long URLs
+            let input_w = rows[2].width.saturating_sub(6) as usize;
+            let clean_in = sanitize_terminal_inline(input);
+            let visible_in: String = {
+                let chars: Vec<char> = clean_in.chars().collect();
+                if chars.len() > input_w && input_w > 1 {
+                    let start = chars.len() - (input_w - 1);
+                    let mut s = String::from("...");
+                    s.extend(&chars[start.saturating_add(2)..]);
+                    s
+                } else {
+                    clean_in
+                }
+            };
+            let input_line = if *loading {
+                let spin = Glyph::Streaming.str(app.icon_mode);
+                let prefix = if spin.is_empty() {
+                    " * ".to_string()
+                } else {
+                    format!(" {spin} ")
+                };
+                Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(theme.streaming)
+                            .bg(theme.input_background)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        visible_in,
+                        Style::default()
+                            .fg(theme.foreground)
+                            .bg(theme.input_background),
+                    ),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled(
+                        " > ",
+                        Style::default()
+                            .fg(theme.accent)
+                            .bg(theme.input_background)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        visible_in,
+                        Style::default()
+                            .fg(theme.foreground)
+                            .bg(theme.input_background),
+                    ),
+                    Span::styled(
+                        "_",
+                        Style::default()
+                            .fg(theme.accent)
+                            .bg(theme.input_background)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ])
+            };
+            frame.render_widget(
+                Paragraph::new(input_line).style(Style::default().bg(theme.input_background)),
+                rows[2],
+            );
+
+            let info_lines = if *loading {
+                vec![
+                    Line::from(Span::styled(
+                        " Fetching remote specification (timeout 15s, max 10 MiB)...",
+                        Style::default()
+                            .fg(theme.streaming)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        " Relative server URLs are automatically resolved against the spec host.",
+                        Style::default().fg(theme.muted),
+                    )),
+                ]
+            } else {
+                vec![
+                    Line::from(Span::styled(
+                        " Examples:",
+                        Style::default()
+                            .fg(theme.muted)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(Span::styled(
+                        "   https://httpbin.org/spec.json",
+                        Style::default().fg(theme.secondary_foreground),
+                    )),
+                    Line::from(Span::styled(
+                        "   https://petstore3.swagger.io/api/v3/openapi.json",
+                        Style::default().fg(theme.secondary_foreground),
+                    )),
+                    Line::from(Span::styled(
+                        "   ./openapi.yaml  or  /path/to/swagger.json",
+                        Style::default().fg(theme.secondary_foreground),
+                    )),
+                ]
+            };
+            frame.render_widget(
+                Paragraph::new(info_lines).style(Style::default().bg(theme.elevated_surface)),
+                rows[4],
+            );
+
+            if let Some(err) = error {
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::styled(
+                            " Error: ",
+                            Style::default()
+                                .fg(theme.error)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            sanitize_terminal_inline(err),
+                            Style::default().fg(theme.error),
+                        ),
+                    ]))
+                    .wrap(Wrap { trim: false })
+                    .style(Style::default().bg(theme.elevated_surface)),
+                    rows[5],
+                );
+            } else {
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        " Tip: You can also set `[openapi] spec = \"...\"` in nuntio.toml.",
+                        Style::default().fg(theme.muted),
+                    )))
+                    .style(Style::default().bg(theme.elevated_surface)),
+                    rows[5],
+                );
+            }
+
+            let footer = if *loading {
+                " Fetching... · Esc Close"
+            } else {
+                " Enter Load spec · Ctrl-u Clear · Ctrl-w Delete word · Esc Cancel"
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    footer,
+                    Style::default().fg(theme.muted),
+                )))
+                .style(Style::default().bg(theme.elevated_surface)),
+                rows[6],
             );
         }
 
@@ -1024,6 +1231,14 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         format!("{}_", sanitize_terminal_inline(query)),
                         Style::default().fg(theme.foreground),
                     ),
+                    Span::styled(
+                        if query.is_empty() {
+                            "   (type > for commands)"
+                        } else {
+                            ""
+                        },
+                        Style::default().fg(theme.muted),
+                    ),
                 ])),
                 split[0],
             );
@@ -1042,7 +1257,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                     let bg = if is_sel {
                         theme.selection_background
                     } else {
-                        theme.background
+                        theme.elevated_surface
                     };
                     ListItem::new(Line::from(vec![
                         Span::styled(
@@ -1074,78 +1289,357 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                             Style::default().fg(theme.muted).bg(bg),
                         ),
                     ]))
+                    .style(Style::default().bg(bg))
                 })
                 .collect();
             frame.render_widget(List::new(items), split[1]);
         }
 
-        Overlay::CommandPalette { query, selected } => {
-            let modal = centered_rect(68, 65, area);
+        Overlay::CommandPalette {
+            query,
+            selected,
+            category_index,
+            shortcuts_only,
+            context,
+        } => {
+            let cats = palette_categories(app, context, *shortcuts_only);
+            let cat_filter = (*category_index)
+                .checked_sub(1)
+                .and_then(|i| cats.get(i).copied());
+            let items_resolved =
+                resolve_palette_actions(app, context, query, cat_filter, *shortcuts_only);
+            let modal = centered_rect(74, 74, area);
             frame.render_widget(Clear, modal);
-            let block = panel_block("COMMAND PALETTE", true, theme);
+            fill_surface(frame, modal, theme.elevated_surface);
+
+            let actions_glyph = Glyph::Actions.str(app.icon_mode);
+            let heading = if *shortcuts_only {
+                "Keyboard Shortcuts"
+            } else {
+                "Nuntio Commands"
+            };
+            let pane_label = context.pane_label();
+            let header_title = if actions_glyph.is_empty() {
+                format!("{heading} · {pane_label}")
+            } else {
+                format!("{actions_glyph} {heading} · {pane_label}")
+            };
+            let block = modal_block(header_title, theme);
             let inner = block.inner(modal);
             frame.render_widget(block, modal);
+            fill_surface(frame, inner, theme.elevated_surface);
+
+            if inner.height < 7 || inner.width < 24 {
+                return;
+            }
 
             let split = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(2), Constraint::Min(1)])
+                .constraints([
+                    Constraint::Length(1), // Row 0: Search prompt (zero inline suggestions)
+                    Constraint::Length(1), // Row 1: Category filter pills + live count
+                    Constraint::Length(1), // Row 2: Top rule
+                    Constraint::Min(1),    // Row 3: Grouped browse / flat ranked search list
+                    Constraint::Length(1), // Row 4: Bottom rule
+                    Constraint::Length(1), // Row 5: Description OR warning unavailability reason
+                    Constraint::Length(1), // Row 6: Key hints footer
+                ])
                 .split(inner);
 
+            // Row 0: Clean search prompt (no inline autocomplete suggestions while typing)
+            let mut search_spans = vec![Span::styled(
+                " ",
+                Style::default().bg(theme.input_background),
+            )];
+            if let Some(g) = Glyph::Search.prefix_span(app.icon_mode, theme, theme.input_background)
+            {
+                search_spans.push(g);
+            }
+            if query.is_empty() {
+                search_spans.push(Span::styled(
+                    if *shortcuts_only {
+                        "Search shortcuts..."
+                    } else {
+                        "Search commands..."
+                    },
+                    Style::default().fg(theme.muted).bg(theme.input_background),
+                ));
+            } else {
+                search_spans.push(Span::styled(
+                    format!("{}_", sanitize_terminal_inline(query)),
+                    Style::default()
+                        .fg(theme.foreground)
+                        .bg(theme.input_background)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
             frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        " : ",
-                        Style::default()
-                            .fg(theme.accent)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{}_", sanitize_terminal_inline(query)),
-                        Style::default().fg(theme.foreground),
-                    ),
-                ])),
+                Paragraph::new(Line::from(search_spans))
+                    .style(Style::default().bg(theme.input_background)),
                 split[0],
             );
 
-            let cmds = app.filtered_palette_commands(query);
-            let sel = (*selected).min(cmds.len().saturating_sub(1));
-            let vh = split[1].height as usize;
-            let scroll = if vh > 0 && sel >= vh { sel - vh + 1 } else { 0 };
-            let items: Vec<ListItem<'_>> = cmds
-                .iter()
-                .enumerate()
-                .skip(scroll)
-                .take(vh.max(1))
-                .map(|(i, cmd)| {
-                    let is_sel = i == sel;
-                    let bg = if is_sel {
-                        theme.selection_background
+            // Row 1: Category filter strip (` All  Request  Response ... `) + right-aligned count
+            let count_label = if query.trim().is_empty() {
+                if *shortcuts_only {
+                    format!("{} shortcuts ", items_resolved.len())
+                } else {
+                    format!("{} commands ", items_resolved.len())
+                }
+            } else {
+                format!("{} matches ", items_resolved.len())
+            };
+            let count_w = count_label.chars().count();
+            let tabs_budget = (split[1].width as usize).saturating_sub(count_w + 2);
+            let mut cat_spans = vec![Span::styled(
+                " ",
+                Style::default().bg(theme.elevated_surface),
+            )];
+            let mut used_cat_w = 1usize;
+
+            let push_pill =
+                |spans: &mut Vec<Span<'static>>, used: &mut usize, label: &str, active: bool| {
+                    let text = format!(" {label} ");
+                    let w = text.chars().count();
+                    if *used + w + 1 > tabs_budget {
+                        return;
+                    }
+                    let style = if active {
+                        Style::default()
+                            .fg(theme.accent)
+                            .bg(theme.selection_background)
+                            .add_modifier(Modifier::BOLD)
                     } else {
-                        theme.background
+                        Style::default().fg(theme.muted).bg(theme.elevated_surface)
                     };
-                    ListItem::new(Line::from(vec![
-                        Span::styled(
-                            if is_sel { "> " } else { "  " },
-                            Style::default().fg(theme.accent).bg(bg),
-                        ),
-                        Span::styled(
-                            format!("{:<40}", cmd.name),
-                            Style::default()
-                                .fg(if is_sel {
-                                    theme.selection_foreground
+                    spans.push(Span::styled(text, style));
+                    spans.push(Span::styled(
+                        " ",
+                        Style::default().bg(theme.elevated_surface),
+                    ));
+                    *used += w + 1;
+                };
+            let total_tabs = cats.len() + 1;
+            let active_tab = (*category_index) % total_tabs;
+            for offset in 0..total_tabs {
+                let idx = (active_tab + offset) % total_tabs;
+                let label = if idx == 0 {
+                    "All"
+                } else {
+                    cats[idx - 1].label()
+                };
+                push_pill(&mut cat_spans, &mut used_cat_w, label, offset == 0);
+            }
+            let cat_pad = (split[1].width as usize)
+                .saturating_sub(used_cat_w + count_w)
+                .max(1);
+            cat_spans.push(Span::styled(
+                " ".repeat(cat_pad),
+                Style::default().bg(theme.elevated_surface),
+            ));
+            cat_spans.push(Span::styled(
+                count_label,
+                Style::default().fg(theme.muted).bg(theme.elevated_surface),
+            ));
+            frame.render_widget(
+                Paragraph::new(Line::from(cat_spans))
+                    .style(Style::default().bg(theme.elevated_surface)),
+                split[1],
+            );
+
+            // Row 2: Hairline divider
+            render_h_divider(frame, split[2], theme.border, theme.elevated_surface);
+
+            // Row 3: Command list (grouped when browsing All with empty query; flat ranked when typing)
+            let sel = (*selected).min(items_resolved.len().saturating_sub(1));
+            let (rows, selected_visual_row) =
+                build_palette_display_rows(&items_resolved, query, cat_filter, sel);
+
+            if rows.is_empty() {
+                frame.render_widget(
+                    Paragraph::new("  No matching commands. Press Backspace or Ctrl-u to clear.")
+                        .style(Style::default().fg(theme.muted).bg(theme.elevated_surface)),
+                    split[3],
+                );
+            } else {
+                let vh = split[3].height as usize;
+                let scroll = if vh > 0 && selected_visual_row >= vh {
+                    selected_visual_row - vh + 1
+                } else {
+                    0
+                };
+                let avail_w = split[3].width as usize;
+                let list_items: Vec<ListItem<'_>> = rows
+                    .iter()
+                    .skip(scroll)
+                    .take(vh.max(1))
+                    .map(|row| match row {
+                        PaletteDisplayRow::Header(title) => {
+                            let is_preferred = *title == context.preferred_category().header();
+                            ListItem::new(Line::from(vec![Span::styled(
+                                format!("  {title}"),
+                                Style::default()
+                                    .fg(if is_preferred {
+                                        theme.accent
+                                    } else {
+                                        theme.dimmed
+                                    })
+                                    .bg(theme.elevated_surface)
+                                    .add_modifier(Modifier::BOLD),
+                            )]))
+                        }
+                        PaletteDisplayRow::Action { action_index, item } => {
+                            let is_sel = *action_index == sel;
+                            let bg = if is_sel {
+                                theme.selection_background
+                            } else {
+                                theme.elevated_surface
+                            };
+                            let bar_fg = if !item.available {
+                                theme.dimmed
+                            } else {
+                                theme.accent
+                            };
+                            let mut spans = vec![Span::styled(
+                                if is_sel { "▎ " } else { "  " },
+                                Style::default().fg(bar_fg).bg(bg),
+                            )];
+                            let mut used_w = 2usize;
+                            if item.available {
+                                if let Some(g) =
+                                    item.spec.glyph.prefix_span(app.icon_mode, theme, bg)
+                                {
+                                    used_w += g.width();
+                                    spans.push(g);
+                                }
+                            } else if let Some(g) =
+                                item.spec
+                                    .glyph
+                                    .prefix_span_colored(app.icon_mode, theme.dimmed, bg)
+                            {
+                                used_w += g.width();
+                                spans.push(g);
+                            }
+
+                            let shortcut = item.shortcut.as_str();
+                            let shortcut_w = if shortcut.is_empty() {
+                                0
+                            } else {
+                                Span::raw(shortcut).width() + 2
+                            };
+                            let title_budget = avail_w
+                                .saturating_sub(used_w)
+                                .saturating_sub(shortcut_w)
+                                .saturating_sub(2);
+                            let clipped_title = clip_chars(item.spec.title, title_budget);
+                            let title_w = Span::raw(clipped_title.as_str()).width();
+                            let title_fg = if !item.available {
+                                theme.dimmed
+                            } else if is_sel {
+                                theme.selection_foreground
+                            } else {
+                                theme.foreground
+                            };
+                            spans.push(Span::styled(
+                                clipped_title,
+                                Style::default().fg(title_fg).bg(bg).add_modifier(
+                                    if is_sel && item.available {
+                                        Modifier::BOLD
+                                    } else {
+                                        Modifier::empty()
+                                    },
+                                ),
+                            ));
+                            if !shortcut.is_empty() {
+                                let pad =
+                                    avail_w.saturating_sub(used_w + title_w + shortcut_w).max(1);
+                                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+                                let key_fg = if !item.available {
+                                    theme.dimmed
+                                } else if is_sel {
+                                    theme.accent
                                 } else {
-                                    theme.foreground
-                                })
-                                .bg(bg),
+                                    theme.secondary_foreground
+                                };
+                                spans.push(Span::styled(
+                                    format!("{shortcut}  "),
+                                    Style::default().fg(key_fg).bg(bg).add_modifier(
+                                        if item.available {
+                                            Modifier::BOLD
+                                        } else {
+                                            Modifier::empty()
+                                        },
+                                    ),
+                                ));
+                            }
+                            ListItem::new(Line::from(spans))
+                        }
+                    })
+                    .collect();
+                frame.render_widget(
+                    List::new(list_items).style(Style::default().bg(theme.elevated_surface)),
+                    split[3],
+                );
+            }
+
+            // Row 4: Bottom rule
+            render_h_divider(frame, split[4], theme.border, theme.elevated_surface);
+
+            // Row 5: Contextual description OR warning unavailability reason
+            let (desc_text, desc_fg) = match items_resolved.get(sel) {
+                Some(item) if !item.available => {
+                    let warn_glyph = Glyph::Conflict.str(app.icon_mode);
+                    let prefix = if warn_glyph.is_empty() {
+                        "  Unavailable: ".to_string()
+                    } else {
+                        format!("  {warn_glyph} ")
+                    };
+                    (
+                        format!(
+                            "{prefix}{}",
+                            item.unavailable_reason
+                                .unwrap_or("Unavailable in this context")
                         ),
-                        Span::styled(
-                            format!("[{}]", cmd.shortcut),
-                            Style::default().fg(theme.accent).bg(bg),
-                        ),
-                    ]))
-                })
-                .collect();
-            frame.render_widget(List::new(items), split[1]);
+                        theme.warning,
+                    )
+                }
+                Some(item) => {
+                    let confirm = if item.spec.requires_confirmation {
+                        " · confirmation required"
+                    } else {
+                        ""
+                    };
+                    (
+                        format!("  {}{confirm}", item.spec.description),
+                        theme.secondary_foreground,
+                    )
+                }
+                None => (String::new(), theme.muted),
+            };
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    clip_chars(&desc_text, split[5].width as usize),
+                    Style::default().fg(desc_fg).bg(theme.elevated_surface),
+                ))
+                .style(Style::default().bg(theme.elevated_surface)),
+                split[5],
+            );
+
+            // Row 6: Compact footer hints
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        "  ↑↓/Tab Navigate · Enter Execute · Ctrl-g Category · Esc Close",
+                        Style::default().fg(theme.muted).bg(theme.elevated_surface),
+                    ),
+                    Span::styled(
+                        format!("   [icons: {}]", app.icon_mode.as_str()),
+                        Style::default().fg(theme.dimmed).bg(theme.elevated_surface),
+                    ),
+                ]))
+                .style(Style::default().bg(theme.elevated_surface)),
+                split[6],
+            );
         }
 
         Overlay::FilterEditor {
@@ -1231,7 +1725,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                     let bg = if is_sel {
                         theme.selection_background
                     } else {
-                        theme.background
+                        theme.elevated_surface
                     };
                     ListItem::new(Line::from(vec![
                         Span::styled(
@@ -1247,6 +1741,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                             Style::default().fg(theme.foreground).bg(bg),
                         ),
                     ]))
+                    .style(Style::default().bg(bg))
                 })
                 .collect();
             let saved_block = panel_block("SAVED FILTERS", *focus_saved_list, theme);
@@ -1273,23 +1768,39 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
             editing_value,
         } => {
             let title = match target {
-                OverrideEditTarget::QueryParam { .. } => "TEMPORARY QUERY PARAM OVERRIDE",
-                OverrideEditTarget::Header { .. } => "TEMPORARY HEADER OVERRIDE",
-                OverrideEditTarget::Body => "TEMPORARY BODY OVERRIDE",
+                OverrideEditTarget::QueryParam { .. } => "EDIT QUERY PARAMETER",
+                OverrideEditTarget::Header { .. } => "EDIT REQUEST HEADER",
+                OverrideEditTarget::Body => "EDIT REQUEST BODY",
                 OverrideEditTarget::SessionVar { .. } => "TEMPORARY SESSION VARIABLE",
                 OverrideEditTarget::LoadOption(_) => "TEMPORARY LOAD TEST OPTION",
+                OverrideEditTarget::Assertion { .. } => "EDIT # @assert CHECK",
+                OverrideEditTarget::Auth { .. } => "CONFIGURE AUTHENTICATION",
+                OverrideEditTarget::RequestName => "RENAME REQUEST",
             };
-            let is_load_opt = matches!(target, OverrideEditTarget::LoadOption(_));
-            let modal = fixed_modal_rect(70, 10, area);
+            let value_only = matches!(
+                target,
+                OverrideEditTarget::LoadOption(_)
+                    | OverrideEditTarget::Assertion { .. }
+                    | OverrideEditTarget::Auth { .. }
+                    | OverrideEditTarget::RequestName
+            );
+            let modal = fixed_modal_rect(72, 10, area);
             frame.render_widget(Clear, modal);
             let block = panel_block(title, true, theme);
             let inner = block.inner(modal);
             frame.render_widget(block, modal);
 
             let mut lines = Vec::new();
-            if is_load_opt {
+            if value_only {
+                let label = match target {
+                    OverrideEditTarget::LoadOption(_) => "  Option: ",
+                    OverrideEditTarget::Assertion { .. } => "  Target: ",
+                    OverrideEditTarget::Auth { .. } => "  Scheme: ",
+                    OverrideEditTarget::RequestName => "  Field:  ",
+                    _ => "  Option: ",
+                };
                 lines.push(Line::from(vec![
-                    Span::styled("  Option: ", Style::default().fg(theme.syntax_key)),
+                    Span::styled(label, Style::default().fg(theme.syntax_key)),
                     Span::styled(
                         sanitize_terminal_inline(key),
                         Style::default()
@@ -1336,16 +1847,35 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                 ),
             ]));
             lines.push(Line::from(""));
+            let scope_note = match target {
+                OverrideEditTarget::SessionVar { .. } | OverrideEditTarget::LoadOption(_) => {
+                    "  Temporary in-memory session override — source .http files are unchanged."
+                }
+                _ => {
+                    "  In-memory draft edit — executes without saving; press Ctrl+S to save to .http."
+                }
+            };
             lines.push(Line::from(Span::styled(
-                "  Temporary in-memory override only — source .http files are NEVER modified.",
+                scope_note,
                 Style::default().fg(theme.warning),
             )));
-            lines.push(Line::from(Span::styled(
-                if is_load_opt {
+            let hint_line = match target {
+                OverrideEditTarget::LoadOption(_) => {
                     "  e.g. 50 · 10s · 500ms   Empty = use # @load/default   Enter apply   Esc cancel"
-                } else {
-                    "  Tab switch field   Enter apply   Esc cancel"
-                },
+                }
+                OverrideEditTarget::Assertion { .. } => {
+                    "  e.g. status == 200 · body $.ok == true   Empty = remove   Enter apply   Esc cancel"
+                }
+                OverrideEditTarget::Auth { .. } => {
+                    "  Prefer {{API_TOKEN}} references over literal secrets   Enter apply   Esc cancel"
+                }
+                OverrideEditTarget::RequestName => {
+                    "  Request display name (stored in ### heading)   Enter apply   Esc cancel"
+                }
+                _ => "  Tab switch field   Enter apply   Esc cancel",
+            };
+            lines.push(Line::from(Span::styled(
+                hint_line,
                 Style::default().fg(theme.muted),
             )));
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -1471,7 +2001,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         let bg = if is_sel {
                             theme.selection_background
                         } else {
-                            theme.background
+                            theme.elevated_surface
                         };
                         let marker = if is_sel { "> " } else { "  " };
                         if entry.is_dir {
@@ -1501,6 +2031,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                                         .add_modifier(Modifier::BOLD),
                                 ),
                             ]))
+                            .style(Style::default().bg(bg))
                         } else {
                             let size_str = entry
                                 .size
@@ -1530,6 +2061,7 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                                     Style::default().fg(theme.syntax_string).bg(bg),
                                 ),
                             ]))
+                            .style(Style::default().bg(bg))
                         }
                     })
                     .collect();
@@ -1802,38 +2334,390 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
         }
 
         Overlay::Help { scroll } => {
-            let modal = centered_rect(74, 78, area);
+            let modal = centered_rect(78, 80, area);
             frame.render_widget(Clear, modal);
-            let block = panel_block("KEYBINDINGS & HELP (j/k scroll · Esc/? close)", true, theme);
+            fill_surface(frame, modal, theme.elevated_surface);
+            let block = modal_block(
+                "NUNTIO CONTEXTUAL HELP · Registry & Keybindings (j/k scroll · Esc/? close)",
+                theme,
+            );
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+            fill_surface(frame, inner, theme.elevated_surface);
+
+            let bg = theme.elevated_surface;
+            let mut lines: Vec<Line<'_>> = vec![
+                Line::from(vec![
+                    Span::styled(
+                        "  Modes: ",
+                        Style::default()
+                            .fg(theme.accent)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        "NORMAL (navigate/run) · INSERT (Ctrl+L URL, text forms) · JUMP (Ctrl+O focus hints)",
+                        Style::default().fg(theme.secondary_foreground).bg(bg),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(
+                        "  Palette & Icons: ",
+                        Style::default()
+                            .fg(theme.accent)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "Press `:` or `Ctrl+P >` for contextual Nuntio Actions · [tui.icons] mode = \"{}\"",
+                            app.icon_mode.as_str()
+                        ),
+                        Style::default().fg(theme.secondary_foreground).bg(bg),
+                    ),
+                ]),
+                Line::from(""),
+            ];
+
+            for (section_name, entries) in help_sections(app) {
+                lines.push(Line::from(Span::styled(
+                    format!("  {section_name}"),
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for (spec, key_label) in entries {
+                    let mut spans = vec![Span::styled("    ", Style::default().bg(bg))];
+                    if let Some(g) = spec.glyph.prefix_span(app.icon_mode, theme, bg) {
+                        spans.push(g);
+                    }
+                    let key_col = if key_label.is_empty() {
+                        "palette".to_string()
+                    } else {
+                        key_label
+                    };
+                    spans.push(Span::styled(
+                        format!("{:<10} ", key_col),
+                        Style::default()
+                            .fg(if key_col == "palette" {
+                                theme.dimmed
+                            } else {
+                                theme.syntax_key
+                            })
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    spans.push(Span::styled(
+                        format!("{:<32} ", spec.title),
+                        Style::default().fg(theme.foreground).bg(bg),
+                    ));
+                    spans.push(Span::styled(
+                        spec.description,
+                        Style::default().fg(theme.secondary_foreground).bg(bg),
+                    ));
+                    lines.push(Line::from(spans));
+                }
+                lines.push(Line::from(""));
+            }
+
+            frame.render_widget(
+                Paragraph::new(lines)
+                    .style(Style::default().bg(bg))
+                    .scroll(((*scroll).min(u16::MAX as usize) as u16, 0)),
+                inner,
+            );
+        }
+
+        Overlay::MethodPicker { selected } => {
+            let methods = crate::tui::composer::COMPOSER_METHODS;
+            let modal = fixed_modal_rect(34, (methods.len() as u16) + 4, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("SELECT METHOD", true, theme);
             let inner = block.inner(modal);
             frame.render_widget(block, modal);
 
-            let mut lines = vec![Line::from(Span::styled(
-                "  Navigation & Core Actions",
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD),
-            ))];
-            for (keys, desc) in app.keymap.help_entries() {
-                lines.push(Line::from(vec![
+            let items: Vec<ListItem<'_>> = methods
+                .iter()
+                .enumerate()
+                .map(|(i, &m)| {
+                    let is_sel = i == *selected;
+                    let bg = if is_sel {
+                        theme.selection_background
+                    } else {
+                        theme.elevated_surface
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            if is_sel { " ▸ " } else { "   " },
+                            Style::default().fg(theme.accent).bg(bg),
+                        ),
+                        Span::styled(
+                            format!("{m:<8}"),
+                            Style::default()
+                                .fg(theme.method_color(m))
+                                .bg(bg)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]))
+                    .style(Style::default().bg(bg))
+                })
+                .collect();
+            frame.render_widget(List::new(items), inner);
+        }
+
+        Overlay::SaveRequestAs {
+            name,
+            file_name,
+            save_to_personal,
+            focused_field,
+            error,
+        } => {
+            let modal = fixed_modal_rect(72, 13, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("SAVE REQUEST TO .HTTP FILE", true, theme);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+
+            let target_label = if *save_to_personal {
+                "Personal local workspace (~/.local/share/nuntio/workspaces/personal/)"
+            } else {
+                "Active workspace directory"
+            };
+            let mut lines = vec![
+                Line::from(vec![
                     Span::styled(
-                        format!("  {keys:<16} "),
-                        Style::default()
-                            .fg(theme.syntax_key)
-                            .add_modifier(Modifier::BOLD),
+                        if *focused_field == 0 {
+                            " ▸ Name:      "
+                        } else {
+                            "   Name:      "
+                        },
+                        Style::default().fg(theme.accent),
                     ),
-                    Span::styled(desc, Style::default().fg(theme.foreground)),
-                ]));
+                    Span::styled(
+                        format!(
+                            "{}{}",
+                            sanitize_terminal_inline(name),
+                            if *focused_field == 0 { "_" } else { "" }
+                        ),
+                        Style::default().fg(theme.foreground),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(
+                        if *focused_field == 1 {
+                            " ▸ File:      "
+                        } else {
+                            "   File:      "
+                        },
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(
+                        format!(
+                            "{}{}",
+                            sanitize_terminal_inline(file_name),
+                            if *focused_field == 1 { "_" } else { "" }
+                        ),
+                        Style::default().fg(theme.foreground),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(
+                        if *focused_field == 2 {
+                            " ▸ Workspace: "
+                        } else {
+                            "   Workspace: "
+                        },
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(
+                        format!("[ {target_label} ]"),
+                        Style::default().fg(theme.success),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "   Requests are persisted as standard, portable .http files. Saving never executes.",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            if let Some(err) = error {
+                lines.push(Line::from(Span::styled(
+                    format!("   Error: {}", sanitize_terminal_inline(err)),
+                    Style::default().fg(theme.error),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "   Tab switch field · Space toggle workspace · Enter save · Esc cancel",
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+
+        Overlay::SaveConflict {
+            file_path,
+            reason,
+            disk_excerpt,
+            local_excerpt,
+            selected_choice,
+            ..
+        } => {
+            let modal = fixed_modal_rect(78, 17, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("EXTERNAL EDIT CONFLICT DETECTED", true, theme);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+
+            let btn_style = |idx: usize, danger: bool| {
+                if *selected_choice == idx {
+                    Style::default()
+                        .fg(theme.on_accent_fg())
+                        .bg(if danger { theme.warning } else { theme.accent })
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.muted)
+                }
+            };
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "  {} — refusing silent overwrite.",
+                        sanitize_terminal_inline(reason)
+                    ),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(Span::styled(
+                    format!(
+                        "  File: {}",
+                        sanitize_terminal_inline(&file_path.display().to_string())
+                    ),
+                    Style::default().fg(theme.muted),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  On disk:",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+            ];
+            for l in disk_excerpt.lines().take(3) {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", sanitize_terminal_inline(l)),
+                    Style::default().fg(theme.secondary_foreground),
+                )));
+            }
+            lines.push(Line::from(Span::styled(
+                "  Local draft changes:",
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for l in local_excerpt.lines().take(3) {
+                lines.push(Line::from(Span::styled(
+                    format!("    {}", sanitize_terminal_inline(l)),
+                    Style::default().fg(theme.foreground),
+                )));
             }
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "  Layout & Extras: 1/2/3 Focus · z Zoom · [/] Sidebar · {/} Split · N Scratchpad/cURL · J Cookies · L Load · O OpenAPI · Ctrl-e Body Editor · Ctrl-o/f Pick File",
-                Style::default().fg(theme.muted),
-            )));
-            frame.render_widget(
-                Paragraph::new(lines).scroll(((*scroll).min(u16::MAX as usize) as u16, 0)),
-                inner,
-            );
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(" [ Cancel ] ", btn_style(0, false)),
+                Span::raw("   "),
+                Span::styled(" [ Reload Source ] ", btn_style(1, true)),
+                Span::raw("   "),
+                Span::styled(" [ Save as New Request ] ", btn_style(2, false)),
+            ]));
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+
+        Overlay::ConfirmCloseTab {
+            request_title,
+            selected_choice,
+            ..
+        } => {
+            let modal = fixed_modal_rect(70, 10, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("UNSAVED CHANGES IN TAB", true, theme);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+
+            let btn_style = |idx: usize, danger: bool| {
+                if *selected_choice == idx {
+                    Style::default()
+                        .fg(theme.on_accent_fg())
+                        .bg(if danger { theme.error } else { theme.accent })
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.muted)
+                }
+            };
+
+            let lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "  '{}' has unsaved edits.",
+                        sanitize_terminal_inline(request_title)
+                    ),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(" [ Cancel ] ", btn_style(0, false)),
+                    Span::raw("   "),
+                    Span::styled(" [ Save & Close ] ", btn_style(1, false)),
+                    Span::raw("   "),
+                    Span::styled(" [ Discard & Close ] ", btn_style(2, true)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Left/Right/Tab choose · Enter confirm · Esc cancel",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
+
+        Overlay::CreatePersonalWorkspace { name, error } => {
+            let modal = fixed_modal_rect(64, 9, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block("NEW PERSONAL LOCAL WORKSPACE", true, theme);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled("  Name: ", Style::default().fg(theme.accent)),
+                    Span::styled(
+                        format!("{}_", sanitize_terminal_inline(name)),
+                        Style::default().fg(theme.foreground),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Stored as portable .http files under ~/.local/share/nuntio/workspaces/",
+                    Style::default().fg(theme.muted),
+                )),
+            ];
+            if let Some(err) = error {
+                lines.push(Line::from(Span::styled(
+                    format!("  Error: {}", sanitize_terminal_inline(err)),
+                    Style::default().fg(theme.error),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "  Enter create & open · Esc cancel",
+                    Style::default().fg(theme.muted),
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
         }
     }
 }

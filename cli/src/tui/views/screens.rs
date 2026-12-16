@@ -40,7 +40,7 @@ pub fn render_environments_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiAp
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.elevated_surface
             };
             let marker = if is_active { "> " } else { "  " };
             let mut spans = vec![
@@ -78,7 +78,7 @@ pub fn render_environments_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiAp
                         .add_modifier(Modifier::BOLD),
                 ));
             }
-            ListItem::new(Line::from(spans))
+            ListItem::new(Line::from(spans)).style(Style::default().bg(bg))
         })
         .collect();
     frame.render_widget(List::new(prof_items), prof_inner);
@@ -125,7 +125,7 @@ pub fn render_environments_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiAp
                 let bg = if is_sel {
                     theme.selection_background
                 } else {
-                    theme.background
+                    theme.elevated_surface
                 };
                 let val_str = sanitize_terminal_inline(&v.display_value(app.env_reveal_secrets));
                 let shadow = if v.overridden.is_empty() {
@@ -162,6 +162,7 @@ pub fn render_environments_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiAp
                         Style::default().fg(theme.muted).bg(bg),
                     ),
                 ]))
+                .style(Style::default().bg(bg))
             })
             .collect();
         frame.render_widget(List::new(items), var_inner);
@@ -292,7 +293,7 @@ pub fn render_history_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.elevated_surface
             };
             let (status_str, status_color) = match rec.protocol {
                 crate::protocol::Protocol::Grpc => match rec.grpc_status {
@@ -366,6 +367,7 @@ pub fn render_history_screen(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                         .bg(bg),
                 ),
             ]))
+            .style(Style::default().bg(bg))
         })
         .collect();
     frame.render_widget(List::new(items), inner);

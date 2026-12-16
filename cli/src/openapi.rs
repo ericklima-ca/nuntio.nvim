@@ -1,11 +1,25 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
+use sha2::{Digest, Sha256};
 
+use crate::app::paths::{AppPaths, canonicalize_best_effort, ensure_private_dir, write_atomic};
 use crate::error::NuntioError;
+
+/// Maximum remote OpenAPI specification size downloaded by the interactive importer (10 MiB).
+pub const MAX_REMOTE_SPEC_BYTES: usize = 10 * 1024 * 1024;
+
+/// Returns `true` when `raw` looks like an `http://` or `https://` URL.
+pub fn is_http_url(raw: &str) -> bool {
+    let t = raw.trim();
+    t.len() >= 7
+        && (t[..7].eq_ignore_ascii_case("http://")
+            || (t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://")))
+}
 
 /// Standard OpenAPI / Swagger filenames auto-discovered in a workspace (matches `nuntio.nvim`).
 pub const CANDIDATE_FILES: &[&str] = &[
@@ -207,11 +221,24 @@ pub fn load_spec_file(path: &Path) -> Result<OpenApiSpec, NuntioError> {
         path: path.to_path_buf(),
         message: format!("failed to read OpenAPI spec: {e}"),
     })?;
+    parse_spec_str(&raw, path, None)
+}
+
+/// Parse an OpenAPI 3.x or Swagger 2.0 JSON/YAML specification from raw text.
+///
+/// When `source_url` is provided (e.g. from fetching a remote spec), relative server
+/// URLs like `servers: [{ url: "/api/v3" }]` or Swagger 2.0 specs omitting `host` are
+/// automatically resolved against the spec URL's origin so generated requests can run immediately.
+pub fn parse_spec_str(
+    raw: &str,
+    source_path: &Path,
+    source_url: Option<&str>,
+) -> Result<OpenApiSpec, NuntioError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(NuntioError::InvalidArgument(format!(
             "OpenAPI spec '{}' is empty",
-            path.display()
+            source_path.display()
         )));
     }
 
@@ -219,19 +246,252 @@ pub fn load_spec_file(path: &Path) -> Result<OpenApiSpec, NuntioError> {
         serde_json::from_str(trimmed).map_err(|e| {
             NuntioError::InvalidArgument(format!(
                 "invalid OpenAPI JSON in '{}': {e}",
-                path.display()
+                source_path.display()
             ))
         })?
     } else {
         parse_yaml_to_json(trimmed).map_err(|e| {
             NuntioError::InvalidArgument(format!(
                 "invalid OpenAPI YAML in '{}': {e}",
-                path.display()
+                source_path.display()
             ))
         })?
     };
 
-    parse_spec_value(&doc, path)
+    let mut spec = parse_spec_value(&doc, source_path)?;
+    if let Some(url_str) = source_url {
+        resolve_relative_base_url(&mut spec, &doc, url_str);
+    }
+    Ok(spec)
+}
+
+/// Fetch and parse a remote OpenAPI 3.x or Swagger 2.0 specification from an `http://` or `https://` URL.
+pub async fn fetch_remote_spec(raw_url: &str) -> Result<OpenApiSpec, NuntioError> {
+    let (spec, _, _) = fetch_remote_spec_with_raw(raw_url).await?;
+    Ok(spec)
+}
+
+/// Fetch and parse a remote OpenAPI spec, returning `(spec, final_url, raw_body)` so callers can
+/// persist the raw spec in `~/.cache/nuntio/openapi/` for instant offline reloads.
+pub async fn fetch_remote_spec_with_raw(
+    raw_url: &str,
+) -> Result<(OpenApiSpec, String, String), NuntioError> {
+    let trimmed = raw_url.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| {
+        NuntioError::InvalidArgument(format!("invalid OpenAPI URL '{trimmed}': {e}"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(NuntioError::InvalidArgument(format!(
+            "OpenAPI URL must use http:// or https:// (got '{}')",
+            parsed.scheme()
+        )));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent(concat!("nuntio/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| NuntioError::Io {
+            path: PathBuf::from(trimmed),
+            message: format!("failed to initialize HTTP client: {e}"),
+        })?;
+
+    let mut response = client
+        .get(parsed)
+        .header(
+            reqwest::header::ACCEPT,
+            "application/json, application/yaml, text/yaml, */*",
+        )
+        .send()
+        .await
+        .map_err(|e| NuntioError::Io {
+            path: PathBuf::from(trimmed),
+            message: format!("failed to fetch OpenAPI spec: {e}"),
+        })?;
+
+    if !response.status().is_success() {
+        return Err(NuntioError::Io {
+            path: PathBuf::from(trimmed),
+            message: format!("HTTP {} fetching OpenAPI spec", response.status()),
+        });
+    }
+
+    if let Some(len) = response.content_length()
+        && len as usize > MAX_REMOTE_SPEC_BYTES
+    {
+        return Err(NuntioError::InvalidArgument(format!(
+            "remote OpenAPI spec exceeds maximum size of {} MiB",
+            MAX_REMOTE_SPEC_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let final_url = response.url().to_string();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| NuntioError::Io {
+        path: PathBuf::from(trimmed),
+        message: format!("failed reading OpenAPI response body: {e}"),
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_REMOTE_SPEC_BYTES {
+            return Err(NuntioError::InvalidArgument(format!(
+                "remote OpenAPI spec exceeds maximum size of {} MiB",
+                MAX_REMOTE_SPEC_BYTES / (1024 * 1024)
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let raw_text = String::from_utf8(bytes).map_err(|_| {
+        NuntioError::InvalidArgument(format!(
+            "remote OpenAPI spec at '{trimmed}' is not valid UTF-8 text"
+        ))
+    })?;
+
+    let spec = parse_spec_str(&raw_text, Path::new(trimmed), Some(&final_url))?;
+    Ok((spec, final_url, raw_text))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedRemoteSpec {
+    source_url: String,
+    final_url: String,
+    raw_body: String,
+}
+
+/// Returns a safe, credential-free OpenAPI source string suitable for persisting in `session.json`.
+///
+/// Refuses to persist URLs containing embedded userinfo (`user:pass@host`) or sensitive query
+/// parameters (`token`, `api_key`, `secret`, `auth`, `password`, `key`).
+pub fn sanitize_openapi_source_for_session(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_http_url(trimmed) {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return None;
+        }
+        for (k, _) in parsed.query_pairs() {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("token")
+                || kl.contains("secret")
+                || kl.contains("password")
+                || kl.contains("apikey")
+                || kl.contains("api_key")
+                || kl == "key"
+                || kl == "auth"
+            {
+                return None;
+            }
+        }
+        Some(trimmed.to_string())
+    } else {
+        Some(
+            canonicalize_best_effort(Path::new(trimmed))
+                .display()
+                .to_string(),
+        )
+    }
+}
+
+/// Deterministic cache file path under `~/.cache/nuntio/openapi/` for a remote spec URL.
+pub fn openapi_cache_path(paths: &AppPaths, raw_url: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_url.trim().as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    paths.openapi_cache_dir().join(format!("{hex}.json"))
+}
+
+/// Persist a fetched remote OpenAPI spec in the regenerable application cache (`~/.cache/nuntio/openapi/`).
+/// Skips caching if the URL contains embedded credentials or sensitive query params.
+pub fn save_cached_remote_spec(
+    paths: &AppPaths,
+    source_url: &str,
+    final_url: &str,
+    raw_body: &str,
+) -> Result<(), NuntioError> {
+    if sanitize_openapi_source_for_session(source_url).is_none() {
+        return Ok(());
+    }
+    if raw_body.len() > MAX_REMOTE_SPEC_BYTES {
+        return Ok(());
+    }
+    ensure_private_dir(&paths.openapi_cache_dir())?;
+    let entry = CachedRemoteSpec {
+        source_url: source_url.trim().to_string(),
+        final_url: final_url.trim().to_string(),
+        raw_body: raw_body.to_string(),
+    };
+    let bytes = serde_json::to_vec(&entry)
+        .map_err(|e| NuntioError::Persistence(format!("failed to encode OpenAPI cache: {e}")))?;
+    write_atomic(&openapi_cache_path(paths, source_url), &bytes)
+}
+
+/// Load a previously cached remote OpenAPI spec from `~/.cache/nuntio/openapi/` if present & valid.
+pub fn load_cached_remote_spec(paths: &AppPaths, source_url: &str) -> Option<OpenApiSpec> {
+    let path = openapi_cache_path(paths, source_url);
+    let raw = fs::read_to_string(&path).ok()?;
+    let cached: CachedRemoteSpec = serde_json::from_str(&raw).ok()?;
+    if cached.source_url.trim() != source_url.trim() {
+        return None;
+    }
+    parse_spec_str(
+        &cached.raw_body,
+        Path::new(&cached.source_url),
+        Some(&cached.final_url),
+    )
+    .ok()
+}
+
+fn resolve_relative_base_url(spec: &mut OpenApiSpec, doc: &Value, source_url: &str) {
+    let Ok(parsed) = url::Url::parse(source_url) else {
+        return;
+    };
+    let Some(host) = parsed.host_str() else {
+        return;
+    };
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+
+    let current = spec.base_url.trim();
+    let resolved = if current.is_empty() {
+        let swagger_base_path = doc
+            .as_object()
+            .and_then(|o| o.get("basePath"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if swagger_base_path.is_empty() || swagger_base_path == "/" {
+            origin
+        } else if swagger_base_path.starts_with('/') {
+            format!("{origin}{}", swagger_base_path.trim_end_matches('/'))
+        } else {
+            format!("{origin}/{}", swagger_base_path.trim_end_matches('/'))
+        }
+    } else if current.starts_with("{{") || current.contains("://") {
+        return;
+    } else if current.starts_with("//") {
+        format!("{}:{}", parsed.scheme(), current.trim_end_matches('/'))
+    } else if current.starts_with('/') {
+        let trimmed_path = current.trim_end_matches('/');
+        if trimmed_path.is_empty() {
+            origin
+        } else {
+            format!("{origin}{trimmed_path}")
+        }
+    } else if let Ok(joined) = parsed.join(current) {
+        joined.as_str().trim_end_matches('/').to_string()
+    } else {
+        return;
+    };
+
+    spec.base_url = resolved.clone();
+    for ep in &mut spec.endpoints {
+        ep.base_url = resolved.clone();
+    }
 }
 
 pub fn parse_spec_value(doc: &Value, source_path: &Path) -> Result<OpenApiSpec, NuntioError> {
@@ -1110,5 +1370,62 @@ components:
         assert!(snippet.contains("Authorization: Bearer {{TOKEN}}"));
         assert!(snippet.contains("\"name\": \"Milo\""));
         assert!(snippet.contains("\"age\": 3"));
+    }
+
+    #[test]
+    fn resolves_relative_openapi_server_and_hostless_swagger_against_source_url() {
+        let petstore_like = r#"{
+            "openapi": "3.0.2",
+            "info": { "title": "Swagger Petstore", "version": "1.0.19" },
+            "servers": [{ "url": "/api/v3" }],
+            "paths": {
+                "/pet/findByStatus": {
+                    "get": {
+                        "operationId": "findPetsByStatus",
+                        "summary": "Finds Pets by status",
+                        "responses": { "200": { "description": "OK" } }
+                    }
+                }
+            }
+        }"#;
+        let spec = parse_spec_str(
+            petstore_like,
+            Path::new("https://petstore3.swagger.io/api/v3/openapi.json"),
+            Some("https://petstore3.swagger.io/api/v3/openapi.json"),
+        )
+        .unwrap();
+        assert_eq!(spec.base_url, "https://petstore3.swagger.io/api/v3");
+        let snippet = spec.endpoints[0].to_http_snippet(false);
+        assert!(
+            snippet.contains("GET https://petstore3.swagger.io/api/v3/pet/findByStatus"),
+            "unexpected snippet: {snippet}"
+        );
+
+        let swagger_hostless = r#"{
+            "swagger": "2.0",
+            "info": { "title": "Local Demo", "version": "1.0" },
+            "basePath": "/v2",
+            "paths": {
+                "/health": {
+                    "get": { "responses": { "200": { "description": "OK" } } }
+                }
+            }
+        }"#;
+        let spec2 = parse_spec_str(
+            swagger_hostless,
+            Path::new("http://127.0.0.1:8080/spec.json"),
+            Some("http://127.0.0.1:8080/spec.json"),
+        )
+        .unwrap();
+        assert_eq!(spec2.base_url, "http://127.0.0.1:8080/v2");
+        assert!(
+            spec2.endpoints[0]
+                .to_http_snippet(false)
+                .contains("GET http://127.0.0.1:8080/v2/health")
+        );
+
+        assert!(is_http_url("https://httpbin.org/spec.json"));
+        assert!(is_http_url("  HTTP://localhost:3000/openapi.yaml "));
+        assert!(!is_http_url("./openapi.yaml"));
     }
 }

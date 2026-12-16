@@ -374,7 +374,7 @@ pub fn prepare_execution_with_context(
         source_path: req.identity.source_rel_path.clone(),
         request_id: req.identity.stable_id.clone(),
         request_fingerprint: req.identity.semantic_fingerprint.clone(),
-        request_name: req.block.name.clone().or_else(|| Some(req.label.clone())),
+        request_name: final_block.name.clone().or_else(|| Some(req.label.clone())),
         protocol: plan.request.protocol(),
         method: plan.request.method_label().to_string(),
         sanitized_url: plan.request.redacted_target(),

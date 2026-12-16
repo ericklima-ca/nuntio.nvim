@@ -133,6 +133,33 @@ impl Default for HttpConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IconModePreference {
+    Nerd,
+    #[default]
+    Unicode,
+    Ascii,
+    None,
+}
+
+impl IconModePreference {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nerd => "nerd",
+            Self::Unicode => "unicode",
+            Self::Ascii => "ascii",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuiIconsConfig {
+    pub mode: IconModePreference,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TuiConfig {
@@ -140,7 +167,9 @@ pub struct TuiConfig {
     pub layout: LayoutPreference,
     pub mouse: bool,
     pub restore_session: bool,
+    pub restore_drafts: bool,
     pub vim_keybindings: bool,
+    pub icons: TuiIconsConfig,
 }
 
 impl Default for TuiConfig {
@@ -150,7 +179,9 @@ impl Default for TuiConfig {
             layout: LayoutPreference::Adaptive,
             mouse: true,
             restore_session: true,
+            restore_drafts: true,
             vim_keybindings: true,
+            icons: TuiIconsConfig::default(),
         }
     }
 }
@@ -670,9 +701,11 @@ pub struct EffectiveConfig {
     pub timeout: SourcedValue<Duration>,
     pub editor: SourcedValue<Option<String>>,
     pub theme: SourcedValue<String>,
+    pub icon_mode: SourcedValue<IconModePreference>,
     pub layout: SourcedValue<LayoutPreference>,
     pub mouse: SourcedValue<bool>,
     pub restore_session: SourcedValue<bool>,
+    pub restore_drafts: SourcedValue<bool>,
     pub vim_keybindings: SourcedValue<bool>,
     pub history_enabled: SourcedValue<bool>,
     pub retention_days: SourcedValue<u32>,
@@ -847,6 +880,10 @@ impl EffectiveConfig {
             timeout,
             editor,
             theme,
+            icon_mode: SourcedValue::new(
+                global.tui.icons.mode,
+                src_if_global(global.tui.icons.mode != defaults.tui.icons.mode),
+            ),
             layout: SourcedValue::new(
                 global.tui.layout,
                 src_if_global(global.tui.layout != defaults.tui.layout),
@@ -858,6 +895,10 @@ impl EffectiveConfig {
             restore_session: SourcedValue::new(
                 global.tui.restore_session,
                 src_if_global(global.tui.restore_session != defaults.tui.restore_session),
+            ),
+            restore_drafts: SourcedValue::new(
+                global.tui.restore_drafts,
+                src_if_global(global.tui.restore_drafts != defaults.tui.restore_drafts),
             ),
             vim_keybindings: SourcedValue::new(
                 global.tui.vim_keybindings,
@@ -1016,6 +1057,11 @@ impl EffectiveConfig {
                 self.theme.source.clone(),
             ),
             (
+                "tui.icons.mode".into(),
+                self.icon_mode.value.as_str().to_string(),
+                self.icon_mode.source.clone(),
+            ),
+            (
                 "tui.layout".into(),
                 format!("{:?}", self.layout.value).to_ascii_lowercase(),
                 self.layout.source.clone(),
@@ -1029,6 +1075,11 @@ impl EffectiveConfig {
                 "tui.restore_session".into(),
                 self.restore_session.value.to_string(),
                 self.restore_session.source.clone(),
+            ),
+            (
+                "tui.restore_drafts".into(),
+                self.restore_drafts.value.to_string(),
+                self.restore_drafts.source.clone(),
             ),
             (
                 "tui.vim_keybindings".into(),

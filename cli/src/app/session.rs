@@ -9,11 +9,18 @@ use crate::error::NuntioError;
 pub const SESSION_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LayoutSessionState {
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u16,
     #[serde(default = "default_request_ratio")]
     pub request_ratio_percent: u16,
+    #[serde(default = "default_orientation")]
+    pub orientation: String,
+    #[serde(default = "default_true")]
+    pub sidebar_visible: bool,
+    #[serde(default = "default_true")]
+    pub rail_visible: bool,
 }
 
 fn default_sidebar_width() -> u16 {
@@ -24,16 +31,27 @@ fn default_request_ratio() -> u16 {
     44
 }
 
+fn default_orientation() -> String {
+    "stacked".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl Default for LayoutSessionState {
     fn default() -> Self {
         Self {
             sidebar_width: default_sidebar_width(),
             request_ratio_percent: default_request_ratio(),
+            orientation: default_orientation(),
+            sidebar_visible: true,
+            rail_visible: true,
         }
     }
 }
 
-/// Safe, non-sensitive UI restoration state for a single project.
+/// Safe, non-sensitive UI restoration state for a single project/workspace.
 ///
 /// Never persists: active network connections, unresolved execution tasks,
 /// revealed credentials, temporary secret overrides, clipboard contents, or payloads.
@@ -44,9 +62,13 @@ pub struct ProjectSessionState {
     pub selected_request: Option<String>,
     pub active_request_tab: Option<String>,
     pub active_response_tab: Option<String>,
+    pub open_tabs: Vec<String>,
     pub layout: LayoutSessionState,
     pub collapsed_nodes: Vec<String>,
     pub recent_searches: Vec<String>,
+    /// Last user-imported OpenAPI / Swagger file path or sanitized URL for this workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openapi_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

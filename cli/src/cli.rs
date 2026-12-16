@@ -51,12 +51,16 @@ pub enum Command {
 #[derive(Debug, Args)]
 pub struct TuiArgs {
     /// Optional path to a project directory or .http/.rest file
-    #[arg(conflicts_with = "project")]
+    #[arg(conflicts_with_all = ["project", "workspace"])]
     pub path: Option<PathBuf>,
 
     /// Open a registered project by alias
-    #[arg(long, conflicts_with = "path")]
+    #[arg(long, conflicts_with_all = ["path", "workspace"])]
     pub project: Option<String>,
+
+    /// Open a standalone personal workspace by slug (e.g. `personal`)
+    #[arg(long, conflicts_with_all = ["path", "project"])]
+    pub workspace: Option<String>,
 
     /// Override initial environment profile
     #[arg(long)]

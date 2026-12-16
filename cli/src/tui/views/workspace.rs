@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::app::sanitize::sanitize_terminal_inline;
 use crate::app::workspace::RequestValidationState;
@@ -10,356 +10,855 @@ use crate::load::{LoadTarget, directive_load_overrides, format_duration_short};
 use crate::redact::{is_sensitive_name, redact_header_value};
 use crate::tui::action::{InputPurpose, LoadOptionField, Panel, RequestTab};
 use crate::tui::app::{TreeRow, TuiApp};
+use crate::tui::components::{
+    clip_chars, fill_surface, modal_block, render_h_divider, render_section_tabs,
+    short_method_label, single_line_input_spans,
+};
+use crate::tui::composer::{AuthSchemeKind, RequestLifecycleState};
 use crate::tui::file_picker::{
     MultipartFieldKind, detect_standalone_body_include, guess_mime_type,
     is_simplified_multipart_block, parse_simplified_multipart_fields, resolve_upload_file_info,
 };
+use crate::tui::glyphs::Glyph;
 use crate::tui::syntax::{detect_body_syntax, highlight_body_lines, highlight_http_source_lines};
-use crate::tui::views::{format_bytes, panel_block};
+use crate::tui::theme::Icons;
+use crate::tui::views::format_bytes;
 
 pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
+    let icons = Icons::for_mode(app.icon_mode);
     let focused = app.focused_panel == Panel::Workspace;
+    fill_surface(frame, area, theme.sidebar);
 
-    let mut title = String::from("WORKSPACE");
+    if area.height < 3 || area.width < 8 {
+        return;
+    }
+
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Header row
+            Constraint::Length(1), // Search field
+            Constraint::Min(1),    // Collections tree
+            Constraint::Length(1), // Compact footer
+        ])
+        .split(area);
+
+    // 1. Borderless sidebar header with centralized workspace glyph & focus indicator
+    let mut header_spans = vec![Span::styled(
+        if focused { "▎ " } else { "  " },
+        Style::default().fg(theme.accent).bg(theme.sidebar),
+    )];
+    if let Some(g) = Glyph::Workspaces.prefix_span(app.icon_mode, theme, theme.sidebar) {
+        header_spans.push(g);
+    }
+    header_spans.push(Span::styled(
+        "WORKSPACE",
+        Style::default()
+            .fg(if focused { theme.accent } else { theme.muted })
+            .bg(theme.sidebar)
+            .add_modifier(Modifier::BOLD),
+    ));
     if app.workspace_loading {
-        title.push_str(" [INDEXING…]");
+        header_spans.push(Span::styled(
+            " [INDEXING…]",
+            Style::default().fg(theme.accent).bg(theme.sidebar),
+        ));
     }
     if app.favorites_only {
-        title.push_str(" [FAVS]");
+        header_spans.push(Span::styled(
+            " [FAVS]",
+            Style::default().fg(theme.warning).bg(theme.sidebar),
+        ));
     }
     if app.zoomed_panel == Some(Panel::Workspace) {
-        title.push_str(" [ZOOM · z restore]");
-    }
-    if !app.workspace_search.is_empty() {
-        title.push_str(&format!(
-            " /{}",
-            sanitize_terminal_inline(&app.workspace_search)
+        header_spans.push(Span::styled(
+            " [ZOOM · z restore]",
+            Style::default().fg(theme.accent).bg(theme.sidebar),
         ));
     }
 
-    let block = panel_block(title, focused, theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let hdr_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(10), Constraint::Length(3)])
+        .split(layout[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(header_spans)).style(Style::default().bg(theme.sidebar)),
+        hdr_cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            " + ",
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.sidebar)
+                .add_modifier(Modifier::BOLD),
+        )),
+        hdr_cols[1],
+    );
 
+    // 2. Persistent subtle search field
     let searching = matches!(app.active_input, Some((InputPurpose::WorkspaceSearch, _)));
-    let list_area = if searching && inner.height > 2 {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
-            .split(inner);
-        let search_line = Line::from(vec![
+    let search_box = Rect::new(
+        layout[1].x + 1,
+        layout[1].y,
+        layout[1].width.saturating_sub(2),
+        1,
+    );
+    let search_inner_w = search_box.width.saturating_sub(3) as usize;
+    let search_line = if searching {
+        Line::from(vec![
             Span::styled(
                 "/",
                 Style::default()
                     .fg(theme.accent)
+                    .bg(theme.input_background)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("{}_", sanitize_terminal_inline(&app.workspace_search)),
-                Style::default().fg(theme.foreground),
+                format!(
+                    "{}_",
+                    clip_chars(
+                        &sanitize_terminal_inline(&app.workspace_search),
+                        search_inner_w
+                    )
+                ),
+                Style::default()
+                    .fg(theme.foreground)
+                    .bg(theme.input_background),
             ),
-        ]);
-        frame.render_widget(Paragraph::new(search_line), split[0]);
-        split[1]
+        ])
+    } else if !app.workspace_search.is_empty() {
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", icons.search),
+                Style::default().fg(theme.accent).bg(theme.input_background),
+            ),
+            Span::styled(
+                clip_chars(
+                    &sanitize_terminal_inline(&app.workspace_search),
+                    search_inner_w,
+                ),
+                Style::default()
+                    .fg(theme.foreground)
+                    .bg(theme.input_background),
+            ),
+        ])
     } else {
-        inner
+        Line::from(vec![
+            Span::styled(
+                format!(" {} ", icons.search),
+                Style::default().fg(theme.muted).bg(theme.input_background),
+            ),
+            Span::styled(
+                clip_chars("Find requests...", search_inner_w),
+                Style::default().fg(theme.muted).bg(theme.input_background),
+            ),
+        ])
     };
+    frame.render_widget(
+        Paragraph::new(search_line).style(Style::default().bg(theme.input_background)),
+        search_box,
+    );
 
+    // 3. Collections tree (or actionable empty state)
+    let list_area = layout[2];
     if app.tree_rows.is_empty() {
         let msg = if app.workspace_loading {
-            "Indexing workspace files…"
+            "  Indexing workspace files…"
         } else if !app.workspace_search.is_empty() {
-            "No requests match filter."
+            "  No requests match filter."
         } else if app.favorites_only {
-            "No favorite requests yet.\nPress * on a request to star it."
+            "  No favorite requests yet.\n  Press * on a request to star it."
         } else {
-            "No .http / .rest files\nin this workspace."
+            "  No .http / .rest files yet.\n\n  Press Ctrl+N for a new request\n  or N to import cURL."
         };
         frame.render_widget(
             Paragraph::new(msg)
-                .style(Style::default().fg(theme.muted))
+                .style(Style::default().fg(theme.muted).bg(theme.sidebar))
                 .wrap(Wrap { trim: false }),
             list_area,
         );
-        return;
+    } else {
+        let visible_height = list_area.height as usize;
+        let scroll_offset = if visible_height > 0 && app.tree_selected >= visible_height {
+            app.tree_selected - visible_height + 1
+        } else {
+            0
+        };
+        let avail_w = list_area.width as usize;
+
+        let items: Vec<ListItem<'_>> = app
+            .tree_rows
+            .iter()
+            .enumerate()
+            .skip(scroll_offset)
+            .take(visible_height.max(1))
+            .map(|(idx, row)| {
+                let is_cursor = idx == app.tree_selected;
+                let row_bg = if is_cursor {
+                    theme.selection_background
+                } else {
+                    theme.sidebar
+                };
+                let bar = if is_cursor && focused { "▎" } else { " " };
+
+                match row {
+                    TreeRow::Directory {
+                        rel_path,
+                        expanded,
+                        doc_count,
+                    } => {
+                        let is_scratch = rel_path == "[Scratchpad]";
+                        let caret = if *expanded {
+                            icons.caret_open
+                        } else {
+                            icons.caret_closed
+                        };
+                        let folder_glyph = if is_scratch {
+                            Glyph::Scratchpad
+                        } else if *expanded {
+                            Glyph::FolderOpen
+                        } else {
+                            Glyph::FolderClosed
+                        };
+                        let label_text = if is_scratch { "Scratchpad" } else { rel_path };
+                        let right_text = if is_scratch {
+                            format!("{doc_count} draft")
+                        } else {
+                            format!("({doc_count})")
+                        };
+                        let mut spans = vec![
+                            Span::styled(bar, Style::default().fg(theme.accent).bg(row_bg)),
+                            Span::styled(
+                                format!(" {caret} "),
+                                Style::default().fg(theme.dimmed).bg(row_bg),
+                            ),
+                        ];
+                        let mut used = 4usize;
+                        if (is_scratch || app.icon_mode == crate::tui::glyphs::IconMode::Nerd)
+                            && let Some(fg_span) =
+                                folder_glyph.prefix_span(app.icon_mode, theme, row_bg)
+                        {
+                            used += fg_span.content.chars().count();
+                            spans.push(fg_span);
+                        }
+                        let right_w = right_text.chars().count() + 2;
+                        let name = clip_chars(
+                            &sanitize_terminal_inline(label_text),
+                            avail_w.saturating_sub(used + right_w),
+                        );
+                        used += name.chars().count();
+                        spans.push(Span::styled(
+                            name,
+                            Style::default()
+                                .fg(if is_cursor {
+                                    theme.selection_foreground
+                                } else {
+                                    theme.secondary_foreground
+                                })
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        let pad = avail_w.saturating_sub(used + right_w).max(1);
+                        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                        spans.push(Span::styled(
+                            format!("{right_text} "),
+                            Style::default().fg(theme.dimmed).bg(row_bg),
+                        ));
+                        Line::from(spans)
+                    }
+                    TreeRow::Document {
+                        display_name,
+                        expanded,
+                        request_count,
+                        has_error,
+                        ..
+                    } => {
+                        let is_scratch = display_name == "[Scratchpad]";
+                        let caret = if *expanded {
+                            icons.caret_open
+                        } else {
+                            icons.caret_closed
+                        };
+                        let folder_glyph = if is_scratch {
+                            Glyph::Scratchpad
+                        } else if *expanded {
+                            Glyph::FolderOpen
+                        } else {
+                            Glyph::FolderClosed
+                        };
+                        let clean_name = if is_scratch {
+                            "Scratchpad"
+                        } else {
+                            display_name
+                                .strip_suffix(".http")
+                                .or_else(|| display_name.strip_suffix(".rest"))
+                                .unwrap_or(display_name)
+                        };
+                        let err_tag = if *has_error { " !" } else { "" };
+                        let right_text = if is_scratch {
+                            format!(
+                                "{request_count} {}",
+                                if *request_count == 1 {
+                                    "draft"
+                                } else {
+                                    "drafts"
+                                }
+                            )
+                        } else {
+                            format!("({request_count}){err_tag}")
+                        };
+                        let mut spans = vec![
+                            Span::styled(bar, Style::default().fg(theme.accent).bg(row_bg)),
+                            Span::styled(
+                                format!(" {caret} "),
+                                Style::default().fg(theme.dimmed).bg(row_bg),
+                            ),
+                        ];
+                        let mut used = 4usize;
+                        if (is_scratch || app.icon_mode == crate::tui::glyphs::IconMode::Nerd)
+                            && let Some(fg_span) =
+                                folder_glyph.prefix_span(app.icon_mode, theme, row_bg)
+                        {
+                            used += fg_span.content.chars().count();
+                            spans.push(fg_span);
+                        }
+                        let right_w = right_text.chars().count() + 2;
+                        let clipped = clip_chars(
+                            &sanitize_terminal_inline(clean_name),
+                            avail_w.saturating_sub(used + right_w),
+                        );
+                        used += clipped.chars().count();
+                        spans.push(Span::styled(
+                            clipped,
+                            Style::default()
+                                .fg(if is_cursor {
+                                    theme.selection_foreground
+                                } else {
+                                    theme.secondary_foreground
+                                })
+                                .bg(row_bg)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                        let pad = avail_w.saturating_sub(used + right_w).max(1);
+                        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                        spans.push(Span::styled(
+                            format!("{right_text} "),
+                            Style::default()
+                                .fg(if *has_error {
+                                    theme.danger
+                                } else {
+                                    theme.dimmed
+                                })
+                                .bg(row_bg),
+                        ));
+                        Line::from(spans)
+                    }
+                    TreeRow::Request { stable_id, .. } => {
+                        let is_active_req = app.selected_request_id.as_deref() == Some(stable_id);
+                        let is_fav = app.favorite_request_ids.contains(stable_id);
+                        let latest_exec = app
+                            .request_latest_exec
+                            .get(stable_id)
+                            .and_then(|eid| app.executions.get(eid));
+                        let is_running = latest_exec.is_some_and(|e| e.phase.is_active())
+                            || (app.active_load_cancel.is_some()
+                                && app.active_load_request_id.as_deref() == Some(stable_id));
+                        let state = app.request_lifecycle_state_for(stable_id);
+                        let req_entry = app
+                            .workspace
+                            .as_ref()
+                            .and_then(|w| w.find_request(stable_id));
+                        let validation = req_entry.map(|(_, r)| &r.validation);
+                        let has_auth_hdr = req_entry.is_some_and(|(_, r)| {
+                            r.block.headers.iter().any(|h| {
+                                h.name.eq_ignore_ascii_case("authorization")
+                                    || h.name.eq_ignore_ascii_case("x-api-key")
+                            })
+                        });
+
+                        // Build right-aligned receding metadata + semantic state glyph
+                        let mut right_spans: Vec<Span<'static>> = Vec::new();
+                        let mut right_w = 0usize;
+
+                        if is_fav {
+                            let star = Glyph::Favorite.str(app.icon_mode);
+                            if !star.is_empty() {
+                                right_spans.push(Span::styled(
+                                    format!("{star} "),
+                                    Style::default().fg(theme.warning).bg(row_bg),
+                                ));
+                                right_w += star.chars().count() + 1;
+                            }
+                        }
+
+                        if is_running {
+                            let g = Glyph::Streaming.str(app.icon_mode);
+                            let txt = if g.is_empty() {
+                                "Live ".to_string()
+                            } else {
+                                format!("{g} Live ")
+                            };
+                            right_w += txt.chars().count();
+                            right_spans.push(Span::styled(
+                                txt,
+                                Style::default()
+                                    .fg(theme.streaming)
+                                    .bg(row_bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        } else if state == RequestLifecycleState::Conflict {
+                            let g = Glyph::Conflict.str(app.icon_mode);
+                            let txt = if g.is_empty() {
+                                "! ".to_string()
+                            } else {
+                                format!("{g} ")
+                            };
+                            right_w += txt.chars().count();
+                            right_spans.push(Span::styled(
+                                txt,
+                                Style::default().fg(theme.danger).bg(row_bg),
+                            ));
+                        } else if state == RequestLifecycleState::Modified {
+                            let g = Glyph::Modified.str(app.icon_mode);
+                            let txt = if g.is_empty() {
+                                "* ".to_string()
+                            } else {
+                                format!("{g} ")
+                            };
+                            right_w += txt.chars().count();
+                            right_spans.push(Span::styled(
+                                txt,
+                                Style::default().fg(theme.warning).bg(row_bg),
+                            ));
+                        } else if matches!(
+                            validation,
+                            Some(RequestValidationState::Unsupported { .. })
+                        ) {
+                            right_w += 2;
+                            right_spans.push(Span::styled(
+                                "! ",
+                                Style::default().fg(theme.warning).bg(row_bg),
+                            ));
+                        } else if let Some(exec) = latest_exec {
+                            let is_ok = exec.is_success_status();
+                            let code_label = exec
+                                .status
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| exec.compact_status_badge());
+                            let state_glyph = if is_ok {
+                                Glyph::Completed.str(app.icon_mode)
+                            } else {
+                                Glyph::Failed.str(app.icon_mode)
+                            };
+                            let status_color = if is_ok { theme.success } else { theme.danger };
+                            let txt = if state_glyph.is_empty() {
+                                format!("{code_label} ")
+                            } else {
+                                format!("{state_glyph} {code_label} ")
+                            };
+                            right_w += txt.chars().count();
+                            right_spans.push(Span::styled(
+                                txt,
+                                Style::default().fg(status_color).bg(row_bg),
+                            ));
+                        } else if has_auth_hdr {
+                            let lock = Glyph::Protected.str(app.icon_mode);
+                            if !lock.is_empty() {
+                                right_w += lock.chars().count() + 1;
+                                right_spans.push(Span::styled(
+                                    format!("{lock} "),
+                                    Style::default().fg(theme.dimmed).bg(row_bg),
+                                ));
+                            }
+                        }
+
+                        let (eff_method, eff_label) = app.tab_display_meta(stable_id);
+                        let padded_method = short_method_label(&eff_method);
+                        let label_fg = if is_cursor {
+                            theme.selection_foreground
+                        } else if is_active_req {
+                            theme.foreground
+                        } else {
+                            theme.secondary_foreground
+                        };
+                        let label_mod = if is_active_req || is_cursor {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        };
+                        let prefix_w = 9usize; // bar(1) + "  "(2) + method(4) + "  "(2)
+                        let label_budget = avail_w.saturating_sub(prefix_w + right_w + 1);
+                        let clipped_label =
+                            clip_chars(&sanitize_terminal_inline(&eff_label), label_budget);
+                        let label_w = clipped_label.chars().count();
+
+                        let mut spans = vec![
+                            Span::styled(bar, Style::default().fg(theme.accent).bg(row_bg)),
+                            Span::styled("  ", Style::default().bg(row_bg)),
+                            Span::styled(
+                                format!("{padded_method} "),
+                                Style::default()
+                                    .fg(theme.method_color(&eff_method))
+                                    .bg(row_bg)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                clipped_label,
+                                Style::default()
+                                    .fg(label_fg)
+                                    .bg(row_bg)
+                                    .add_modifier(label_mod),
+                            ),
+                        ];
+                        if !right_spans.is_empty() {
+                            let pad = avail_w.saturating_sub(prefix_w + label_w + right_w).max(1);
+                            spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                            spans.extend(right_spans);
+                        }
+                        Line::from(spans)
+                    }
+                }
+            })
+            .map(ListItem::new)
+            .collect();
+
+        frame.render_widget(
+            List::new(items).style(Style::default().bg(theme.sidebar)),
+            list_area,
+        );
     }
 
-    let visible_height = list_area.height as usize;
-    let scroll_offset = if visible_height > 0 && app.tree_selected >= visible_height {
-        app.tree_selected - visible_height + 1
-    } else {
-        0
-    };
-
-    let items: Vec<ListItem<'_>> = app
-        .tree_rows
-        .iter()
-        .enumerate()
-        .skip(scroll_offset)
-        .take(visible_height.max(1))
-        .map(|(idx, row)| {
-            let is_cursor = idx == app.tree_selected;
-            let row_bg = if is_cursor {
-                theme.selection_background
-            } else {
-                theme.background
-            };
-            let marker = if is_cursor { ">" } else { " " };
-
-            match row {
-                TreeRow::Directory {
-                    rel_path,
-                    expanded,
-                    doc_count,
-                } => {
-                    let caret = if *expanded { "v" } else { ">" };
-                    Line::from(vec![
-                        Span::styled(
-                            format!("{marker}{caret} {}/ ", sanitize_terminal_inline(rel_path)),
-                            Style::default()
-                                .fg(if is_cursor {
-                                    theme.selection_foreground
-                                } else {
-                                    theme.accent
-                                })
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("({doc_count})"),
-                            Style::default().fg(theme.muted).bg(row_bg),
-                        ),
-                    ])
-                }
-                TreeRow::Document {
-                    display_name,
-                    expanded,
-                    request_count,
-                    has_error,
-                    ..
-                } => {
-                    let caret = if *expanded { "v" } else { ">" };
-                    let err_tag = if *has_error { " !" } else { "" };
-                    Line::from(vec![
-                        Span::styled(
-                            format!(
-                                "{marker} {caret} {}",
-                                sanitize_terminal_inline(display_name)
-                            ),
-                            Style::default()
-                                .fg(if is_cursor {
-                                    theme.selection_foreground
-                                } else {
-                                    theme.foreground
-                                })
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!(" ({request_count}){err_tag}"),
-                            Style::default()
-                                .fg(if *has_error { theme.error } else { theme.muted })
-                                .bg(row_bg),
-                        ),
-                    ])
-                }
-                TreeRow::Request {
-                    stable_id,
-                    method,
-                    label,
-                    ..
-                } => {
-                    let is_active_req = app.selected_request_id.as_deref() == Some(stable_id);
-                    let is_fav = app.favorite_request_ids.contains(stable_id);
-                    let is_running = app
-                        .request_latest_exec
-                        .get(stable_id)
-                        .and_then(|eid| app.executions.get(eid))
-                        .is_some_and(|e| e.phase.is_active())
-                        || (app.active_load_cancel.is_some()
-                            && app.active_load_request_id.as_deref() == Some(stable_id));
-                    let validation = app
-                        .workspace
-                        .as_ref()
-                        .and_then(|w| w.find_request(stable_id))
-                        .map(|(_, r)| &r.validation);
-                    let status_sigil = if is_running {
-                        ("~", theme.streaming)
-                    } else if matches!(validation, Some(RequestValidationState::Unsupported { .. }))
-                    {
-                        ("!", theme.warning)
-                    } else if is_fav {
-                        ("*", theme.warning)
-                    } else {
-                        (" ", theme.muted)
-                    };
-
-                    let short_method = match method.as_str() {
-                        "DELETE" => "DEL ",
-                        "OPTIONS" => "OPT ",
-                        "PATCH" => "PTCH",
-                        other => other,
-                    };
-                    let padded_method = format!("{short_method:<4}");
-                    let label_fg = if is_cursor {
-                        theme.selection_foreground
-                    } else if is_active_req {
-                        theme.accent
-                    } else {
-                        theme.foreground
-                    };
-                    let label_mod = if is_active_req || is_cursor {
-                        Modifier::BOLD
-                    } else {
-                        Modifier::empty()
-                    };
-
-                    Line::from(vec![
-                        Span::styled(
-                            format!("{marker} "),
-                            Style::default().fg(theme.accent).bg(row_bg),
-                        ),
-                        Span::styled(
-                            status_sigil.0,
-                            Style::default().fg(status_sigil.1).bg(row_bg),
-                        ),
-                        Span::styled(
-                            format!(" {padded_method} "),
-                            Style::default()
-                                .fg(theme.method_color(method))
-                                .bg(row_bg)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            sanitize_terminal_inline(label),
-                            Style::default()
-                                .fg(label_fg)
-                                .bg(row_bg)
-                                .add_modifier(label_mod),
-                        ),
-                    ])
-                }
-            }
-        })
-        .map(ListItem::new)
-        .collect();
-
-    frame.render_widget(List::new(items), list_area);
+    // 4. Compact collection footer
+    let (docs, reqs) = app.workspace_collection_stats();
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            format!("  {docs} collection(s) · {reqs} req."),
+            Style::default().fg(theme.muted).bg(theme.sidebar),
+        ))
+        .style(Style::default().bg(theme.sidebar)),
+        layout[3],
+    );
 }
 
 pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
+    let icons = Icons::for_mode(app.icon_mode);
     let focused = app.focused_panel == Panel::Request;
+    fill_surface(frame, area, theme.canvas);
 
-    let load_ov_count = app.selected_load_override_count();
-    let mut title = match app.selected_override() {
-        Some(ov) if !ov.is_empty() => {
-            let total = ov.override_count() + load_ov_count;
-            if app.selected_override_is_stale() {
-                format!("REQUEST [{total} OVERRIDE(S) · STALE]")
-            } else {
-                format!("REQUEST [{total} TEMP OVERRIDE(S)]")
-            }
-        }
-        _ if load_ov_count > 0 => format!("REQUEST [{load_ov_count} TEMP OVERRIDE(S)]"),
-        _ => "REQUEST".to_string(),
-    };
-    if app.zoomed_panel == Some(Panel::Request) {
-        title.push_str(" [ZOOM · z restore]");
+    if area.height < 3 || area.width < 12 {
+        return;
     }
 
-    let block = panel_block(title, focused, theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
     let Some((doc, req)) = app.selected_request() else {
-        let empty = Paragraph::new("Select a request in the Workspace panel to inspect it.\nBrowsing never sends HTTP requests.")
-            .style(Style::default().fg(theme.muted))
-            .wrap(Wrap { trim: false });
-        frame.render_widget(empty, inner);
+        let empty = Paragraph::new(vec![
+            Line::from(Span::styled(
+                "  REQUEST",
+                Style::default()
+                    .fg(if focused { theme.accent } else { theme.muted })
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  Select a request in the Workspace sidebar or press Ctrl+N to start building.",
+                Style::default().fg(theme.muted),
+            )),
+            Line::from(Span::styled(
+                "  Browsing never sends HTTP or gRPC requests.",
+                Style::default().fg(theme.muted),
+            )),
+        ])
+        .style(Style::default().bg(theme.canvas))
+        .wrap(Wrap { trim: false });
+        frame.render_widget(empty, area);
         return;
     };
 
     let eff_block = app
         .effective_selected_block()
         .unwrap_or_else(|| req.block.clone());
+    let lifecycle = app.current_request_lifecycle_state();
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
+            Constraint::Length(1), // Row 0: Breadcrumb + Lifecycle state + [Save]
+            Constraint::Length(1), // Row 1: Persistent Interactive Composer Bar (`[GET ▾] URL [Send ▸]`)
+            Constraint::Length(1), // Row 2: Section Tabs with counts
+            Constraint::Length(1), // Row 3: Subtle hairline divider
+            Constraint::Min(1),    // Row 4+: Tab content
         ])
-        .split(inner);
+        .split(area);
 
-    // Request summary line: METHOD URL (template) + source loc
-    let (summary_method, summary_method_color, summary_target) = if req.block.is_plan {
-        ("LOAD".to_string(), theme.streaming, req.label.clone())
-    } else {
-        (
-            eff_block.method.clone(),
-            theme.method_color(&eff_block.method),
-            eff_block.url.clone(),
-        )
+    // Row 0: Breadcrumb + explicit lifecycle state + Save button
+    let collection_label = doc
+        .rel_path
+        .strip_suffix(".http")
+        .or_else(|| doc.rel_path.strip_suffix(".rest"))
+        .unwrap_or(&doc.rel_path);
+    let req_display_name = eff_block.name.as_deref().unwrap_or(req.label.as_str());
+
+    let (state_text, state_color) = match lifecycle {
+        RequestLifecycleState::Saved => ("Saved".to_string(), theme.muted),
+        RequestLifecycleState::Modified => (format!("{} Modified", icons.modified), theme.warning),
+        RequestLifecycleState::Temporary => ("Temporary".to_string(), theme.streaming),
+        RequestLifecycleState::Conflict => ("! Conflict".to_string(), theme.error),
+        RequestLifecycleState::Missing => ("! Missing".to_string(), theme.error),
     };
-    let summary_line = Line::from(vec![
+
+    let save_action_active = matches!(
+        lifecycle,
+        RequestLifecycleState::Modified
+            | RequestLifecycleState::Temporary
+            | RequestLifecycleState::Conflict
+    );
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Min(16), Constraint::Length(11)])
+        .split(layout[0]);
+
+    let clean_coll = sanitize_terminal_inline(collection_label);
+    let clean_name = sanitize_terminal_inline(req_display_name);
+    let badge_str = format!("  [{state_text}]");
+    let zoom_str = if app.zoomed_panel == Some(Panel::Request) {
+        "  [ZOOM · z restore]"
+    } else {
+        ""
+    };
+    let fixed_w = 2usize // "▎ " / "  "
+        + "REQUEST".len()
+        + 3 // " · "
+        + clean_coll.chars().count()
+        + 3 // " / "
+        + badge_str.chars().count()
+        + zoom_str.chars().count()
+        + 1; // breathing space before Save ^S
+    let name_budget = (top_cols[0].width as usize).saturating_sub(fixed_w).max(8);
+    let clipped_name = clip_chars(&clean_name, name_budget);
+
+    let mut crumb_spans = vec![
         Span::styled(
-            format!(" {summary_method} "),
-            Style::default()
-                .fg(summary_method_color)
-                .add_modifier(Modifier::BOLD),
+            if focused { "▎ " } else { "  " },
+            Style::default().fg(theme.accent).bg(theme.canvas),
         ),
         Span::styled(
-            sanitize_terminal_inline(&summary_target),
+            "REQUEST",
+            Style::default()
+                .fg(if focused { theme.accent } else { theme.muted })
+                .bg(theme.canvas)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" · ", Style::default().fg(theme.muted).bg(theme.canvas)),
+        Span::styled(
+            clean_coll,
+            Style::default().fg(theme.muted).bg(theme.canvas),
+        ),
+        Span::styled(" / ", Style::default().fg(theme.border).bg(theme.canvas)),
+        Span::styled(
+            clipped_name,
             Style::default()
                 .fg(theme.foreground)
+                .bg(theme.canvas)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(
-                "  ({}:{})",
-                sanitize_terminal_inline(&doc.rel_path),
-                req.identity.source_line
-            ),
-            Style::default().fg(theme.muted),
+            badge_str,
+            Style::default()
+                .fg(state_color)
+                .bg(theme.canvas)
+                .add_modifier(if lifecycle != RequestLifecycleState::Saved {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
         ),
-    ]);
-    frame.render_widget(Paragraph::new(summary_line), layout[0]);
+    ];
+    if !zoom_str.is_empty() {
+        crumb_spans.push(Span::styled(
+            zoom_str,
+            Style::default().fg(theme.accent).bg(theme.canvas),
+        ));
+    }
 
-    // Tabs row
+    frame.render_widget(
+        Paragraph::new(Line::from(crumb_spans)).style(Style::default().bg(theme.canvas)),
+        top_cols[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            " Save ^S ",
+            Style::default()
+                .fg(if save_action_active {
+                    theme.accent
+                } else {
+                    theme.muted
+                })
+                .bg(if save_action_active {
+                    theme.surface
+                } else {
+                    theme.canvas
+                })
+                .add_modifier(if save_action_active {
+                    Modifier::BOLD
+                } else {
+                    Modifier::empty()
+                }),
+        )]))
+        .style(Style::default().bg(theme.canvas)),
+        top_cols[1],
+    );
+
+    // Row 1: Persistent Interactive Request Composer Bar (`[ GET ▾ ]  {{BASE_URL}}/path   [ Send ▸ ]`)
+    if req.block.is_plan {
+        let bar_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(12), Constraint::Length(10)])
+            .split(layout[1]);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ", Style::default().bg(theme.canvas)),
+                Span::styled(
+                    format!(" LOAD {} ", sanitize_terminal_inline(&req.label)),
+                    Style::default()
+                        .fg(theme.streaming)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+            .style(Style::default().bg(theme.canvas)),
+            bar_cols[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ", Style::default().bg(theme.canvas)),
+                Span::styled(
+                    format!(" Run {}  ", icons.send),
+                    Style::default()
+                        .fg(theme.on_accent_fg())
+                        .bg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+            .style(Style::default().bg(theme.canvas)),
+            bar_cols[1],
+        );
+    } else {
+        let composer_method = eff_block.method.clone();
+        let composer_method_color = theme.method_color(&eff_block.method);
+        let composer_target = eff_block.url.clone();
+        let bar_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(10), // Method selector pill
+                Constraint::Min(10),    // Editable URL bar
+                Constraint::Length(10), // Prominent Send button
+            ])
+            .split(layout[1]);
+
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ", Style::default().bg(theme.canvas)),
+                Span::styled(
+                    format!(
+                        " {:<4} {} ",
+                        short_method_label(&composer_method).trim(),
+                        icons.dropdown
+                    ),
+                    Style::default()
+                        .fg(composer_method_color)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+            .style(Style::default().bg(theme.canvas)),
+            bar_cols[0],
+        );
+
+        let url_editing = app.url_editor.is_some();
+        let url_w = bar_cols[1].width.saturating_sub(2) as usize;
+        let url_spans = if let Some(ed) = &app.url_editor {
+            single_line_input_spans(
+                &ed.text,
+                ed.cursor_col,
+                url_w,
+                true,
+                "Enter URL or paste cURL...",
+                theme,
+            )
+        } else {
+            single_line_input_spans(
+                &composer_target,
+                0,
+                url_w,
+                false,
+                "Press Ctrl+L or click to enter URL...",
+                theme,
+            )
+        };
+        let mut url_line_spans = vec![Span::styled(
+            " ",
+            Style::default().bg(theme.input_background),
+        )];
+        url_line_spans.extend(url_spans);
+        frame.render_widget(
+            Paragraph::new(Line::from(url_line_spans)).style(
+                Style::default()
+                    .bg(theme.input_background)
+                    .add_modifier(if url_editing {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            bar_cols[1],
+        );
+
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(" ", Style::default().bg(theme.canvas)),
+                Span::styled(
+                    format!(" Send {} ", icons.send),
+                    Style::default()
+                        .fg(theme.on_accent_fg())
+                        .bg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]))
+            .style(Style::default().bg(theme.canvas)),
+            bar_cols[2],
+        );
+    }
+
+    // Row 2: Borderless Section Tabs with meaningful counts
     let tabs_slice = app.request_tabs_for_selected();
     let req_is_grpc = app.selected_request_is_grpc();
     let active_tab = app.effective_request_tab();
-    let tab_titles: Vec<Line<'_>> = tabs_slice
+    let tab_labels: Vec<String> = tabs_slice
         .iter()
-        .map(|t| {
-            if *t == RequestTab::Load && app.selected_load_override_count() > 0 {
-                Line::from("Load*")
-            } else {
-                Line::from(t.title_for(req_is_grpc))
-            }
-        })
+        .map(|&t| app.request_tab_display_label(t, req_is_grpc))
         .collect();
     let selected_tab_idx = tabs_slice
         .iter()
         .position(|t| *t == active_tab)
         .unwrap_or(0);
-    let tabs = Tabs::new(tab_titles)
-        .select(selected_tab_idx)
-        .style(Style::default().fg(theme.muted))
-        .highlight_style(
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-        )
-        .divider(" | ");
-    frame.render_widget(tabs, layout[1]);
+    render_section_tabs(
+        frame,
+        layout[2],
+        &tab_labels,
+        selected_tab_idx,
+        focused,
+        theme.canvas,
+        theme,
+    );
 
-    let content_area = layout[2];
+    // Row 3: Subtle hairline divider
+    render_h_divider(frame, layout[3], theme.border, theme.canvas);
 
-    // If static validation found an unsupported feature, show clear actionable banner on top
+    let content_area = layout[4];
+
+    // Static validation warning/unsupported banner when present
     let body_area = match &req.validation {
         RequestValidationState::Unsupported {
             line,
@@ -400,6 +899,7 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                     Style::default().fg(theme.muted),
                 )),
             ])
+            .style(Style::default().bg(theme.surface))
             .wrap(Wrap { trim: false });
             frame.render_widget(warn, split[0]);
             split[1]
@@ -421,7 +921,8 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                         sanitize_terminal_inline(message),
                         Style::default().fg(theme.muted),
                     ),
-                ])),
+                ]))
+                .style(Style::default().bg(theme.surface)),
                 split[0],
             );
             split[1]
@@ -432,12 +933,292 @@ pub fn render_request_inspector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     match active_tab {
         RequestTab::Load => render_load_tab(frame, body_area, app, req),
         RequestTab::Params => render_params_tab(frame, body_area, app),
+        RequestTab::Auth => render_auth_tab(frame, body_area, app),
         RequestTab::Headers => render_headers_tab(frame, body_area, app),
         RequestTab::Body => render_body_tab(frame, body_area, app, doc, &eff_block),
+        RequestTab::Tests => render_tests_tab(frame, body_area, app),
         RequestTab::Variables => render_variables_tab(frame, body_area, app),
         RequestTab::Preview => render_preview_tab(frame, body_area, app),
         RequestTab::Source => render_source_tab(frame, body_area, app, doc, req),
     }
+
+    // Floating variable autocomplete popup anchored below the URL bar during inline editing
+    render_url_var_completion_popup(frame, content_area, app);
+}
+
+fn render_url_var_completion_popup(frame: &mut Frame<'_>, content_area: Rect, app: &TuiApp) {
+    let Some(ed) = &app.url_editor else {
+        return;
+    };
+    if !ed.has_visible_popup() || content_area.height < 4 || content_area.width < 28 {
+        return;
+    }
+    let theme = &app.theme;
+    let total = ed.suggestions.len();
+    let visible = total.min((content_area.height.saturating_sub(2) as usize).clamp(1, 6));
+    let popup_h = (visible as u16) + 2;
+    let popup_w = content_area.width.saturating_sub(4).clamp(28, 66);
+    let popup_rect = Rect::new(
+        content_area.x.saturating_add(2),
+        content_area.y,
+        popup_w,
+        popup_h,
+    );
+
+    frame.render_widget(Clear, popup_rect);
+    let block = modal_block(
+        format!(
+            "VARIABLES ({}/{total}) · Tab/Enter insert",
+            ed.suggestion_idx + 1
+        ),
+        theme,
+    );
+    let inner = block.inner(popup_rect);
+    frame.render_widget(block, popup_rect);
+
+    let sel = ed.suggestion_idx.min(total.saturating_sub(1));
+    let scroll = if sel >= visible { sel - visible + 1 } else { 0 };
+    let items: Vec<ListItem<'_>> = ed
+        .suggestions
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(visible)
+        .map(|(i, item)| {
+            let is_sel = i == sel;
+            let bg = if is_sel {
+                theme.selection_background
+            } else {
+                theme.elevated_surface
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if is_sel { "▸ " } else { "  " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<18} ", sanitize_terminal_inline(&item.name)),
+                    Style::default()
+                        .fg(if is_sel {
+                            theme.selection_foreground
+                        } else {
+                            theme.variable
+                        })
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:<22} ", sanitize_terminal_inline(&item.preview)),
+                    Style::default()
+                        .fg(if item.sensitive {
+                            theme.warning
+                        } else {
+                            theme.foreground
+                        })
+                        .bg(bg),
+                ),
+                Span::styled(
+                    sanitize_terminal_inline(&item.source_label),
+                    Style::default().fg(theme.muted).bg(bg),
+                ),
+            ]))
+        })
+        .collect();
+    frame.render_widget(List::new(items), inner);
+}
+
+fn render_auth_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    let icons = Icons::for_mode(app.icon_mode);
+    let detected = app.detected_auth();
+    let focused = app.focused_panel == Panel::Request;
+    let selected = app
+        .req_row_selected
+        .min(AuthSchemeKind::ALL.len().saturating_sub(1));
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            format!("  {:<20} {:<28} {}", "SCHEME", "CREDENTIAL", "SOURCE"),
+            Style::default()
+                .fg(theme.muted)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )]))
+        .style(Style::default().bg(theme.surface)),
+        split[0],
+    );
+
+    let mut items: Vec<ListItem<'_>> = AuthSchemeKind::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &scheme)| {
+            let is_sel = focused && i == selected;
+            let is_active = detected.kind == scheme;
+            let bg = if is_sel {
+                theme.selection_background
+            } else {
+                theme.canvas
+            };
+            let dot = if is_active {
+                icons.modified
+            } else {
+                icons.unchecked
+            };
+            let cred_display = if !is_active || scheme == AuthSchemeKind::None {
+                "—".to_string()
+            } else if app.req_reveal_secrets || detected.value.starts_with("{{") {
+                sanitize_terminal_inline(&detected.value)
+            } else {
+                "•••••••••• (v reveal)".to_string()
+            };
+            let source_display = if is_active { detected.origin } else { "" };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if is_sel { "▎ " } else { "  " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{dot} "),
+                    Style::default()
+                        .fg(if is_active {
+                            theme.success
+                        } else {
+                            theme.muted
+                        })
+                        .bg(bg),
+                ),
+                Span::styled(
+                    format!("{:<18} ", scheme.label()),
+                    Style::default()
+                        .fg(if is_sel {
+                            theme.selection_foreground
+                        } else if is_active {
+                            theme.foreground
+                        } else {
+                            theme.secondary_foreground
+                        })
+                        .bg(bg)
+                        .add_modifier(if is_active || is_sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    format!("{:<28} ", clip_chars(&cred_display, 26)),
+                    Style::default()
+                        .fg(if detected.value.starts_with("{{") && is_active {
+                            theme.variable
+                        } else {
+                            theme.muted
+                        })
+                        .bg(bg),
+                ),
+                Span::styled(source_display, Style::default().fg(theme.accent).bg(bg)),
+            ]))
+        })
+        .collect();
+
+    items.push(ListItem::new(Line::from("")));
+    items.push(ListItem::new(Line::from(Span::styled(
+        "  Enter configure scheme · v reveal · Projects directly into standard Authorization / API-Key headers.",
+        Style::default().fg(theme.muted).bg(theme.canvas),
+    ))));
+
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        split[1],
+    );
+}
+
+fn render_tests_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    let theme = &app.theme;
+    let assertions = app.display_assertions();
+    let focused = app.focused_panel == Panel::Request;
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "  ASSERTIONS (# @assert)   ·   a add · Enter edit · d remove · Ctrl+S save",
+            Style::default()
+                .fg(theme.muted)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(theme.surface)),
+        split[0],
+    );
+
+    if assertions.is_empty() {
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  No `# @assert` checks defined for this request yet.",
+                    Style::default().fg(theme.muted),
+                )),
+                Line::from(Span::styled(
+                    "  Press `a` to add an assertion (e.g. `status == 200` or `body $.ok == true`).",
+                    Style::default().fg(theme.accent),
+                )),
+            ])
+            .style(Style::default().bg(theme.canvas)),
+            split[1],
+        );
+        return;
+    }
+
+    let selected = app.req_row_selected.min(assertions.len().saturating_sub(1));
+    let mut items: Vec<ListItem<'_>> = assertions
+        .iter()
+        .enumerate()
+        .map(|(i, expr)| {
+            let is_sel = focused && i == selected;
+            let bg = if is_sel {
+                theme.selection_background
+            } else {
+                theme.canvas
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    if is_sel { "▎ " } else { "  " },
+                    Style::default().fg(theme.accent).bg(bg),
+                ),
+                Span::styled(
+                    format!("{:>2}. ", i + 1),
+                    Style::default().fg(theme.muted).bg(bg),
+                ),
+                Span::styled(
+                    sanitize_terminal_inline(expr),
+                    Style::default()
+                        .fg(if is_sel {
+                            theme.selection_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .bg(bg),
+                ),
+            ]))
+        })
+        .collect();
+    items.push(ListItem::new(Line::from(Span::styled(
+        "  + Add assertion (a)",
+        Style::default().fg(theme.muted).bg(theme.canvas),
+    ))));
+
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        split[1],
+    );
 }
 
 fn render_load_tab(
@@ -518,7 +1299,7 @@ fn render_load_tab(
         let bg = if is_sel {
             theme.selection_background
         } else {
-            theme.background
+            theme.canvas
         };
         let (origin, origin_color) = if is_override {
             ("[override]", theme.warning)
@@ -529,7 +1310,7 @@ fn render_load_tab(
         };
         lines.push(Line::from(vec![
             Span::styled(
-                if is_sel { "> " } else { "  " },
+                if is_sel { "▎ " } else { "  " },
                 Style::default().fg(theme.accent).bg(bg),
             ),
             Span::styled(
@@ -661,7 +1442,7 @@ fn render_load_tab(
                                     .collect::<Vec<_>>()
                                     .join(" "),
                             ),
-                            Style::default().fg(theme.accent),
+                            Style::default().fg(theme.variable),
                         ),
                     ]));
                 }
@@ -715,6 +1496,7 @@ fn render_load_tab(
 
     frame.render_widget(
         Paragraph::new(lines)
+            .style(Style::default().bg(theme.canvas))
             .scroll((app.req_preview_scroll.min(u16::MAX as usize) as u16, 0))
             .wrap(Wrap { trim: false }),
         area,
@@ -723,19 +1505,38 @@ fn render_load_tab(
 
 fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
+    let icons = Icons::for_mode(app.icon_mode);
     let params = app.display_query_params();
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("       {:<19} {}", "KEY", "VALUE"),
+            Style::default()
+                .fg(theme.muted)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(theme.surface)),
+        split[0],
+    );
+
     if params.is_empty() {
         frame.render_widget(
-            Paragraph::new("No query parameters. Press `a` to add a temporary parameter override.")
-                .style(Style::default().fg(theme.muted)),
-            area,
+            Paragraph::new("  + Add parameter (press `a`)")
+                .style(Style::default().fg(theme.muted).bg(theme.canvas)),
+            split[1],
         );
         return;
     }
 
     let focused = app.focused_panel == Panel::Request;
     let selected = app.req_row_selected.min(params.len().saturating_sub(1));
-    let items: Vec<ListItem<'_>> = params
+    let mut items: Vec<ListItem<'_>> = params
         .iter()
         .enumerate()
         .map(|(i, p)| {
@@ -743,7 +1544,7 @@ fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.canvas
             };
             let display_val = if (is_sensitive_name(&p.key)
                 || crate::redact::looks_like_credential(&p.value))
@@ -753,7 +1554,11 @@ fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             } else {
                 sanitize_terminal_inline(&p.value)
             };
-            let toggle_box = if p.enabled { "[x] " } else { "[ ] " };
+            let check = if p.enabled {
+                format!("[{}]", icons.check)
+            } else {
+                "[ ]".to_string()
+            };
             let key_fg = if !p.enabled {
                 theme.muted
             } else {
@@ -763,23 +1568,25 @@ fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                 theme.selection_foreground
             } else if !p.enabled {
                 theme.muted
+            } else if display_val.contains("{{") {
+                theme.variable
             } else {
                 theme.foreground
             };
             let badge = if !p.enabled {
-                " [Disabled]"
+                "  [Disabled]"
             } else if p.modified {
-                " [Modified]"
+                "  [Modified]"
             } else {
                 ""
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    if is_sel { "> " } else { "  " },
+                    if is_sel { "▎ " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
-                    toggle_box,
+                    format!("{check}  "),
                     Style::default()
                         .fg(if p.enabled {
                             theme.success
@@ -789,7 +1596,7 @@ fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                         .bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<18}", sanitize_terminal_inline(&p.key)),
+                    format!("{:<19}", sanitize_terminal_inline(&p.key)),
                     Style::default()
                         .fg(key_fg)
                         .bg(bg)
@@ -805,26 +1612,51 @@ fn render_params_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ]))
         })
         .collect();
+    items.push(ListItem::new(Line::from(Span::styled(
+        "  +  Add parameter (a)",
+        Style::default().fg(theme.muted).bg(theme.canvas),
+    ))));
 
-    frame.render_widget(List::new(items), area);
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        split[1],
+    );
 }
 
 fn render_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
+    let icons = Icons::for_mode(app.icon_mode);
     let rows = app.display_headers();
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!("       {:<20} {:<26} {}", "HEADER", "VALUE", "SOURCE"),
+            Style::default()
+                .fg(theme.muted)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .style(Style::default().bg(theme.surface)),
+        split[0],
+    );
 
     if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new("No headers declared. Press `a` to add a temporary header override.")
-                .style(Style::default().fg(theme.muted)),
-            area,
+            Paragraph::new("  + Add header (press `a`)")
+                .style(Style::default().fg(theme.muted).bg(theme.canvas)),
+            split[1],
         );
         return;
     }
 
     let focused = app.focused_panel == Panel::Request;
     let selected = app.req_row_selected.min(rows.len().saturating_sub(1));
-    let items: Vec<ListItem<'_>> = rows
+    let mut items: Vec<ListItem<'_>> = rows
         .iter()
         .enumerate()
         .map(|(i, (name, val, origin, enabled))| {
@@ -832,14 +1664,18 @@ fn render_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.canvas
             };
             let display_val = if app.req_reveal_secrets {
                 sanitize_terminal_inline(val)
             } else {
                 sanitize_terminal_inline(&redact_header_value(name, val))
             };
-            let toggle_box = if *enabled { "[x] " } else { "[ ] " };
+            let check = if *enabled {
+                format!("[{}]", icons.check)
+            } else {
+                "[ ]".to_string()
+            };
             let origin_color = if !*enabled {
                 theme.warning
             } else {
@@ -856,11 +1692,11 @@ fn render_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             };
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    if is_sel { "> " } else { "  " },
+                    if is_sel { "▎ " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
-                    toggle_box,
+                    format!("{check}  "),
                     Style::default()
                         .fg(if *enabled { theme.success } else { theme.muted })
                         .bg(bg),
@@ -880,13 +1716,16 @@ fn render_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
                             Modifier::CROSSED_OUT
                         }),
                 ),
+                Span::styled(" ", Style::default().bg(bg)),
                 Span::styled(
-                    display_val,
+                    format!("{:<25}", clip_chars(&display_val, 24)),
                     Style::default()
                         .fg(if is_sel {
                             theme.selection_foreground
                         } else if !*enabled {
                             theme.muted
+                        } else if display_val.contains("{{") {
+                            theme.variable
                         } else {
                             theme.foreground
                         })
@@ -896,8 +1735,15 @@ fn render_headers_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             ]))
         })
         .collect();
+    items.push(ListItem::new(Line::from(Span::styled(
+        "  +  Add header (a)",
+        Style::default().fg(theme.muted).bg(theme.canvas),
+    ))));
 
-    frame.render_widget(List::new(items), area);
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        split[1],
+    );
 }
 
 fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
@@ -905,7 +1751,7 @@ fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let Some(preview) = app.resolved_preview_for_selected() else {
         frame.render_widget(
             Paragraph::new("Select a request to preview its resolved parameters.")
-                .style(Style::default().fg(theme.muted)),
+                .style(Style::default().fg(theme.muted).bg(theme.canvas)),
             area,
         );
         return;
@@ -935,7 +1781,7 @@ fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             Span::styled(
                 " LOAD ",
                 Style::default()
-                    .fg(theme.selection_foreground)
+                    .fg(theme.on_accent_fg())
                     .bg(theme.streaming)
                     .add_modifier(Modifier::BOLD),
             ),
@@ -1117,6 +1963,7 @@ fn render_preview_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     }
 
     let para = Paragraph::new(lines)
+        .style(Style::default().bg(theme.canvas))
         .scroll((app.req_preview_scroll.min(u16::MAX as usize) as u16, 0))
         .wrap(Wrap { trim: false });
     frame.render_widget(para, area);
@@ -1136,7 +1983,7 @@ fn render_body_tab(
         .map(std::path::Path::to_path_buf)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-    // 1. Structured Multipart Form-Data view for ergonomic upload inspection & file picking
+    // 1. Structured Multipart Form-Data view
     if is_simplified_multipart_block(eff_block) {
         let fields = parse_simplified_multipart_fields(&eff_block.body);
         if !fields.is_empty() {
@@ -1150,13 +1997,15 @@ fn render_body_tab(
                         format!(" [Multipart · {} field(s)] ", fields.len()),
                         Style::default()
                             .fg(theme.accent)
+                            .bg(theme.surface)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
                         "Enter/f: pick upload file · a: add file · i/Ctrl-e: raw body editor",
-                        Style::default().fg(theme.muted),
+                        Style::default().fg(theme.muted).bg(theme.surface),
                     ),
-                ])),
+                ]))
+                .style(Style::default().bg(theme.surface)),
                 split[0],
             );
 
@@ -1170,9 +2019,9 @@ fn render_body_tab(
                     let bg = if is_sel {
                         theme.selection_background
                     } else {
-                        theme.background
+                        theme.canvas
                     };
-                    let marker = if is_sel { "> " } else { "  " };
+                    let marker = if is_sel { "▎ " } else { "  " };
                     match &row.kind {
                         MultipartFieldKind::Text { value } => ListItem::new(Line::from(vec![
                             Span::styled(marker, Style::default().fg(theme.accent).bg(bg)),
@@ -1249,7 +2098,10 @@ fn render_body_tab(
                     }
                 })
                 .collect();
-            frame.render_widget(List::new(items), split[1]);
+            frame.render_widget(
+                List::new(items).style(Style::default().bg(theme.canvas)),
+                split[1],
+            );
             return;
         }
     }
@@ -1297,7 +2149,6 @@ fn render_body_tab(
             ]),
         ];
 
-        // Preview small UTF-8 included files with syntax highlighting
         if !raw
             && size_opt.is_some_and(|sz| sz <= 64 * 1024)
             && let Ok(contents) = std::fs::read_to_string(&resolved)
@@ -1316,14 +2167,19 @@ fn render_body_tab(
                 hl.spans.insert(
                     0,
                     Span::styled(
-                        format!("{:>4} | ", idx + 1),
+                        format!("{:>4} │ ", idx + 1),
                         Style::default().fg(theme.muted),
                     ),
                 );
                 lines.push(hl);
             }
         }
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .style(Style::default().bg(theme.canvas))
+                .wrap(Wrap { trim: false }),
+            area,
+        );
         return;
     }
 
@@ -1332,21 +2188,22 @@ fn render_body_tab(
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
-                    "Empty request body.",
+                    "  Empty request body.",
                     Style::default().fg(theme.muted),
                 )),
                 Line::from(Span::styled(
-                    "Press Enter / Ctrl-e to open the in-TUI Body Editor, or `f` / Ctrl-o to attach a file.",
+                    "  Press Enter / i / Ctrl-e to open the in-TUI Body Editor, or `f` to attach a file.",
                     Style::default().fg(theme.muted),
                 )),
             ])
+            .style(Style::default().bg(theme.canvas))
             .wrap(Wrap { trim: false }),
             area,
         );
         return;
     }
 
-    // 4. Syntax-highlighted inline text body (gRPC request payloads are canonical protobuf JSON)
+    // 4. Syntax-highlighted inline text body
     let ct = if eff_block.protocol == crate::protocol::Protocol::Grpc {
         Some("application/json")
     } else {
@@ -1358,11 +2215,12 @@ fn render_body_tab(
             format!(" [{}] ", syntax.label()),
             Style::default()
                 .fg(theme.accent)
+                .bg(theme.surface)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "Enter/Ctrl-e: in-TUI editor · f: attach file · u: reset override",
-            Style::default().fg(theme.muted),
+            " Enter/i/Ctrl-e: in-TUI editor · f: attach file · u: reset · Ctrl+S: save ",
+            Style::default().fg(theme.muted).bg(theme.surface),
         ),
     ])];
     let highlighted = highlight_body_lines(&eff_block.body, syntax, theme);
@@ -1374,33 +2232,48 @@ fn render_body_tab(
         hl.spans.insert(
             0,
             Span::styled(
-                format!("{:>4} | ", idx + 1),
+                format!("{:>4} │ ", idx + 1),
                 Style::default().fg(theme.muted),
             ),
         );
         lines.push(hl);
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(theme.canvas))
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn render_variables_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
-    let vars = app.inspected_env.non_os_variables();
-    if vars.is_empty() {
-        frame.render_widget(
-            Paragraph::new(format!(
-                "No project/document variables for env '{}'. Press `E` to manage environments.",
-                sanitize_terminal_inline(&app.active_env)
-            ))
-            .style(Style::default().fg(theme.muted)),
-            area,
-        );
-        return;
-    }
-
     let focused = app.focused_panel == Panel::Request;
-    let selected = app.req_row_selected.min(vars.len().saturating_sub(1));
-    let items: Vec<ListItem<'_>> = vars
+    let vars = app.inspected_env.non_os_variables();
+
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            format!("  {:<20} {:<28} {}", "VARIABLE", "VALUE", "SOURCE"),
+            Style::default()
+                .fg(theme.muted)
+                .bg(theme.surface)
+                .add_modifier(Modifier::BOLD),
+        )]))
+        .style(Style::default().bg(theme.surface)),
+        split[0],
+    );
+
+    let selected = if vars.is_empty() {
+        0
+    } else {
+        app.req_row_selected.min(vars.len().saturating_sub(1))
+    };
+    let mut items: Vec<ListItem<'_>> = vars
         .iter()
         .enumerate()
         .map(|(i, v)| {
@@ -1408,36 +2281,59 @@ fn render_variables_tab(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
             let bg = if is_sel {
                 theme.selection_background
             } else {
-                theme.background
+                theme.canvas
             };
             let val = sanitize_terminal_inline(&v.display_value(app.req_reveal_secrets));
             ListItem::new(Line::from(vec![
                 Span::styled(
-                    if is_sel { "> " } else { "  " },
+                    if is_sel { "▎ " } else { "  " },
                     Style::default().fg(theme.accent).bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<20}", sanitize_terminal_inline(&v.name)),
-                    Style::default().fg(theme.syntax_key).bg(bg),
+                    format!("{:<20} ", sanitize_terminal_inline(&v.name)),
+                    Style::default().fg(theme.variable).bg(bg),
                 ),
                 Span::styled(
-                    format!("{:<28}", val),
+                    format!("{:<28} ", clip_chars(&val, 26)),
                     Style::default()
                         .fg(if is_sel {
                             theme.selection_foreground
+                        } else if v.sensitive && !app.req_reveal_secrets {
+                            theme.warning
                         } else {
                             theme.foreground
                         })
                         .bg(bg),
                 ),
                 Span::styled(
-                    format!(" [{}]", v.source.short_label()),
+                    format!("[{}]", v.source.short_label()),
                     Style::default().fg(theme.muted).bg(bg),
                 ),
             ]))
+            .style(Style::default().bg(bg))
         })
         .collect();
-    frame.render_widget(List::new(items), area);
+
+    items.push(
+        ListItem::new(Line::from(Span::styled(
+            "  + Add variable (press `a`)",
+            Style::default().fg(theme.muted).bg(theme.canvas),
+        )))
+        .style(Style::default().bg(theme.canvas)),
+    );
+    items.push(ListItem::new(Line::from("")).style(Style::default().bg(theme.canvas)));
+    items.push(
+        ListItem::new(Line::from(Span::styled(
+            "  Enter edit value · a add · v reveal/mask · u reset · E manage environments",
+            Style::default().fg(theme.muted).bg(theme.canvas),
+        )))
+        .style(Style::default().bg(theme.canvas)),
+    );
+
+    frame.render_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        split[1],
+    );
 }
 
 fn render_source_tab(
@@ -1448,15 +2344,50 @@ fn render_source_tab(
     req: &crate::app::workspace::WorkspaceRequest,
 ) {
     let theme = &app.theme;
-    let start = req.block.start_line.saturating_sub(1);
-    let end = req.block.end_line;
-    let raw_lines: Vec<&str> = doc.raw_content.lines().collect();
-    let snippet = raw_lines
-        .get(start..end.min(raw_lines.len()))
-        .unwrap_or(&[]);
+    let draft_owned: String;
+    let (snippet, first_line): (Vec<&str>, usize) = if doc.rel_path == "[Scratchpad]"
+        && let Some(eff) = app.effective_selected_block()
+    {
+        let heading = eff
+            .name
+            .as_deref()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(&req.label);
+        let headers: Vec<(String, String)> = eff
+            .headers
+            .iter()
+            .map(|h| (h.name.clone(), h.value.clone()))
+            .collect();
+        let assertions: Vec<String> = eff
+            .metadata
+            .get("assert")
+            .map(|list| list.iter().map(|e| e.value.clone()).collect())
+            .unwrap_or_default();
+        draft_owned = crate::app::source_edit::format_new_http_block(
+            heading,
+            &eff.method,
+            &eff.url,
+            &headers,
+            &eff.body,
+            &assertions,
+        );
+        (draft_owned.lines().collect(), 1)
+    } else {
+        let start = req.block.start_line.saturating_sub(1);
+        let end = req.block.end_line;
+        let raw_lines: Vec<&str> = doc.raw_content.lines().collect();
+        let slice = raw_lines
+            .get(start..end.min(raw_lines.len()))
+            .unwrap_or(&[])
+            .to_vec();
+        (slice, start + 1)
+    };
 
-    let all_lines = highlight_http_source_lines(snippet, start + 1, theme);
+    let all_lines = highlight_http_source_lines(&snippet, first_line, theme);
     let lines: Vec<Line<'_>> = all_lines.into_iter().skip(app.req_source_scroll).collect();
 
-    frame.render_widget(Paragraph::new(lines), area);
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().bg(theme.canvas)),
+        area,
+    );
 }

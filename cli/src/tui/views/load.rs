@@ -5,19 +5,21 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::app::sanitize::sanitize_terminal_inline;
 use crate::load::{LatencyDistribution, LoadProgressUpdate, LoadRunState, LoadTarget};
 use crate::tui::action::{LoadResponseTab, Panel};
 use crate::tui::app::TuiApp;
+use crate::tui::components::{fill_surface, render_section_tabs};
 use crate::tui::theme::Theme;
-use crate::tui::views::{format_duration_clock, panel_block};
+use crate::tui::views::format_duration_clock;
 
 pub fn render_load_benchmark_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
     let focused = app.focused_panel == Panel::Response;
     let run = app.current_load_run();
+    fill_surface(frame, area, theme.canvas);
 
     let mut title = match run.map(|r| &r.latest) {
         None => "LOAD BENCHMARK \u{b7} READY".to_string(),
@@ -39,14 +41,35 @@ pub fn render_load_benchmark_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiA
     if app.zoomed_panel == Some(Panel::Response) {
         title.push_str(" [ZOOM \u{b7} z restore]");
     }
-    let block = panel_block(title, focused, theme);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(area);
+
+    let bar = if focused { "▎ " } else { "  " };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(bar, Style::default().fg(theme.accent).bg(theme.canvas)),
+            Span::styled(
+                title,
+                Style::default()
+                    .fg(if focused {
+                        theme.accent
+                    } else {
+                        theme.streaming
+                    })
+                    .bg(theme.canvas)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .style(Style::default().bg(theme.canvas)),
+        layout[0],
+    );
 
     let has_scenarios = app.current_load_has_scenarios();
     let tabs_slice: &[LoadResponseTab] = if has_scenarios {
@@ -54,16 +77,16 @@ pub fn render_load_benchmark_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiA
     } else {
         &LoadResponseTab::BASE
     };
-    let titles: Vec<Line<'_>> = tabs_slice
+    let tab_labels: Vec<String> = tabs_slice
         .iter()
         .map(|t| {
             if *t == LoadResponseTab::Errors
                 && let Some(r) = run
                 && r.latest.report.failed > 0
             {
-                Line::from(format!("Errors ({})", r.latest.report.failed))
+                format!("Errors ({})", r.latest.report.failed)
             } else {
-                Line::from(t.title())
+                t.title().to_string()
             }
         })
         .collect();
@@ -73,20 +96,17 @@ pub fn render_load_benchmark_panel(frame: &mut Frame<'_>, area: Rect, app: &TuiA
         LoadResponseTab::Summary
     };
     let sel = tabs_slice.iter().position(|t| *t == active).unwrap_or(0);
-    frame.render_widget(
-        Tabs::new(titles)
-            .select(sel)
-            .style(Style::default().fg(theme.muted))
-            .highlight_style(
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-            )
-            .divider(" | "),
-        layout[0],
+    render_section_tabs(
+        frame,
+        layout[1],
+        &tab_labels,
+        sel,
+        focused,
+        theme.canvas,
+        theme,
     );
 
-    let body = layout[1];
+    let body = layout[2];
     let Some(run) = run else {
         render_ready(frame, body, app);
         return;
