@@ -206,12 +206,32 @@ impl AppPaths {
         self.data_dir.join("responses")
     }
 
+    pub fn workspaces_dir(&self) -> PathBuf {
+        self.data_dir.join("workspaces")
+    }
+
+    pub fn personal_workspace_dir(&self, slug: &str) -> PathBuf {
+        self.workspaces_dir().join(slug)
+    }
+
+    pub fn cookies_dir(&self) -> PathBuf {
+        self.data_dir.join("cookies")
+    }
+
     pub fn session_file(&self) -> PathBuf {
         self.state_dir.join("session.json")
     }
 
+    pub fn drafts_dir(&self) -> PathBuf {
+        self.state_dir.join("drafts")
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.state_dir.join("logs")
+    }
+
+    pub fn openapi_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("openapi")
     }
 }
 
@@ -286,6 +306,69 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), NuntioError> {
     if let Err(err) = fs::rename(&tmp_path, path) {
         // On Windows, `rename` may fail if the target already exists; fall back safely
         // only when the target exists.
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+                if fs::rename(&tmp_path, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(NuntioError::Io {
+            path: path.to_path_buf(),
+            message: format!("failed to commit atomic write: {err}"),
+        });
+    }
+
+    Ok(())
+}
+
+/// Atomically write `bytes` to a user-owned or workspace `.http` file while preserving
+/// existing file permissions when the destination already exists (preventing unintended
+/// Git filemode diffs or breaking team readability on user-owned repositories).
+pub fn write_atomic_preserving_mode(path: &Path, bytes: &[u8]) -> Result<(), NuntioError> {
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let parent = path.parent().ok_or_else(|| NuntioError::Io {
+        path: path.to_path_buf(),
+        message: "cannot determine parent directory for atomic write".to_string(),
+    })?;
+    if !parent.exists() {
+        fs::create_dir_all(parent).map_err(|e| NuntioError::Io {
+            path: parent.to_path_buf(),
+            message: format!("failed to create directory: {e}"),
+        })?;
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("nuntio");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file: File = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(NuntioError::Io {
+            path: path.to_path_buf(),
+            message: format!("failed to write temporary file: {err}"),
+        });
+    }
+
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp_path, perms);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
         #[cfg(windows)]
         {
             if path.exists() {

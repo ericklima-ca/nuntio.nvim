@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod config;
+pub mod drafts;
 pub mod editor;
 pub mod environments;
 pub mod execution;
@@ -10,8 +11,10 @@ pub mod paths;
 pub mod projects;
 pub mod sanitize;
 pub mod session;
+pub mod source_edit;
 pub mod tty_prompt;
 pub mod workspace;
+pub mod workspaces;
 
 use std::path::Path;
 

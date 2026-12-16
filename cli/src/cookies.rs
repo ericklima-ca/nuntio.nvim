@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::app::paths::AppPaths;
@@ -44,9 +45,29 @@ pub struct CookieJar {
     pub cookies: Vec<StoredCookie>,
 }
 
-/// Default persistent cookie jar file path inside Nuntio's platform data directory.
+/// Legacy global cookie jar path from pre-2.0 versions.
+/// Never auto-distributed across workspaces; isolated as legacy data for explicit user review.
 pub fn default_cookie_jar_path(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("nuntio_cookies.jar")
+}
+
+/// Workspace- and environment-isolated persistent cookie jar path.
+/// Uses fixed-length SHA-256 hex prefixes so arbitrary workspace/environment names
+/// cannot escape `paths.cookies_dir()` or collide across contexts.
+pub fn isolated_cookie_jar_path(paths: &AppPaths, workspace_id: &str, env_name: &str) -> PathBuf {
+    let ws_hash = short_scope_hash(workspace_id);
+    let env_hash = short_scope_hash(&env_name.trim().to_ascii_lowercase());
+    paths
+        .cookies_dir()
+        .join(ws_hash)
+        .join(format!("{env_hash}.jar"))
+}
+
+fn short_scope_hash(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let digest = hasher.finalize();
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 impl CookieJar {
@@ -524,5 +545,22 @@ mod tests {
             1_700_000_010,
         );
         assert!(jar.cookies.is_empty());
+    }
+
+    #[test]
+    fn isolates_cookie_jar_paths_by_workspace_and_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path());
+
+        let ws1_dev = isolated_cookie_jar_path(&paths, "personal:personal", "dev");
+        let ws1_prod = isolated_cookie_jar_path(&paths, "personal:personal", "production");
+        let ws2_dev = isolated_cookie_jar_path(&paths, "project-uuid-2", "dev");
+        let traversal = isolated_cookie_jar_path(&paths, "../../etc", "../passwd");
+
+        assert_ne!(ws1_dev, ws1_prod);
+        assert_ne!(ws1_dev, ws2_dev);
+        assert!(ws1_dev.starts_with(paths.cookies_dir()));
+        assert!(traversal.starts_with(paths.cookies_dir()));
+        assert!(!traversal.to_string_lossy().contains(".."));
     }
 }

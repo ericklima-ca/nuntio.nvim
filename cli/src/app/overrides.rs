@@ -92,17 +92,22 @@ pub struct HeaderOverrideRow {
 
 /// Temporary, in-memory request overrides scoped to `(project_id, environment, request_id)`.
 ///
-/// Never modifies `.http` source files on disk. Records `base_fingerprint` so external edits
-/// to the source file are detected as stale before applying or executing.
+/// Never modifies `.http` source files on disk unless the user triggers an explicit Save.
+/// Records `base_fingerprint` and optional `base_file_hash` so external edits to the source
+/// file are detected as stale / conflicting before applying or saving.
 #[derive(Debug, Clone)]
 pub struct RequestOverride {
     pub base_fingerprint: String,
+    pub base_file_hash: Option<String>,
+    pub name_override: Option<String>,
+    pub method_override: Option<String>,
     pub url_override: Option<String>,
     pub query_params: Option<Vec<QueryParamRow>>,
     pub header_overrides: BTreeMap<String, Option<String>>,
     pub disabled_headers: BTreeSet<String>,
     pub added_headers: Vec<(String, String)>,
     pub body_override: Option<String>,
+    pub assertions_override: Option<Vec<String>>,
     pub variable_overrides: BTreeMap<String, String>,
 }
 
@@ -110,23 +115,30 @@ impl RequestOverride {
     pub fn new(base_fingerprint: String) -> Self {
         Self {
             base_fingerprint,
+            base_file_hash: None,
+            name_override: None,
+            method_override: None,
             url_override: None,
             query_params: None,
             header_overrides: BTreeMap::new(),
             disabled_headers: BTreeSet::new(),
             added_headers: Vec::new(),
             body_override: None,
+            assertions_override: None,
             variable_overrides: BTreeMap::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.url_override.is_none()
+        self.name_override.is_none()
+            && self.method_override.is_none()
+            && self.url_override.is_none()
             && self.query_params.is_none()
             && self.header_overrides.is_empty()
             && self.disabled_headers.is_empty()
             && self.added_headers.is_empty()
             && self.body_override.is_none()
+            && self.assertions_override.is_none()
             && self.variable_overrides.is_empty()
     }
 
@@ -136,6 +148,12 @@ impl RequestOverride {
 
     pub fn override_count(&self) -> usize {
         let mut n = 0;
+        if self.name_override.is_some() {
+            n += 1;
+        }
+        if self.method_override.is_some() {
+            n += 1;
+        }
         if self.url_override.is_some() {
             n += 1;
         }
@@ -150,6 +168,9 @@ impl RequestOverride {
         n += self.disabled_headers.len();
         n += self.added_headers.len();
         if self.body_override.is_some() {
+            n += 1;
+        }
+        if self.assertions_override.is_some() {
             n += 1;
         }
         n += self.variable_overrides.len();
@@ -229,6 +250,19 @@ pub fn apply_overrides_to_block(
     let Some(ov) = overrides else {
         return effective;
     };
+
+    if let Some(name) = &ov.name_override {
+        effective.name = Some(name.clone());
+        effective.heading = Some(name.clone());
+    }
+    if let Some(method) = &ov.method_override {
+        effective.method = method.clone();
+        if method.eq_ignore_ascii_case("GRPC") {
+            effective.protocol = crate::protocol::Protocol::Grpc;
+        } else {
+            effective.protocol = crate::protocol::Protocol::Http;
+        }
+    }
 
     if let Some(url) = &ov.url_override {
         effective.url = url.clone();
@@ -320,6 +354,22 @@ pub fn apply_overrides_to_block(
             }
         } else {
             effective.body_file = None;
+        }
+    }
+
+    if let Some(assertions) = &ov.assertions_override {
+        let entries: Vec<crate::document::MetadataEntry> = assertions
+            .iter()
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| crate::document::MetadataEntry {
+                value: a.trim().to_string(),
+                line: block.icon_line,
+            })
+            .collect();
+        if entries.is_empty() {
+            effective.metadata.remove("assert");
+        } else {
+            effective.metadata.insert("assert".to_string(), entries);
         }
     }
 

@@ -75,6 +75,7 @@ async fn main() -> ExitCode {
             run_tui(TuiLaunchOptions {
                 path: args.path,
                 project_alias: args.project,
+                workspace_slug: args.workspace,
                 env: args.env,
                 transport: args.transport.map(Into::into),
             })
