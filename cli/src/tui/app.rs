@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 use crate::app::AppContext;
 use crate::app::config::{
@@ -2485,6 +2487,27 @@ impl TuiApp {
     /// Primary keyboard event entry point. Strictly separates text-input mode and overlays
     /// from normal navigation so typing NEVER triggers global request execution shortcuts!
     pub fn handle_key(&mut self, ev: KeyEvent) -> Vec<Effect> {
+        // Windows Console / Windows Terminal (and Kitty keyboard protocol) emit `KeyEventKind::Release`
+        // on key-up in addition to `Press`/`Repeat`. Ignore releases so every keypress registers once.
+        if ev.kind == KeyEventKind::Release {
+            return Vec::new();
+        }
+        // On Windows international keyboards (e.g. ABNT2 / European layouts), AltGr produces
+        // `CONTROL | ALT` alongside the resulting printable character. Normalize it to plain text.
+        #[cfg(windows)]
+        let ev = {
+            let mut ev = ev;
+            if ev
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && matches!(ev.code, KeyCode::Char(c) if !c.is_control())
+            {
+                ev.modifiers
+                    .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            }
+            ev
+        };
+
         // Ctrl-C always interrupts/closes safely
         if ev.modifiers.contains(KeyModifiers::CONTROL) && ev.code == KeyCode::Char('c') {
             return self.request_quit();

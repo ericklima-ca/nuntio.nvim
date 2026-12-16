@@ -24,7 +24,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossterm::event::Event as CrosstermEvent;
+use crossterm::event::{Event as CrosstermEvent, KeyEventKind};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -124,7 +124,7 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
         tokio::select! {
             Some(ev) = term_rx.recv() => {
                 match ev {
-                    CrosstermEvent::Key(key) => {
+                    CrosstermEvent::Key(key) if key.kind != KeyEventKind::Release => {
                         effects.extend(app.handle_key(key));
                         dirty = true;
                     }
