@@ -11,8 +11,60 @@ use crate::resolver::PromptSpec;
 use crate::transport::TransportMode;
 use crate::tui::app::ActiveProject;
 use crate::tui::body_editor::BodyEditorState;
+use crate::tui::composer::AuthSchemeKind;
 use crate::tui::diff::ResponseDiff;
 use crate::tui::file_picker::FilePickerState;
+
+/// Explicit interaction mode governing keyboard event routing (ADR 0010).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputMode {
+    Normal,
+    Insert,
+    Jump,
+}
+
+impl InputMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Insert => "INSERT",
+            Self::Jump => "JUMP",
+        }
+    }
+}
+
+/// Functional destinations exposed in the collapsible primary navigation rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavDestination {
+    Workspaces,
+    Environments,
+    History,
+    Catalog,
+    Sessions,
+    Settings,
+}
+
+impl NavDestination {
+    pub const ALL: [Self; 6] = [
+        Self::Workspaces,
+        Self::Environments,
+        Self::History,
+        Self::Catalog,
+        Self::Sessions,
+        Self::Settings,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Workspaces => "Workspaces",
+            Self::Environments => "Environments",
+            Self::History => "History",
+            Self::Catalog => "Catalog",
+            Self::Sessions => "Sessions",
+            Self::Settings => "Settings",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -52,28 +104,34 @@ impl Panel {
 pub enum RequestTab {
     Load,
     Params,
+    Auth,
     Headers,
     Body,
+    Tests,
     Variables,
     Preview,
     Source,
 }
 
 impl RequestTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Params,
+        Self::Auth,
         Self::Headers,
         Self::Body,
+        Self::Tests,
         Self::Variables,
         Self::Preview,
         Self::Source,
     ];
 
-    pub const LOAD_HTTP: [Self; 7] = [
+    pub const LOAD_HTTP: [Self; 9] = [
         Self::Load,
         Self::Params,
+        Self::Auth,
         Self::Headers,
         Self::Body,
+        Self::Tests,
         Self::Variables,
         Self::Preview,
         Self::Source,
@@ -81,9 +139,10 @@ impl RequestTab {
 
     pub const LOAD_PLAN: [Self; 3] = [Self::Load, Self::Variables, Self::Source];
 
-    pub const GRPC: [Self; 5] = [
+    pub const GRPC: [Self; 6] = [
         Self::Headers,
         Self::Body,
+        Self::Tests,
         Self::Variables,
         Self::Preview,
         Self::Source,
@@ -93,8 +152,10 @@ impl RequestTab {
         match self {
             Self::Load => "Load",
             Self::Params => "Params",
+            Self::Auth => "Auth",
             Self::Headers => "Headers",
             Self::Body => "Body",
+            Self::Tests => "Tests",
             Self::Variables => "Variables",
             Self::Preview => "Preview",
             Self::Source => "Source",
@@ -113,8 +174,10 @@ impl RequestTab {
         match s.to_ascii_lowercase().as_str() {
             "load" => Some(Self::Load),
             "params" => Some(Self::Params),
+            "auth" => Some(Self::Auth),
             "headers" => Some(Self::Headers),
             "body" => Some(Self::Body),
+            "tests" => Some(Self::Tests),
             "variables" => Some(Self::Variables),
             "preview" => Some(Self::Preview),
             "source" => Some(Self::Source),
@@ -294,6 +357,9 @@ pub enum OverrideEditTarget {
     Body,
     SessionVar { original_key: Option<String> },
     LoadOption(LoadOptionField),
+    Assertion { index: Option<usize> },
+    Auth { scheme: AuthSchemeKind },
+    RequestName,
 }
 
 /// Interactive contextual overlays (confirmations, forms, command palette, fuzzy finder, diff, help).
@@ -339,6 +405,8 @@ pub enum Overlay {
     },
     CookieJar {
         path: PathBuf,
+        scope_label: String,
+        legacy_jar_exists: bool,
         jar: CookieJar,
         selected: usize,
         reveal_values: bool,
@@ -361,6 +429,11 @@ pub enum Overlay {
         selected: usize,
         detail_scroll: usize,
     },
+    OpenApiImport {
+        input: String,
+        loading: bool,
+        error: Option<String>,
+    },
     AddProject {
         alias: String,
         path: String,
@@ -376,6 +449,9 @@ pub enum Overlay {
     CommandPalette {
         query: String,
         selected: usize,
+        category_index: usize,
+        shortcuts_only: bool,
+        context: crate::tui::registry::ActionContext,
     },
     FilterEditor {
         expression: String,
@@ -414,6 +490,35 @@ pub enum Overlay {
     Help {
         scroll: usize,
     },
+    MethodPicker {
+        selected: usize,
+    },
+    SaveRequestAs {
+        name: String,
+        file_name: String,
+        save_to_personal: bool,
+        focused_field: usize,
+        error: Option<String>,
+    },
+    SaveConflict {
+        file_path: PathBuf,
+        request_id: String,
+        reason: String,
+        disk_excerpt: String,
+        local_excerpt: String,
+        /// Conservative default `0` = Cancel, `1` = Reload source, `2` = Save as new request.
+        selected_choice: usize,
+    },
+    ConfirmCloseTab {
+        tab_index: usize,
+        request_title: String,
+        /// Conservative default `0` = Cancel, `1` = Save & Close, `2` = Discard & Close.
+        selected_choice: usize,
+    },
+    CreatePersonalWorkspace {
+        name: String,
+        error: Option<String>,
+    },
 }
 
 /// Side-effect commands returned by `TuiApp` state transitions for the runtime loop to execute.
@@ -449,6 +554,9 @@ pub enum Effect {
     CopyToClipboard {
         label: String,
         text: String,
+    },
+    FetchOpenApiSpec {
+        url: String,
     },
     SaveSession,
     Quit {

@@ -1,17 +1,24 @@
 pub mod action;
 pub mod app;
 pub mod body_editor;
+pub mod components;
+pub mod composer;
 pub mod diff;
 pub mod file_picker;
+pub mod glyphs;
 pub mod json_view;
+pub mod jump;
 pub mod keybindings;
 pub mod layout;
 pub mod live_jq;
+pub mod registry;
 pub mod render;
 pub mod syntax;
+pub mod tabs;
 pub mod terminal;
 pub mod theme;
 pub mod views;
+pub mod workbench;
 
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -81,6 +88,8 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
     let (ws_tx, mut ws_rx) = mpsc::channel::<WorkspaceLoadResult>(8);
     let (watch_tx, mut watch_rx) = mpsc::channel::<(String, u64)>(4);
     let (load_tx, mut load_rx) = mpsc::channel::<(u64, LoadProgressUpdate)>(32);
+    let (openapi_tx, mut openapi_rx) =
+        mpsc::channel::<(String, Result<crate::openapi::OpenApiSpec, String>)>(4);
 
     let mut reader = Some(EventReaderHandle::spawn(term_tx.clone()));
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -165,9 +174,13 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                 app.apply_load_progress(run_id, load_upd);
                 dirty = true;
             }
+            Some((url, spec_res)) = openapi_rx.recv() => {
+                app.apply_openapi_fetch_result(url, spec_res);
+                dirty = true;
+            }
             _ = tick.tick() => {
                 // Only redraw on tick when active requests/streams or workspace indexing need live UI updates
-                if app.active_execution_count() > 0 || app.workspace_loading {
+                if app.active_execution_count() > 0 || app.workspace_loading || app.is_openapi_loading() {
                     dirty = true;
                 }
                 watch_tick_counter = watch_tick_counter.wrapping_add(1);
@@ -360,6 +373,25 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                         Err(e) => app.set_status(e.to_string(), true),
                     }
                     dirty = true;
+                }
+                Effect::FetchOpenApiSpec { url } => {
+                    let tx = openapi_tx.clone();
+                    let cache_paths = app.ctx.paths.clone();
+                    tokio::spawn(async move {
+                        let res = match crate::openapi::fetch_remote_spec_with_raw(&url).await {
+                            Ok((spec, final_url, raw_body)) => {
+                                let _ = crate::openapi::save_cached_remote_spec(
+                                    &cache_paths,
+                                    &url,
+                                    &final_url,
+                                    &raw_body,
+                                );
+                                Ok(spec)
+                            }
+                            Err(e) => Err(e.to_string()),
+                        };
+                        let _ = tx.send((url, res)).await;
+                    });
                 }
                 Effect::SaveSession => {
                     app.save_session_now();

@@ -28,6 +28,7 @@ pub fn panel_block<'a>(title: impl Into<String>, focused: bool, theme: &Theme) -
         .title_style(title_style)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.elevated_surface))
 }
 
 pub fn format_bytes(bytes: u64) -> String {

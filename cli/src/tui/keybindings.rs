@@ -178,6 +178,20 @@ pub enum BindableAction {
     OpenFilter,
     OpenCommandPalette,
     FuzzyFindRequest,
+    EnterJumpMode,
+    SaveRequest,
+    NewRequestTab,
+    CloseRequestTab,
+    NextRequestTab,
+    PrevRequestTab,
+    EditUrl,
+    SelectMethod,
+    ToggleSidebar,
+    ToggleLayoutOrientation,
+    ToggleNavRail,
+    ToggleIconMode,
+    OpenPersonalWorkspace,
+    CreatePersonalWorkspace,
     ToggleFavorite,
     RefreshWorkspace,
     CopyContextual,
@@ -186,11 +200,13 @@ pub enum BindableAction {
     EditBodyExternal,
     AttachUploadFile,
     NewScratchpadRequest,
+    ClearDrafts,
     ToggleZoomPanel,
     ToggleAutoReload,
     OpenCookieJar,
     RunLoadTest,
     OpenOpenApiExplorer,
+    ImportOpenApiSpec,
     OpenActiveExecutions,
     ExportResponse,
     TogglePrettyRaw,
@@ -231,6 +247,20 @@ impl BindableAction {
             "open_filter" | "filter" => Some(Self::OpenFilter),
             "command_palette" => Some(Self::OpenCommandPalette),
             "fuzzy_find" => Some(Self::FuzzyFindRequest),
+            "jump_mode" | "jump" => Some(Self::EnterJumpMode),
+            "save_request" | "save" => Some(Self::SaveRequest),
+            "new_request_tab" => Some(Self::NewRequestTab),
+            "close_tab" => Some(Self::CloseRequestTab),
+            "next_tab" => Some(Self::NextRequestTab),
+            "prev_tab" => Some(Self::PrevRequestTab),
+            "edit_url" | "focus_url" => Some(Self::EditUrl),
+            "select_method" | "method" => Some(Self::SelectMethod),
+            "toggle_sidebar" => Some(Self::ToggleSidebar),
+            "toggle_layout" | "toggle_layout_orientation" => Some(Self::ToggleLayoutOrientation),
+            "toggle_nav_rail" | "toggle_rail" => Some(Self::ToggleNavRail),
+            "toggle_icons" | "toggle_icon_mode" => Some(Self::ToggleIconMode),
+            "open_personal_workspace" => Some(Self::OpenPersonalWorkspace),
+            "create_personal_workspace" => Some(Self::CreatePersonalWorkspace),
             "toggle_favorite" => Some(Self::ToggleFavorite),
             "refresh_workspace" | "refresh" => Some(Self::RefreshWorkspace),
             "copy" => Some(Self::CopyContextual),
@@ -239,11 +269,13 @@ impl BindableAction {
             "edit_body_external" => Some(Self::EditBodyExternal),
             "attach_file" | "upload_file" | "file_picker" => Some(Self::AttachUploadFile),
             "new_request" | "scratchpad" | "import_curl" => Some(Self::NewScratchpadRequest),
+            "clear_drafts" | "clear_scratchpad" => Some(Self::ClearDrafts),
             "zoom_panel" | "toggle_zoom" => Some(Self::ToggleZoomPanel),
             "toggle_auto_reload" | "auto_reload" => Some(Self::ToggleAutoReload),
             "cookie_jar" | "cookies" => Some(Self::OpenCookieJar),
             "load_test" | "load" | "benchmark" => Some(Self::RunLoadTest),
             "openapi" | "swagger" | "endpoints" => Some(Self::OpenOpenApiExplorer),
+            "import_openapi" | "openapi_import" => Some(Self::ImportOpenApiSpec),
             "active_executions" | "active" => Some(Self::OpenActiveExecutions),
             "export" => Some(Self::ExportResponse),
             "toggle_pretty" => Some(Self::TogglePrettyRaw),
@@ -284,7 +316,23 @@ impl BindableAction {
             Self::OpenSettings => "Open settings & configuration provenance",
             Self::OpenFilter => "Filter response with jq",
             Self::OpenCommandPalette => "Open searchable command palette",
-            Self::FuzzyFindRequest => "Fuzzy-find request in workspace",
+            Self::FuzzyFindRequest => "Fuzzy-find request in workspace (prefix `>` for commands)",
+            Self::EnterJumpMode => "Enter Jump Mode (fast focus hints over visible regions)",
+            Self::SaveRequest => "Save modified or temporary request to .http file",
+            Self::NewRequestTab => "New blank request tab in composer",
+            Self::CloseRequestTab => "Close active request tab",
+            Self::NextRequestTab => "Switch to next open request tab",
+            Self::PrevRequestTab => "Switch to previous open request tab",
+            Self::EditUrl => "Edit request URL inline (supports {{var}} autocomplete & cURL paste)",
+            Self::SelectMethod => "Select HTTP / gRPC request method",
+            Self::ToggleSidebar => "Toggle workspace sidebar (distraction-free mode)",
+            Self::ToggleLayoutOrientation => {
+                "Toggle Stacked vs Side-by-Side request/response layout"
+            }
+            Self::ToggleNavRail => "Toggle primary navigation rail",
+            Self::ToggleIconMode => "Switch icon rendering mode (Unicode <-> ASCII)",
+            Self::OpenPersonalWorkspace => "Open default Personal local workspace",
+            Self::CreatePersonalWorkspace => "Create a new Personal local workspace",
             Self::ToggleFavorite => "Toggle favorite on selected request/project",
             Self::RefreshWorkspace => "Refresh workspace files from disk",
             Self::CopyContextual => "Copy selected value / body / header",
@@ -293,11 +341,13 @@ impl BindableAction {
             Self::EditBodyExternal => "Edit temporary request body in external $EDITOR",
             Self::AttachUploadFile => "Pick/attach file upload or body include",
             Self::NewScratchpadRequest => "New in-memory scratchpad request or import cURL",
+            Self::ClearDrafts => "Clear all unsaved temporary scratchpad drafts for this workspace",
             Self::ToggleZoomPanel => "Toggle zoom / maximize focused panel",
             Self::ToggleAutoReload => "Toggle automatic reload on external file edits",
             Self::OpenCookieJar => "Inspect & manage persistent session cookie jar",
             Self::RunLoadTest => "Run load test benchmark (# @load / # @scenario)",
             Self::OpenOpenApiExplorer => "Browse OpenAPI / Swagger endpoints & generate requests",
+            Self::ImportOpenApiSpec => "Import OpenAPI / Swagger spec from local file or URL",
             Self::OpenActiveExecutions => "Open Active Requests / Streams drawer",
             Self::ExportResponse => "Export raw response body to file",
             Self::TogglePrettyRaw => "Toggle pretty JSON / raw body",
@@ -364,7 +414,17 @@ impl KeyMap {
         bindings.insert(KeyChord::char('y'), BindableAction::CopyContextual);
         bindings.insert(KeyChord::char('C'), BindableAction::CopyAsCurl);
         bindings.insert(KeyChord::ctrl('e'), BindableAction::EditBody);
-        bindings.insert(KeyChord::ctrl('o'), BindableAction::AttachUploadFile);
+        bindings.insert(KeyChord::ctrl('o'), BindableAction::EnterJumpMode);
+        bindings.insert(KeyChord::ctrl('s'), BindableAction::SaveRequest);
+        bindings.insert(KeyChord::ctrl('n'), BindableAction::NewRequestTab);
+        bindings.insert(KeyChord::ctrl('w'), BindableAction::CloseRequestTab);
+        bindings.insert(KeyChord::ctrl('l'), BindableAction::EditUrl);
+        bindings.insert(KeyChord::char('m'), BindableAction::SelectMethod);
+        bindings.insert(KeyChord::ctrl('b'), BindableAction::ToggleSidebar);
+        bindings.insert(
+            KeyChord::char('\\'),
+            BindableAction::ToggleLayoutOrientation,
+        );
         bindings.insert(KeyChord::char('N'), BindableAction::NewScratchpadRequest);
         bindings.insert(KeyChord::char('z'), BindableAction::ToggleZoomPanel);
         bindings.insert(KeyChord::char('J'), BindableAction::OpenCookieJar);
@@ -461,10 +521,14 @@ impl KeyMap {
     }
 
     pub fn key_for(&self, action: BindableAction) -> Option<String> {
-        self.bindings
+        let mut keys: Vec<String> = self
+            .bindings
             .iter()
-            .find(|(_, a)| **a == action)
+            .filter(|(_, a)| **a == action)
             .map(|(chord, _)| chord.display_label())
+            .collect();
+        keys.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        keys.into_iter().next()
     }
 
     pub fn help_entries(&self) -> Vec<(String, &'static str)> {
