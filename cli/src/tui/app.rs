@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -216,6 +217,16 @@ struct PendingAsyncProject {
     bring_drafts: bool,
 }
 
+/// How long after the first press of the quit key a second one quits.
+const QUIT_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
+
+/// Shown in the status bar between the first and second press of the quit key.
+#[derive(Debug, Clone)]
+pub struct QuitPrompt {
+    pub text: String,
+    pub expires_at: Instant,
+}
+
 /// Complete TUI application state machine.
 /// Rendering functions take `&TuiApp` read-only; mutations go through explicit methods returning `Vec<Effect>`.
 pub struct TuiApp {
@@ -381,6 +392,7 @@ pub struct TuiApp {
     pub status_message: Option<(String, bool)>,
     /// Pre-send validation/resolution error for a specific request (shown prominently in Response pane).
     pub pre_send_error: Option<(String, String)>,
+    pub quit_prompt: Option<QuitPrompt>,
     pub should_quit: bool,
 }
 
@@ -559,6 +571,7 @@ impl TuiApp {
             load_resp_scroll: 0,
             status_message: None,
             pre_send_error: None,
+            quit_prompt: None,
             should_quit: false,
         };
 
@@ -2592,6 +2605,12 @@ impl TuiApp {
             ev
         };
 
+        // Any key answers the quit prompt: only the quit key itself confirms it
+        let quit_confirmed = self
+            .quit_prompt
+            .take()
+            .is_some_and(|prompt| Instant::now() < prompt.expires_at);
+
         // Ctrl-C always interrupts/closes safely
         if ev.modifiers.contains(KeyModifiers::CONTROL) && ev.code == KeyCode::Char('c') {
             return self.request_quit();
@@ -2629,6 +2648,15 @@ impl TuiApp {
 
         // 4. KeyMap dispatch
         if let Some(action) = self.keymap.resolve(ev) {
+            // Running requests have their own confirmation, and other screens only close
+            if action == BindableAction::Quit
+                && !quit_confirmed
+                && !self.quit_key_closes_screen()
+                && self.active_execution_count() == 0
+            {
+                self.show_quit_prompt();
+                return Vec::new();
+            }
             return self.dispatch_action(action);
         }
 
@@ -3940,10 +3968,7 @@ impl TuiApp {
                 Vec::new()
             }
             BindableAction::Quit => {
-                if self.screen != Screen::Workspace
-                    && self.screen != Screen::ProjectSelector
-                    && self.active_project.is_some()
-                {
+                if self.quit_key_closes_screen() {
                     self.env_reveal_secrets = false;
                     self.screen = Screen::Workspace;
                     return Vec::new();
@@ -4382,6 +4407,47 @@ impl TuiApp {
                 Vec::new()
             }
         }
+    }
+
+    /// On secondary screens the quit key returns to the workspace instead of quitting.
+    fn quit_key_closes_screen(&self) -> bool {
+        self.screen != Screen::Workspace
+            && self.screen != Screen::ProjectSelector
+            && self.active_project.is_some()
+    }
+
+    fn show_quit_prompt(&mut self) {
+        let key = self
+            .keymap
+            .key_for(BindableAction::Quit)
+            .unwrap_or_else(|| "q".to_string());
+        let warning = match self.edits_lost_on_quit() {
+            0 => String::new(),
+            1 => "Unsaved edits in 1 request will be lost. ".to_string(),
+            n => format!("Unsaved edits in {n} requests will be lost. "),
+        };
+        self.quit_prompt = Some(QuitPrompt {
+            text: format!("{warning}Press {key} again to quit"),
+            expires_at: Instant::now() + QUIT_CONFIRM_WINDOW,
+        });
+    }
+
+    /// Hide the quit prompt once its time is up. Returns whether a redraw is needed.
+    pub fn expire_quit_prompt(&mut self) -> bool {
+        self.quit_prompt
+            .take_if(|prompt| Instant::now() >= prompt.expires_at)
+            .is_some()
+    }
+
+    /// Requests in any workspace whose edits exist only in memory. Drafts are written to disk on
+    /// exit unless `restore_drafts` is off.
+    fn edits_lost_on_quit(&self) -> usize {
+        let drafts = if self.effective_config.restore_drafts.value {
+            0
+        } else {
+            self.draft_count_in_session()
+        };
+        self.overrides.edited_saved_requests() + drafts
     }
 
     fn request_quit(&mut self) -> Vec<Effect> {

@@ -1167,6 +1167,7 @@ fn unsaved_scratchpad_drafts_restore_on_reopen_with_secret_redaction_and_clear()
     app.handle_key(key(KeyCode::Enter));
 
     // 2. Quit WITHOUT saving (`Ctrl+S` never pressed!)
+    assert!(app.handle_key(key(KeyCode::Char('q'))).is_empty());
     let quit_eff = app.handle_key(key(KeyCode::Char('q')));
     assert!(quit_eff.iter().any(|e| matches!(e, Effect::SaveSession)));
     app.save_session_now();

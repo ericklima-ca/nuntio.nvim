@@ -538,7 +538,9 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     } else {
         format!("{} ", icons.ready_dot)
     };
-    let (right_text, right_color) = if let Some((msg, is_err)) = &app.status_message
+    let (right_text, right_color) = if let Some(prompt) = &app.quit_prompt {
+        (format!(" {} ", prompt.text), theme.warning)
+    } else if let Some((msg, is_err)) = &app.status_message
         && !msg.is_empty()
     {
         (
@@ -561,7 +563,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     };
 
     let is_active_err = matches!(&app.status_message, Some((m, true)) if !m.is_empty());
-    let max_right = if is_active_err {
+    let max_right = if is_active_err || app.quit_prompt.is_some() {
         area.width.saturating_sub(12)
     } else {
         area.width / 2

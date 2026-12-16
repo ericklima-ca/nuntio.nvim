@@ -180,6 +180,9 @@ pub async fn run_tui(launch: TuiLaunchOptions) -> Result<(), NuntioError> {
                 dirty = true;
             }
             _ = tick.tick() => {
+                if app.expire_quit_prompt() {
+                    dirty = true;
+                }
                 // Only redraw on tick when active requests/streams or workspace indexing need live UI updates
                 if app.active_execution_count() > 0 || app.workspace_loading || app.is_openapi_loading() {
                     dirty = true;
