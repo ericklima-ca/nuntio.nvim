@@ -52,7 +52,7 @@
 - **Request Chaining & Multi-Tier Environments**: Automatic prerequisite resolution (`{{auth.response.body.$.token}}`, `# @env-json-key`) and directory-hierarchy merging of `http-client.env.json`, `http-client.private.env.json`, `.env*`, and OS variables.
 - **cURL Interoperability**: Bidirectional `:Nuntio curl` and `:Nuntio from_curl`.
 - **Unary & Server-Streaming gRPC Support (Beta)**: First-class `GRPC` requests inside `.http` / `.rest` files using HTTP/2 (plaintext and TLS), live incremental server-streaming (NDJSON output, live Neovim response updates, mid-stream cancellation), dynamic protobuf canonical JSON mapping via server reflection (`v1` with `v1alpha` fallback) or local `# @proto` / `# @proto-import` / `# @protoset` schemas (compiled in pure Rust via `protox`), metadata and `-bin` binary metadata, separate initial metadata and trailers, gRPC status and JSONPath assertions, cross-protocol HTTP↔gRPC chaining, CLI output/history integration, and Neovim `transport = "native"` execution — without `grpcurl` or `protoc`.
-- **Standalone TUI, CLI & Native Transport (`cli/`)** *(Beta — in development)*: Cross-platform Rust binary (Linux, macOS, Windows; build from source for now) offering `nuntio tui` (interactive API client), `nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history` / `capabilities`, embedded SQLite history with privacy-first defaults, and `nuntio transport --stdio` for Neovim's optional `transport = "native"` backend.
+- **Standalone TUI, CLI & Native Transport (`cli/`)** *(Beta — in development)*: Cross-platform Rust binary (Linux, macOS, Windows; prebuilt release archives on `v*` tags or build from source) offering `nuntio tui` (interactive API client), `nuntio run` / `list` / `load` / `openapi` / `project` / `config` / `history` / `capabilities`, embedded SQLite history with privacy-first defaults, and `nuntio transport --stdio` for Neovim's optional `transport = "native"` backend.
 
 ---
 
@@ -610,18 +610,39 @@ GET {{baseUrl}}/products/{{data.sku}}?store={{data.store}}&i={{$iteration}}
 ## Standalone TUI & CLI (`nuntio`) — Beta (In Development)
 
 > [!NOTE]
-> The standalone TUI and CLI are currently in **Beta (active development)**. Core workflows are functional, while UI polish, keybindings, and CLI ergonomics continue to evolve. Prebuilt binaries are not published or hosted yet — build locally from source with Rust/Cargo.
+> The standalone TUI and CLI are currently in **Beta (active development)**. Core workflows are functional, while UI polish, keybindings, and CLI ergonomics continue to evolve. Prebuilt binaries for Windows, macOS, and Linux are built via [`.github/workflows/release.yml`](.github/workflows/release.yml) on `v*` tags (and manual workflow runs), or you can build locally from source with Rust/Cargo.
 
 The repository includes a standalone Rust binary under [cli/](cli/) tested across **Linux, macOS, and Windows**. It consumes the exact same `.http` / `.rest` files and environment hierarchy as `nuntio.nvim`, and also powers Neovim's optional `transport = "native"` backend.
 
+### Install Prebuilt Binaries (Windows, macOS, Linux)
+
+Download the matching archive from **GitHub Releases** (tagged `v*` builds) along with `SHA256SUMS.txt`:
+
+- **Windows (x64):** `nuntio-<version>-x86_64-pc-windows-msvc.zip` — extract `nuntio.exe` to a folder on your `PATH` (e.g. `%LOCALAPPDATA%\Programs\nuntio\`) and run `nuntio tui` in Windows Terminal.
+- **macOS (Apple Silicon / Intel):** `nuntio-<version>-aarch64-apple-darwin.tar.gz` or `nuntio-<version>-x86_64-apple-darwin.tar.gz`
+- **Linux (x64 / ARM64):** `nuntio-<version>-x86_64-unknown-linux-gnu.tar.gz` or `nuntio-<version>-aarch64-unknown-linux-gnu.tar.gz`
+
 ### Build from Source
+
+**Linux / macOS:**
 
 ```bash
 # Install `nuntio` locally to ~/.cargo/bin
-cargo install --path cli
+cargo install --path cli --locked
 
 # Or build locally at cli/target/release/nuntio
 cargo build --manifest-path cli/Cargo.toml --release --locked
+```
+
+**Windows (PowerShell):**
+
+```powershell
+# Full build (HTTP + gRPC; uses prebuilt NASM objects for aws-lc-sys — requires Rust MSVC + CMake)
+$env:AWS_LC_SYS_PREBUILT_NASM = "1"
+cargo install --path cli --locked
+
+# Or lightweight HTTP-only build (no gRPC, no CMake/NASM needed)
+cargo install --path cli --no-default-features --locked
 ```
 
 ### Launching the Standalone TUI
