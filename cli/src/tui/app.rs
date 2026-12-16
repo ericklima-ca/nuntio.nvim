@@ -68,7 +68,7 @@ use crate::tui::file_picker::{
 };
 use crate::tui::json_view::{JsonTableView, JsonTreeState};
 use crate::tui::jump::JumpState;
-use crate::tui::keybindings::{BindableAction, KeyMap};
+use crate::tui::keybindings::{BindableAction, KeyMap, normalize_altgr};
 use crate::tui::layout::{
     LayoutMode, LayoutOrientation, WorkbenchLayoutOptions, WorkspaceLayout,
     compute_workbench_layout,
@@ -2492,19 +2492,9 @@ impl TuiApp {
         if ev.kind == KeyEventKind::Release {
             return Vec::new();
         }
-        // On Windows international keyboards (e.g. ABNT2 / European layouts), AltGr produces
-        // `CONTROL | ALT` alongside the resulting printable character. Normalize it to plain text.
-        #[cfg(windows)]
-        let ev = {
-            let mut ev = ev;
-            if ev
-                .modifiers
-                .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                && matches!(ev.code, KeyCode::Char(c) if !c.is_control())
-            {
-                ev.modifiers
-                    .remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            }
+        let ev = if cfg!(windows) {
+            normalize_altgr(ev)
+        } else {
             ev
         };
 
