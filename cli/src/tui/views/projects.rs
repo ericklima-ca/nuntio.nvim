@@ -2,18 +2,20 @@ use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::app::paths::display_compact_path;
 use crate::app::projects::ProjectStatus;
 use crate::app::sanitize::sanitize_terminal_inline;
+use crate::app::workspaces::DEFAULT_PERSONAL_SLUG;
 use crate::tui::action::InputPurpose;
 use crate::tui::app::TuiApp;
 use crate::tui::components::{clip_chars, fill_surface};
 use crate::tui::glyphs::{Glyph, IconMode};
-use crate::tui::theme::Icons;
+use crate::tui::switcher::{HubEntry, draft_count_label};
+use crate::tui::theme::{Icons, Theme};
 
 /// First-launch Welcome & Workspaces Hub: lets users start building immediately
 /// without configuring a project, while preserving full registered-project management.
@@ -130,7 +132,7 @@ pub fn render_project_selector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
             Glyph::Workspaces,
             "Personal workspace",
             "Nuntio-managed local .http files",
-            "P / Enter",
+            "P",
             app.icon_mode,
             theme,
         );
@@ -139,7 +141,7 @@ pub fn render_project_selector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
             bot_cols[1],
             Glyph::FolderOpen,
             "Open workspace",
-            "Register project (a) or open CWD (.)",
+            "Register (a) or open current folder (.)",
             "a / .",
             app.icon_mode,
             theme,
@@ -150,7 +152,8 @@ pub fn render_project_selector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
     let search_text = if searching {
         format!("{}_", sanitize_terminal_inline(&app.project_search))
     } else if app.project_search.is_empty() {
-        "Press / to search projects, P for Personal workspace, a to register, . for CWD".to_string()
+        "Press / to search, Enter to open, P for Personal, a to register, . for current folder"
+            .to_string()
     } else {
         sanitize_terminal_inline(&app.project_search)
     };
@@ -192,142 +195,157 @@ pub fn render_project_selector(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) 
         sections[3].height,
     );
 
-    let personal_list = app.personal_workspaces();
-    let projects = app.filtered_projects();
+    let entries = app.hub_entries();
+    let project_count = entries
+        .iter()
+        .filter(|e| matches!(e, HubEntry::Project { .. }))
+        .count();
 
     let mut items: Vec<ListItem<'_>> = Vec::new();
-    items.push(ListItem::new(Line::from(Span::styled(
-        "RECENT & LOCAL WORKSPACES",
-        Style::default()
-            .fg(theme.muted)
-            .add_modifier(Modifier::BOLD),
-    ))));
-
-    for ws in &personal_list {
-        let is_default_focus = projects.is_empty() && ws.slug == "personal";
-        let bg = if is_default_focus {
-            theme.selection_background
-        } else {
-            theme.canvas
+    let mut selected_item = None;
+    let mut current_heading = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        let heading = match entry {
+            HubEntry::Local(_) => "LOCAL WORKSPACES".to_string(),
+            HubEntry::Opened(_) => "OPENED THIS SESSION".to_string(),
+            HubEntry::Project { .. } => format!("REGISTERED PROJECTS ({project_count})"),
         };
-        items.push(ListItem::new(Line::from(vec![
-            Span::styled(
-                if is_default_focus { "▸ " } else { "  " },
-                Style::default().fg(theme.accent).bg(bg),
-            ),
-            Span::styled(
-                sanitize_terminal_inline(&ws.name),
-                Style::default()
-                    .fg(if is_default_focus {
-                        theme.selection_foreground
-                    } else {
-                        theme.foreground
-                    })
-                    .bg(bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "  Local workspace",
-                Style::default().fg(theme.accent).bg(bg),
-            ),
-            Span::styled(
-                if ws.slug == "personal" { "  [P]" } else { "" },
-                Style::default().fg(theme.muted).bg(bg),
-            ),
-        ])));
+        if current_heading.as_ref() != Some(&heading) {
+            push_hub_heading(&mut items, &heading, theme);
+            current_heading = Some(heading);
+        }
+        let selected = idx == app.project_selected;
+        if selected {
+            selected_item = Some(items.len());
+        }
+        items.push(hub_entry_item(app, entry, selected));
     }
 
-    items.push(ListItem::new(Line::from("")));
+    if project_count == 0 {
+        push_hub_heading(&mut items, "REGISTERED PROJECTS (0)", theme);
+        let hint = if app.project_search.trim().is_empty() {
+            "  No registered projects yet — press `a` to register a folder."
+        } else {
+            "  No registered projects match."
+        };
+        items.push(ListItem::new(Line::from(Span::styled(
+            hint,
+            Style::default().fg(theme.muted),
+        ))));
+    }
+
+    // The list scrolls just far enough to keep the highlighted entry visible
+    let mut list_state = ListState::default().with_selected(selected_item);
+    frame.render_stateful_widget(
+        List::new(items).style(Style::default().bg(theme.canvas)),
+        list_area,
+        &mut list_state,
+    );
+}
+
+fn push_hub_heading(items: &mut Vec<ListItem<'_>>, heading: &str, theme: &Theme) {
+    if !items.is_empty() {
+        items.push(ListItem::new(Line::from("")));
+    }
     items.push(ListItem::new(Line::from(Span::styled(
-        format!("REGISTERED PROJECTS ({})", projects.len()),
+        heading.to_string(),
         Style::default()
             .fg(theme.muted)
             .add_modifier(Modifier::BOLD),
     ))));
+}
 
-    if projects.is_empty() {
-        items.push(ListItem::new(Line::from(Span::styled(
-            "  No registered projects yet — press `a` to register a repo or `Enter` to open Personal.",
-            Style::default().fg(theme.muted),
-        ))));
+fn hub_entry_item(app: &TuiApp, entry: &HubEntry, selected: bool) -> ListItem<'static> {
+    let theme = &app.theme;
+    let bg = if selected {
+        theme.selection_background
     } else {
-        for (idx, (alias, entry)) in projects.iter().enumerate() {
-            let selected = idx == app.project_selected;
+        theme.canvas
+    };
+    let paint = |fg: Color| Style::default().fg(fg).bg(bg);
+    let name_span = |name: &str, usable: bool| {
+        let fg = if selected {
+            theme.selection_foreground
+        } else if usable {
+            theme.foreground
+        } else {
+            theme.muted
+        };
+        Span::styled(
+            sanitize_terminal_inline(name),
+            paint(fg).add_modifier(Modifier::BOLD),
+        )
+    };
+
+    let mut spans = vec![Span::styled(
+        if selected { "▸ " } else { "  " },
+        paint(theme.accent),
+    )];
+    let mut path = None;
+    match entry {
+        HubEntry::Local(info) => {
+            spans.push(name_span(&info.name, true));
+            spans.push(Span::styled("  Local workspace", paint(theme.accent)));
+            if info.slug == DEFAULT_PERSONAL_SLUG {
+                spans.push(Span::styled("  [P]", paint(theme.muted)));
+            }
+        }
+        HubEntry::Opened(opened) => {
+            spans.push(name_span(&opened.name, opened.path.exists()));
+            spans.push(Span::styled("  Not registered", paint(theme.muted)));
+            path = Some(display_compact_path(&opened.path));
+        }
+        HubEntry::Project { alias, entry } => {
             let status = entry.status();
-            let bg = if selected {
-                theme.selection_background
-            } else {
-                theme.canvas
-            };
-            let marker = if selected { "▸ " } else { "  " };
-            let fav = if entry.favorite {
-                format!("{} ", icons.star)
-            } else {
-                String::new()
-            };
-            let env_badge = entry
+            if entry.favorite {
+                let icons = Icons::for_mode(app.icon_mode);
+                spans.push(Span::styled(
+                    format!("{} ", icons.star),
+                    paint(theme.warning),
+                ));
+            }
+            spans.push(name_span(&entry.name, status == ProjectStatus::Available));
+            spans.push(Span::styled(
+                format!("  ({})", sanitize_terminal_inline(alias)),
+                paint(theme.muted),
+            ));
+            let env = entry
                 .default_environment
                 .as_deref()
                 .unwrap_or(&app.ctx.global_config.general.default_environment)
                 .to_ascii_uppercase();
-
-            let (status_tag, status_color) = match status {
-                ProjectStatus::Available => ("", theme.success),
-                ProjectStatus::Missing => (" [MISSING PATH]", theme.error),
-                ProjectStatus::InvalidPath => (" [INVALID PATH]", theme.warning),
+            spans.push(Span::styled(format!("  [{env}]"), paint(theme.accent)));
+            let problem = match status {
+                ProjectStatus::Available => None,
+                ProjectStatus::Missing => Some((" [MISSING PATH]", theme.error)),
+                ProjectStatus::InvalidPath => Some((" [INVALID PATH]", theme.warning)),
             };
-
-            let name_fg = if selected {
-                theme.selection_foreground
-            } else if status != ProjectStatus::Available {
-                theme.muted
-            } else {
-                theme.foreground
-            };
-
-            let compact = display_compact_path(Path::new(&entry.path));
-            items.push(ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(marker, Style::default().fg(theme.accent).bg(bg)),
-                    Span::styled(fav, Style::default().fg(theme.warning).bg(bg)),
-                    Span::styled(
-                        sanitize_terminal_inline(&entry.name),
-                        Style::default()
-                            .fg(name_fg)
-                            .bg(bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("  ({})", sanitize_terminal_inline(alias)),
-                        Style::default().fg(theme.muted).bg(bg),
-                    ),
-                    Span::styled(
-                        format!("  [{env_badge}]"),
-                        Style::default().fg(theme.accent).bg(bg),
-                    ),
-                    Span::styled(
-                        status_tag,
-                        Style::default()
-                            .fg(status_color)
-                            .bg(bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled("    ", Style::default().bg(bg)),
-                    Span::styled(
-                        sanitize_terminal_inline(&compact),
-                        Style::default().fg(theme.muted).bg(bg),
-                    ),
-                ]),
-            ]));
+            if let Some((tag, color)) = problem {
+                spans.push(Span::styled(tag, paint(color).add_modifier(Modifier::BOLD)));
+            }
+            path = Some(display_compact_path(Path::new(&entry.path)));
         }
     }
 
-    frame.render_widget(
-        List::new(items).style(Style::default().bg(theme.canvas)),
-        list_area,
-    );
+    let drafts = app.draft_count_for(entry.workspace_id());
+    if drafts > 0 {
+        spans.push(Span::styled(
+            format!("  {}", draft_count_label(drafts)),
+            paint(theme.warning),
+        ));
+    }
+    if app.is_active_workspace(entry.workspace_id()) {
+        spans.push(Span::styled("  current", paint(theme.success)));
+    }
+
+    let mut lines = vec![Line::from(spans)];
+    if let Some(path) = path {
+        lines.push(Line::from(Span::styled(
+            format!("    {}", sanitize_terminal_inline(&path)),
+            paint(theme.muted),
+        )));
+    }
+    ListItem::new(lines).style(Style::default().bg(bg))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,7 +357,7 @@ fn render_action_card(
     subtitle: &str,
     shortcut: &str,
     icon_mode: IconMode,
-    theme: &crate::tui::theme::Theme,
+    theme: &Theme,
 ) {
     if area.width < 12 || area.height < 3 {
         return;

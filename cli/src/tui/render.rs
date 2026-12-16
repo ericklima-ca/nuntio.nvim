@@ -507,7 +507,7 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         InputMode::Insert => "Type to edit  Enter confirm  Esc cancel",
         InputMode::Normal => match app.screen {
             Screen::ProjectSelector => {
-                "Ctrl+N New request  c Import cURL  P Personal  a Register  . CWD  ? Help  q Quit"
+                "j/k Move  Enter Open  Ctrl+N New request  a Register  . Current folder  ? Help"
             }
             Screen::Environments => "Tab Pane  Enter Edit/Switch  a Add  v Reveal  Esc Back",
             Screen::History => "Enter Inspect  / Search  a Scope  n/N Page  Esc Back",

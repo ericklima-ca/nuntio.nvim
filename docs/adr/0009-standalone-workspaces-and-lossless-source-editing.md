@@ -19,6 +19,8 @@ Nuntio distinguishes three workspace types while keeping `.http` files as the si
 | **Project** | User-owned repository directory or `.http` file | Read-only during browsing; modified **only** via explicit, conflict-checked save operations | Registered UUID v4 (`projects.toml`) or deterministic `unreg:<sha256-24hex>` |
 | **Temporary** | Process memory (`[Scratchpad]`) | Disposable in-memory drafts; promoted to Personal or Project workspace only via explicit `Save` | Virtual scratchpad identity |
 
+Each workspace has its own `[Scratchpad]`. Switching workspaces never discards drafts or moves them implicitly: if the workspace being left has drafts, the TUI asks whether to keep them there (default), bring them along, or move them to a new Personal workspace. Kept drafts stay in memory exactly as written for the rest of the session; the copy on disk is still sanitized.
+
 Running `nuntio tui` with no arguments never requires registering a project first. The default `Personal` workspace is always available on the Welcome screen and via `nuntio tui --workspace personal`, and is initialized lazily under `$XDG_DATA_HOME/nuntio/workspaces/personal/` upon first open or save.
 
 ### 2. Explicit Request Lifecycle States

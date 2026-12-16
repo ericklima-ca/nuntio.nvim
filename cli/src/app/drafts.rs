@@ -181,6 +181,85 @@ pub fn format_sanitized_draft_snippet(block: &RequestBlock, fallback_label: &str
         .to_string()
 }
 
+/// Format an effective Scratchpad `RequestBlock` verbatim, for moving a draft between workspaces
+/// in memory. Literal credentials are kept, so this must never be written to disk: use
+/// [`format_sanitized_draft_snippet`] for that.
+pub fn format_draft_snippet(block: &RequestBlock, fallback_label: &str) -> String {
+    let heading = block
+        .name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or(fallback_label);
+    let headers: Vec<(String, String)> = block
+        .headers
+        .iter()
+        .map(|h| (h.name.clone(), h.value.clone()))
+        .collect();
+    let assertions: Vec<String> = block
+        .metadata
+        .get("assert")
+        .map(|list| list.iter().map(|e| e.value.clone()).collect())
+        .unwrap_or_default();
+    format_new_http_block(
+        heading,
+        &block.method,
+        &block.url,
+        &headers,
+        &block.body,
+        &assertions,
+    )
+}
+
+/// Sanitize raw draft snippets (see [`format_sanitized_draft_snippet`]) before persisting them.
+pub fn sanitize_draft_snippets(snippets: &[String]) -> Vec<String> {
+    let parsed = parse_document(&snippets.join("\n\n"));
+    parsed
+        .blocks
+        .iter()
+        .filter(|block| !block.is_shared)
+        .map(|block| {
+            let label = block.heading.as_deref().unwrap_or("Untitled Request");
+            format_sanitized_draft_snippet(block, label)
+        })
+        .collect()
+}
+
+/// True for a draft nobody has filled in yet (`Ctrl+N` with nothing typed).
+pub fn is_blank_draft(block: &RequestBlock) -> bool {
+    matches!(block.url.trim(), "" | "http://" | "https://") && block.body.trim().is_empty()
+}
+
+/// Append `incoming` drafts, numbering titles that are already taken: requests are identified by
+/// their title, so two drafts with the same one would be mixed up.
+pub fn merge_drafts(mut existing: Vec<String>, incoming: Vec<String>) -> Vec<String> {
+    fn title(snippet: &str) -> Option<&str> {
+        snippet.lines().next()?.strip_prefix("###").map(str::trim)
+    }
+    for snippet in incoming {
+        let unique = match title(&snippet) {
+            Some(wanted) if existing.iter().any(|d| title(d) == Some(wanted)) => {
+                let body = snippet.split_once('\n').map_or("", |(_, rest)| rest);
+                (2..)
+                    .map(|n| format!("{wanted} ({n})"))
+                    .find(|name| !existing.iter().any(|d| title(d) == Some(name)))
+                    .map(|name| format!("### {name}\n{body}"))
+                    .unwrap_or_default()
+            }
+            _ => snippet,
+        };
+        existing.push(unique);
+    }
+    existing
+}
+
+/// Source text of one request block inside a draft document.
+pub fn draft_block_source(raw: &str, block: &RequestBlock) -> String {
+    let start = block.start_line.saturating_sub(1);
+    let len = block.end_line.saturating_sub(start);
+    let lines: Vec<&str> = raw.lines().skip(start).take(len).collect();
+    lines.join("\n").trim().to_string()
+}
+
 /// Persist sanitized scratchpad drafts for `workspace_id`.
 /// If `snippets` is empty, removes any stale draft file cleanly.
 pub fn save_workspace_drafts(
@@ -213,27 +292,13 @@ pub fn load_workspace_drafts(paths: &AppPaths, workspace_id: &str) -> Vec<String
     let Ok(raw) = fs::read_to_string(&file) else {
         return Vec::new();
     };
-    if raw.trim().is_empty() {
-        return Vec::new();
-    }
-    let parsed = parse_document(&raw);
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut out = Vec::new();
-    for block in &parsed.blocks {
-        if block.is_shared {
-            continue;
-        }
-        let start = block.start_line.saturating_sub(1);
-        let end = block.end_line.min(lines.len());
-        if start < end {
-            let slice = lines[start..end].join("\n");
-            let trimmed = slice.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
-            }
-        }
-    }
-    out
+    parse_document(&raw)
+        .blocks
+        .iter()
+        .filter(|block| !block.is_shared)
+        .map(|block| draft_block_source(&raw, block))
+        .filter(|snippet| !snippet.is_empty())
+        .collect()
 }
 
 /// Delete any persisted drafts for `workspace_id`.
@@ -251,6 +316,28 @@ pub fn clear_workspace_drafts(paths: &AppPaths, workspace_id: &str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merging_drafts_numbers_titles_that_are_already_taken() {
+        let draft = |title: &str, url: &str| format!("### {title}\nGET {url}");
+        let merged = merge_drafts(
+            vec![draft("Untitled Request", "https://a.test")],
+            vec![
+                draft("Untitled Request", "https://b.test"),
+                draft("Login", "https://c.test"),
+                draft("Untitled Request", "https://d.test"),
+            ],
+        );
+        assert_eq!(
+            merged,
+            [
+                draft("Untitled Request", "https://a.test"),
+                draft("Untitled Request (2)", "https://b.test"),
+                draft("Login", "https://c.test"),
+                draft("Untitled Request (3)", "https://d.test"),
+            ]
+        );
+    }
 
     #[test]
     fn round_trips_drafts_and_redacts_literal_credentials_while_preserving_templates() {

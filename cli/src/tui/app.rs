@@ -78,6 +78,9 @@ use crate::tui::registry::{
     ActionContext, ActionScope, ActionSpec, PaletteDisplayRow, build_palette_display_rows,
     palette_categories, resolve_palette_actions,
 };
+use crate::tui::switcher::{
+    HubEntry, OpenedPath, ParkedWorkspace, WorkspaceTarget, draft_count_label, path_display_name,
+};
 use crate::tui::tabs::TabBarState;
 use crate::tui::theme::{IconMode, Theme};
 
@@ -90,6 +93,8 @@ pub enum TreeRow {
         doc_count: usize,
     },
     Document {
+        /// Nesting level: 1 below a directory row, 0 when directories are not shown.
+        depth: usize,
         rel_path: String,
         display_name: String,
         expanded: bool,
@@ -97,11 +102,21 @@ pub enum TreeRow {
         has_error: bool,
     },
     Request {
+        depth: usize,
         stable_id: String,
         method: String,
         label: String,
         source_line: usize,
     },
+}
+
+impl TreeRow {
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Directory { .. } => 0,
+            Self::Document { depth, .. } | Self::Request { depth, .. } => *depth,
+        }
+    }
 }
 
 /// What the Response panel is currently inspecting (strictly decoupled from request tree selection).
@@ -198,6 +213,7 @@ struct PendingAsyncProject {
     prefs: Option<RegisteredProjectPrefs>,
     registered_alias: Option<String>,
     is_refresh: bool,
+    bring_drafts: bool,
 }
 
 /// Complete TUI application state machine.
@@ -227,6 +243,12 @@ pub struct TuiApp {
     pub workspace_load_id: u64,
     pub workspace_load_cancel: Option<Arc<AtomicBool>>,
     pending_async_project: Option<PendingAsyncProject>,
+    /// Drafts, tabs and selection of workspaces visited earlier, keyed by workspace ID.
+    pub(crate) parked: BTreeMap<String, ParkedWorkspace>,
+    /// Unregistered folders and files opened since launch, listed on the Workspaces screen.
+    pub opened_paths: Vec<OpenedPath>,
+    /// Whether the next activation moves the active workspace's drafts along.
+    pub(crate) bring_drafts: bool,
 
     // Navigation & screen state
     pub screen: Screen,
@@ -238,7 +260,7 @@ pub struct TuiApp {
     // Active inline text input (search bars)
     pub active_input: Option<(InputPurpose, String)>,
 
-    // Project selector state
+    // Workspaces screen state (`project_selected` indexes `hub_entries()`)
     pub project_search: String,
     pub project_selected: usize,
 
@@ -439,6 +461,9 @@ impl TuiApp {
             workspace_load_id: 0,
             workspace_load_cancel: None,
             pending_async_project: None,
+            parked: BTreeMap::new(),
+            opened_paths: Vec::new(),
+            bring_drafts: false,
             screen: Screen::ProjectSelector,
             focused_panel: Panel::Workspace,
             request_tab: RequestTab::Params,
@@ -536,6 +561,8 @@ impl TuiApp {
             pre_send_error: None,
             should_quit: false,
         };
+
+        app.reset_hub_selection();
 
         // Determine startup target: explicit --workspace > --project > path > safe session restore > welcome
         if let Some(ws_slug) = launch.workspace_slug {
@@ -652,12 +679,7 @@ impl TuiApp {
             canonical.clone()
         };
         let id = unregistered_workspace_id(&canonical);
-        let name = canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Workspace")
-            .to_string();
+        let name = path_display_name(&canonical);
 
         let project = ActiveProject {
             id,
@@ -691,8 +713,19 @@ impl TuiApp {
             effective.transport.value,
         )?;
 
+        self.cancel_pending_workspace_load();
         self.finish_activate_project_with_workspace(project, effective, proj_cfg, workspace);
         Ok(())
+    }
+
+    /// Drop a background scan so its result cannot replace a workspace opened in the meantime.
+    fn cancel_pending_workspace_load(&mut self) {
+        if let Some(cancel) = self.workspace_load_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.workspace_load_id = self.workspace_load_id.wrapping_add(1);
+        self.workspace_loading = false;
+        self.pending_async_project = None;
     }
 
     fn finish_activate_project_with_workspace(
@@ -709,6 +742,30 @@ impl TuiApp {
         {
             project.name = cfg_name.clone();
         }
+
+        // Settle the workspace being left before touching any of its state
+        let switching = self
+            .active_project
+            .as_ref()
+            .filter(|prev| prev.id != project.id)
+            .map(|prev| prev.name.clone());
+        let brought = if std::mem::take(&mut self.bring_drafts) && switching.is_some() {
+            self.take_composed_drafts()
+        } else {
+            Vec::new()
+        };
+        let drafts_note = match &switching {
+            Some(prev) if !brought.is_empty() => Some(format!(
+                "brought {} from {prev}",
+                draft_count_label(brought.len())
+            )),
+            Some(prev) if self.composed_draft_count() > 0 => Some(format!(
+                "{} kept in {prev}",
+                draft_count_label(self.composed_draft_count())
+            )),
+            _ => None,
+        };
+        self.park_active_workspace();
 
         // Clear project-scoped chaining store on project switch
         self.chain_store.clear();
@@ -765,18 +822,22 @@ impl TuiApp {
             }
         }
 
-        // Flush any unsaved temporary drafts for the previous workspace before switching
-        self.persist_active_drafts();
-
         self.effective_config = effective;
         self.project_config = proj_cfg;
         self.active_env = env_name;
         self.active_project = Some(project.clone());
-        self.scratchpad_snippets = if self.effective_config.restore_drafts.value {
-            crate::app::drafts::load_workspace_drafts(&self.ctx.paths, &project.id)
-        } else {
-            Vec::new()
-        };
+        if project.kind == WorkspaceKind::Project
+            && !project.registered
+            && !self.opened_paths.iter().any(|o| o.id == project.id)
+        {
+            self.opened_paths.push(OpenedPath {
+                id: project.id.clone(),
+                name: project.name.clone(),
+                path: project.target_path.clone(),
+            });
+        }
+        let (parked, first_added) = self.unpark_workspace(&project, brought);
+        self.scratchpad_snippets = parked.drafts;
         let mut workspace = workspace;
         workspace.upsert_virtual_scratchpad(
             &self.scratchpad_snippets,
@@ -804,7 +865,9 @@ impl TuiApp {
         self.rebuild_tree_rows();
 
         // Restore open tabs (non-sensitive persisted IDs only)
-        if let Some(sp) = &saved_proj {
+        if parked.tab_bar.is_empty()
+            && let Some(sp) = &saved_proj
+        {
             for tab_req_id in &sp.open_tabs {
                 if self
                     .workspace
@@ -818,10 +881,17 @@ impl TuiApp {
             }
         }
 
-        // Restore selected request if still present, otherwise select first request
-        let restored_req = saved_proj
-            .as_ref()
-            .and_then(|sp| sp.selected_request.clone())
+        // Show a draft that was brought along. Otherwise restore the selected request if it is
+        // still present, or select the first one.
+        let restored_req = first_added
+            .and_then(|idx| self.scratchpad_document()?.requests.get(idx))
+            .map(|req| req.identity.stable_id.clone())
+            .or(parked.selected_request_id)
+            .or_else(|| {
+                saved_proj
+                    .as_ref()
+                    .and_then(|sp| sp.selected_request.clone())
+            })
             .filter(|id| {
                 self.workspace
                     .as_ref()
@@ -835,20 +905,27 @@ impl TuiApp {
         } else {
             self.selected_request_id = None;
         }
+        if !parked.tab_bar.is_empty() {
+            self.restore_tab_bar(parked.tab_bar);
+        }
 
         self.refresh_environment_inspection();
         self.refresh_request_history();
         self.session.last_project_id = Some(project.id.clone());
         self.sync_session_snapshot();
+        self.persist_active_drafts();
         self.set_status(
-            format!(
-                "Opened {} ({} request(s), env: {})",
-                project.name,
-                self.workspace
-                    .as_ref()
-                    .map_or(0, WorkspaceIndex::total_requests),
-                self.active_env
-            ),
+            match drafts_note {
+                Some(note) => format!("Opened {} · {note}", project.name),
+                None => format!(
+                    "Opened {} ({} request(s), env: {})",
+                    project.name,
+                    self.workspace
+                        .as_ref()
+                        .map_or(0, WorkspaceIndex::total_requests),
+                    self.active_env
+                ),
+            },
             false,
         );
     }
@@ -945,9 +1022,11 @@ impl TuiApp {
             prefs,
             registered_alias,
             is_refresh,
+            bring_drafts: std::mem::take(&mut self.bring_drafts),
         });
+        // The current workspace stays active until the scan finishes: until then, drafts and
+        // session state on screen still belong to it.
         if !is_refresh {
-            self.active_project = Some(project.clone());
             self.screen = Screen::Workspace;
         }
         self.set_status(format!("Indexing {}…", project.name), false);
@@ -987,6 +1066,7 @@ impl TuiApp {
                             Some(&self.cli_overrides),
                         ) {
                             Ok((effective, proj_cfg)) => {
+                                self.bring_drafts = p.bring_drafts;
                                 self.finish_activate_project_with_workspace(
                                     p.project, effective, proj_cfg, ws,
                                 );
@@ -1001,6 +1081,7 @@ impl TuiApp {
                                 vec![Effect::SaveSession]
                             }
                             Err(e) => {
+                                self.leave_empty_workspace_screen();
                                 self.set_status(format!("Config error: {e}"), true);
                                 Vec::new()
                             }
@@ -1013,9 +1094,17 @@ impl TuiApp {
             }
             Err(crate::error::NuntioError::Cancelled) => Vec::new(),
             Err(e) => {
+                self.leave_empty_workspace_screen();
                 self.set_status(format!("Workspace indexing failed: {e}"), true);
                 Vec::new()
             }
+        }
+    }
+
+    /// Return to the Workspaces screen when opening the very first workspace failed.
+    fn leave_empty_workspace_screen(&mut self) {
+        if self.active_project.is_none() {
+            self.show_workspaces_screen();
         }
     }
 
@@ -1172,6 +1261,8 @@ impl TuiApp {
         for dir in &ws.directories {
             let dir_key = format!("dir:{}", dir.rel_path);
             let dir_expanded = !search.is_empty() || !self.collapsed_nodes.contains(&dir_key);
+            let has_dir_row = show_dirs && dir.rel_path != "[Scratchpad]";
+            let doc_depth = usize::from(has_dir_row);
 
             let mut dir_doc_rows: Vec<TreeRow> = Vec::new();
             for doc in &dir.documents {
@@ -1199,6 +1290,7 @@ impl TuiApp {
                         }
                     }
                     matching_reqs.push(TreeRow::Request {
+                        depth: doc_depth + 1,
                         stable_id: req.identity.stable_id.clone(),
                         method: req.method.clone(),
                         label: req.label.clone(),
@@ -1217,6 +1309,7 @@ impl TuiApp {
                     .to_string();
 
                 dir_doc_rows.push(TreeRow::Document {
+                    depth: doc_depth,
                     rel_path: doc.rel_path.clone(),
                     display_name,
                     expanded: doc_expanded,
@@ -1232,7 +1325,7 @@ impl TuiApp {
                 continue;
             }
 
-            if show_dirs && dir.rel_path != "[Scratchpad]" {
+            if has_dir_row {
                 self.tree_rows.push(TreeRow::Directory {
                     rel_path: dir.rel_path.clone(),
                     expanded: dir_expanded,
@@ -3283,7 +3376,7 @@ impl TuiApp {
         match purpose {
             InputPurpose::ProjectSearch => {
                 self.project_search = value;
-                self.project_selected = 0;
+                self.reset_hub_selection();
             }
             InputPurpose::WorkspaceSearch => {
                 self.workspace_search = value;
@@ -3370,11 +3463,7 @@ impl TuiApp {
                     Some(Vec::new())
                 }
                 KeyCode::Char('P') => {
-                    if let Err(e) = self.open_personal_workspace(DEFAULT_PERSONAL_SLUG) {
-                        self.set_status(format!("Failed to open Personal workspace: {e}"), true);
-                        return Some(Vec::new());
-                    }
-                    Some(vec![Effect::SaveSession])
+                    Some(self.request_workspace_switch(WorkspaceTarget::personal()))
                 }
                 KeyCode::Char('c') => {
                     self.open_import_curl_composer();
@@ -3382,23 +3471,25 @@ impl TuiApp {
                 }
                 KeyCode::Char('n') => Some(self.open_new_request_tab()),
                 KeyCode::Char('d') => {
-                    let list = self.filtered_projects();
-                    if let Some((alias, entry)) = list.get(self.project_selected) {
-                        self.overlay = Some(Overlay::ConfirmRemoveProject {
-                            alias: alias.clone(),
-                            name: entry.name.clone(),
-                            path: entry.path.clone(),
-                            confirm_focused: false,
-                        });
+                    match self.selected_hub_entry() {
+                        Some(HubEntry::Project { alias, entry }) => {
+                            self.overlay = Some(Overlay::ConfirmRemoveProject {
+                                alias,
+                                name: entry.name,
+                                path: entry.path,
+                                confirm_focused: false,
+                            });
+                        }
+                        Some(_) => {
+                            self.set_status("Only registered projects can be removed here", false);
+                        }
+                        None => {}
                     }
                     Some(Vec::new())
                 }
                 KeyCode::Char('.') => {
                     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                    if let Err(e) = self.open_path(&cwd) {
-                        self.set_status(format!("Failed to open current directory: {e}"), true);
-                    }
-                    Some(vec![Effect::SaveSession])
+                    Some(self.request_workspace_switch(WorkspaceTarget::Path(cwd)))
                 }
                 _ => None,
             },
@@ -3788,16 +3879,13 @@ impl TuiApp {
                 Vec::new()
             }
             BindableAction::OpenPersonalWorkspace => {
-                if let Err(e) = self.open_personal_workspace(DEFAULT_PERSONAL_SLUG) {
-                    self.set_status(format!("Failed to open Personal workspace: {e}"), true);
-                    return Vec::new();
-                }
-                vec![Effect::SaveSession]
+                self.request_workspace_switch(WorkspaceTarget::personal())
             }
             BindableAction::CreatePersonalWorkspace => {
                 self.overlay = Some(Overlay::CreatePersonalWorkspace {
                     name: String::new(),
                     error: None,
+                    then_open: None,
                 });
                 Vec::new()
             }
@@ -3816,8 +3904,7 @@ impl TuiApp {
             BindableAction::ToggleTransport => self.toggle_transport_mode(),
             BindableAction::OpenProjects => {
                 self.env_reveal_secrets = false;
-                self.screen = Screen::ProjectSelector;
-                self.project_selected = 0;
+                self.show_workspaces_screen();
                 Vec::new()
             }
             BindableAction::OpenEnvironments => {
@@ -4318,7 +4405,7 @@ impl TuiApp {
     fn handle_move_vertical(&mut self, down: bool) {
         match self.screen {
             Screen::ProjectSelector => {
-                let len = self.filtered_projects().len();
+                let len = self.hub_entries().len();
                 if len > 0 {
                     if down {
                         self.project_selected = (self.project_selected + 1).min(len - 1);
@@ -4604,29 +4691,7 @@ impl TuiApp {
 
     fn handle_activate(&mut self) -> Vec<Effect> {
         match self.screen {
-            Screen::ProjectSelector => {
-                let list = self.filtered_projects();
-                if let Some((alias, _)) = list.get(self.project_selected) {
-                    if self.async_workspace_indexing {
-                        match self.start_async_open_registered_project(alias) {
-                            Ok(effects) => return effects,
-                            Err(e) => self.set_status(e.to_string(), true),
-                        }
-                    } else if let Err(e) = self.open_registered_project(alias) {
-                        self.set_status(e.to_string(), true);
-                    } else {
-                        return vec![Effect::SaveSession];
-                    }
-                } else if self.project_search.trim().is_empty() {
-                    // First-launch / no registered projects: Enter opens Personal local workspace directly
-                    if let Err(e) = self.open_personal_workspace(DEFAULT_PERSONAL_SLUG) {
-                        self.set_status(format!("Failed to open Personal workspace: {e}"), true);
-                    } else {
-                        return vec![Effect::SaveSession];
-                    }
-                }
-                Vec::new()
-            }
+            Screen::ProjectSelector => self.open_selected_hub_entry(),
             Screen::Workspace => match self.focused_panel {
                 Panel::Workspace => {
                     if let Some(row) = self.tree_rows.get(self.tree_selected).cloned() {
@@ -5555,11 +5620,11 @@ impl TuiApp {
     fn handle_toggle_favorite(&mut self) {
         match self.screen {
             Screen::ProjectSelector => {
-                let list = self.filtered_projects();
-                if let Some((alias, _)) = list.get(self.project_selected)
-                    && let Ok(fav) = self.registry.toggle_favorite(alias)
+                if let Some(alias) = self.selected_project_alias()
+                    && let Ok(fav) = self.registry.toggle_favorite(&alias)
                 {
                     let _ = self.registry.save(&self.ctx.paths);
+                    self.highlight_project(&alias);
                     self.set_status(
                         if fav {
                             format!("Starred project '{alias}'")
@@ -5972,7 +6037,7 @@ impl TuiApp {
                 KeyCode::Enter => {
                     if confirm_focused && self.registry.remove(&alias).is_ok() {
                         let _ = self.registry.save(&self.ctx.paths);
-                        self.project_selected = self.project_selected.saturating_sub(1);
+                        self.clamp_hub_selection();
                         self.set_status(
                             format!("Removed registration '{alias}' (source files untouched)"),
                             false,
@@ -6921,6 +6986,7 @@ impl TuiApp {
                                     error,
                                 });
                             } else {
+                                self.highlight_project(&clean_alias);
                                 self.set_status(
                                     format!("Registered project '{clean_alias}'"),
                                     false,
@@ -8020,33 +8086,16 @@ impl TuiApp {
                 }
             },
             Overlay::CreatePersonalWorkspace {
-                mut name,
-                mut error,
-            } => match ev.code {
-                KeyCode::Esc => Vec::new(),
-                KeyCode::Enter => match self.create_and_open_personal_workspace(&name) {
-                    Ok(()) => vec![Effect::SaveSession],
-                    Err(e) => {
-                        error = Some(e.to_string());
-                        self.overlay = Some(Overlay::CreatePersonalWorkspace { name, error });
-                        Vec::new()
-                    }
-                },
-                KeyCode::Backspace => {
-                    name.pop();
-                    self.overlay = Some(Overlay::CreatePersonalWorkspace { name, error: None });
-                    Vec::new()
-                }
-                KeyCode::Char(c) if !ev.modifiers.contains(KeyModifiers::CONTROL) => {
-                    name.push(c);
-                    self.overlay = Some(Overlay::CreatePersonalWorkspace { name, error: None });
-                    Vec::new()
-                }
-                _ => {
-                    self.overlay = Some(Overlay::CreatePersonalWorkspace { name, error });
-                    Vec::new()
-                }
-            },
+                name,
+                error,
+                then_open,
+            } => self.handle_create_workspace_key(ev, name, error, then_open),
+            Overlay::ConfirmSwitchWorkspace {
+                target,
+                draft_count,
+                choices,
+                selected,
+            } => self.handle_confirm_switch_key(ev, target, draft_count, choices, selected),
         }
     }
 

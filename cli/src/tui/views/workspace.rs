@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -23,6 +25,22 @@ use crate::tui::glyphs::Glyph;
 use crate::tui::syntax::{detect_body_syntax, highlight_body_lines, highlight_http_source_lines};
 use crate::tui::theme::Icons;
 use crate::tui::views::format_bytes;
+
+/// Guide level and row range of the node the cursor is in: the children of the selected folder or
+/// file, or the siblings of the selected request.
+fn enclosing_tree_block(rows: &[TreeRow], cursor: usize) -> Option<(usize, Range<usize>)> {
+    let selected = rows.get(cursor)?;
+    let level = match selected {
+        TreeRow::Request { depth, .. } => depth.checked_sub(1)?,
+        other => other.depth(),
+    };
+    let parent = rows[..=cursor].iter().rposition(|r| r.depth() == level)?;
+    let len = rows[parent + 1..]
+        .iter()
+        .take_while(|r| r.depth() > level)
+        .count();
+    Some((level, parent + 1..parent + 1 + len))
+}
 
 pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let theme = &app.theme;
@@ -187,6 +205,9 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
             0
         };
         let avail_w = list_area.width as usize;
+        // Narrow sidebars trade indentation for label space
+        let indent_w = if avail_w >= 30 { 2 } else { 1 };
+        let cursor_block = enclosing_tree_block(&app.tree_rows, app.tree_selected);
 
         let items: Vec<ListItem<'_>> = app
             .tree_rows
@@ -203,7 +224,30 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                 };
                 let bar = if is_cursor && focused { "▎" } else { " " };
 
-                match row {
+                // Focus bar, then one guide per ancestor. The guide of the node that holds the
+                // cursor is brighter, so it is clear which file or folder the cursor is in.
+                let depth = row.depth();
+                let mut prefix = vec![
+                    Span::styled(bar, Style::default().fg(theme.accent).bg(row_bg)),
+                    Span::styled(" ", Style::default().bg(row_bg)),
+                ];
+                for level in 0..depth {
+                    let holds_cursor = cursor_block
+                        .as_ref()
+                        .is_some_and(|(l, rows)| *l == level && rows.contains(&idx));
+                    let color = if holds_cursor {
+                        theme.accent
+                    } else {
+                        theme.border
+                    };
+                    prefix.push(Span::styled(
+                        format!("{:<indent_w$}", icons.indent_guide),
+                        Style::default().fg(color).bg(row_bg),
+                    ));
+                }
+                let prefix_w = 2 + depth * indent_w;
+
+                let line = match row {
                     TreeRow::Directory {
                         rel_path,
                         expanded,
@@ -222,20 +266,25 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                         } else {
                             Glyph::FolderClosed
                         };
-                        let label_text = if is_scratch { "Scratchpad" } else { rel_path };
+                        // The trailing slash tells folders apart from request files
+                        let label_text = if is_scratch {
+                            "Scratchpad".to_string()
+                        } else {
+                            format!("{rel_path}/")
+                        };
                         let right_text = if is_scratch {
                             format!("{doc_count} draft")
+                        } else if *doc_count == 1 {
+                            "1 file".to_string()
                         } else {
-                            format!("({doc_count})")
+                            format!("{doc_count} files")
                         };
-                        let mut spans = vec![
-                            Span::styled(bar, Style::default().fg(theme.accent).bg(row_bg)),
-                            Span::styled(
-                                format!(" {caret} "),
-                                Style::default().fg(theme.dimmed).bg(row_bg),
-                            ),
-                        ];
-                        let mut used = 4usize;
+                        let mut spans = prefix;
+                        spans.push(Span::styled(
+                            format!("{caret} "),
+                            Style::default().fg(theme.muted).bg(row_bg),
+                        ));
+                        let mut used = prefix_w + 2;
                         if (is_scratch || app.icon_mode == crate::tui::glyphs::IconMode::Nerd)
                             && let Some(fg_span) =
                                 folder_glyph.prefix_span(app.icon_mode, theme, row_bg)
@@ -245,7 +294,7 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                         }
                         let right_w = right_text.chars().count() + 2;
                         let name = clip_chars(
-                            &sanitize_terminal_inline(label_text),
+                            &sanitize_terminal_inline(&label_text),
                             avail_w.saturating_sub(used + right_w),
                         );
                         used += name.chars().count();
@@ -255,7 +304,7 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                                 .fg(if is_cursor {
                                     theme.selection_foreground
                                 } else {
-                                    theme.secondary_foreground
+                                    theme.muted
                                 })
                                 .bg(row_bg)
                                 .add_modifier(Modifier::BOLD),
@@ -307,16 +356,14 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                                 }
                             )
                         } else {
-                            format!("({request_count}){err_tag}")
+                            format!("{request_count}{err_tag}")
                         };
-                        let mut spans = vec![
-                            Span::styled(bar, Style::default().fg(theme.accent).bg(row_bg)),
-                            Span::styled(
-                                format!(" {caret} "),
-                                Style::default().fg(theme.dimmed).bg(row_bg),
-                            ),
-                        ];
-                        let mut used = 4usize;
+                        let mut spans = prefix;
+                        spans.push(Span::styled(
+                            format!("{caret} "),
+                            Style::default().fg(theme.muted).bg(row_bg),
+                        ));
+                        let mut used = prefix_w + 2;
                         if (is_scratch || app.icon_mode == crate::tui::glyphs::IconMode::Nerd)
                             && let Some(fg_span) =
                                 folder_glyph.prefix_span(app.icon_mode, theme, row_bg)
@@ -336,7 +383,7 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                                 .fg(if is_cursor {
                                     theme.selection_foreground
                                 } else {
-                                    theme.secondary_foreground
+                                    theme.foreground
                                 })
                                 .bg(row_bg)
                                 .add_modifier(Modifier::BOLD),
@@ -488,15 +535,14 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                         } else {
                             Modifier::empty()
                         };
-                        let prefix_w = 9usize; // bar(1) + "  "(2) + method(4) + "  "(2)
+                        let prefix_w = prefix_w + 5; // method(4) + " "(1)
                         let label_budget = avail_w.saturating_sub(prefix_w + right_w + 1);
                         let clipped_label =
                             clip_chars(&sanitize_terminal_inline(&eff_label), label_budget);
                         let label_w = clipped_label.chars().count();
 
-                        let mut spans = vec![
-                            Span::styled(bar, Style::default().fg(theme.accent).bg(row_bg)),
-                            Span::styled("  ", Style::default().bg(row_bg)),
+                        let mut spans = prefix;
+                        spans.extend([
                             Span::styled(
                                 format!("{padded_method} "),
                                 Style::default()
@@ -511,7 +557,7 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                                     .bg(row_bg)
                                     .add_modifier(label_mod),
                             ),
-                        ];
+                        ]);
                         if !right_spans.is_empty() {
                             let pad = avail_w.saturating_sub(prefix_w + label_w + right_w).max(1);
                             spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
@@ -519,9 +565,10 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
                         }
                         Line::from(spans)
                     }
-                }
+                };
+                // Highlight the whole row, including any space after its text
+                ListItem::new(line).style(Style::default().bg(row_bg))
             })
-            .map(ListItem::new)
             .collect();
 
         frame.render_widget(
@@ -534,7 +581,11 @@ pub fn render_workspace_sidebar(frame: &mut Frame<'_>, area: Rect, app: &TuiApp)
     let (docs, reqs) = app.workspace_collection_stats();
     frame.render_widget(
         Paragraph::new(Span::styled(
-            format!("  {docs} collection(s) · {reqs} req."),
+            format!(
+                "  {docs} {} · {reqs} {}",
+                if docs == 1 { "file" } else { "files" },
+                if reqs == 1 { "request" } else { "requests" }
+            ),
             Style::default().fg(theme.muted).bg(theme.sidebar),
         ))
         .style(Style::default().bg(theme.sidebar)),

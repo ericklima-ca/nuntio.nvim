@@ -18,19 +18,20 @@ use crate::app::source_edit::{
 use crate::app::workspace::WorkspaceRequest;
 use crate::app::workspaces::{
     DEFAULT_PERSONAL_SLUG, WorkspaceKind, ensure_personal_workspace, list_personal_workspaces,
-    personal_slug_from_id, slugify_workspace_name,
+    personal_slug_from_id,
 };
 use crate::cookies::{CookieJar, default_cookie_jar_path, isolated_cookie_jar_path};
 use crate::curl_import::parse_curl_command;
 use crate::error::NuntioError;
 use crate::tui::action::{Effect, InputMode, NavDestination, Overlay, Panel, RequestTab, Screen};
-use crate::tui::app::{ActiveProject, TuiApp};
+use crate::tui::app::TuiApp;
 use crate::tui::composer::{
     AuthSchemeKind, COMPOSER_METHODS, DetectedAuth, RequestLifecycleState, UrlEditorOutcome,
     UrlEditorState, detect_request_auth, format_auth_header_value,
 };
 use crate::tui::jump::{JumpState, JumpStep, JumpTarget};
 use crate::tui::layout::WorkspaceLayout;
+use crate::tui::tabs::TabBarState;
 
 impl TuiApp {
     /// Current centralized interaction mode (`NORMAL` / `INSERT` / `JUMP`).
@@ -77,36 +78,7 @@ impl TuiApp {
     /// Open a managed personal workspace by slug (e.g. `"personal"`), lazily creating its
     /// directory and starter `http-client.env.json` on disk.
     pub fn open_personal_workspace(&mut self, slug: &str) -> Result<(), NuntioError> {
-        let info = ensure_personal_workspace(&self.ctx.paths, slug, None)?;
-        let project = ActiveProject {
-            id: info.id,
-            alias: None,
-            name: info.name,
-            root_path: info.path.clone(),
-            target_path: info.path,
-            registered: false,
-            kind: WorkspaceKind::Personal,
-        };
-        self.activate_project(project, None)
-    }
-
-    /// Create and immediately open a new named personal workspace.
-    pub fn create_and_open_personal_workspace(
-        &mut self,
-        display_name: &str,
-    ) -> Result<(), NuntioError> {
-        let slug = slugify_workspace_name(display_name)?;
-        let info = ensure_personal_workspace(&self.ctx.paths, &slug, Some(display_name.trim()))?;
-        let project = ActiveProject {
-            id: info.id,
-            alias: None,
-            name: info.name,
-            root_path: info.path.clone(),
-            target_path: info.path,
-            registered: false,
-            kind: WorkspaceKind::Personal,
-        };
-        self.activate_project(project, None)
+        self.open_local_workspace(slug, None)
     }
 
     /// Attempt to restore a persisted workspace ID from `session.json` (supports both
@@ -622,6 +594,11 @@ impl TuiApp {
                 && idx < self.scratchpad_snippets.len()
             {
                 self.scratchpad_snippets.remove(idx);
+                // Keep the virtual document in step: draft persistence reads from it
+                let transport = self.effective_config.transport.value;
+                if let Some(ws) = &mut self.workspace {
+                    ws.upsert_virtual_scratchpad(&self.scratchpad_snippets, transport);
+                }
             }
         }
         if let Some(proj) = &self.active_project {
@@ -728,6 +705,26 @@ impl TuiApp {
         }
         self.sync_active_tab_state();
         self.tab_bar.active_index = idx;
+        self.show_active_tab();
+    }
+
+    /// Reopen the tabs a workspace had when it was left, keeping the current selection focused.
+    pub(crate) fn restore_tab_bar(&mut self, tab_bar: TabBarState) {
+        self.tab_bar = tab_bar;
+        self.tab_bar.retain_existing(|id| {
+            self.workspace
+                .as_ref()
+                .and_then(|w| w.find_request(id))
+                .is_some()
+        });
+        if let Some(id) = &self.selected_request_id {
+            self.tab_bar
+                .open_or_focus(id, self.request_tab, self.response_tab);
+        }
+        self.show_active_tab();
+    }
+
+    fn show_active_tab(&mut self) {
         if let Some(tab) = self.tab_bar.active().cloned() {
             self.select_request_by_id(&tab.request_id);
             self.request_tab = tab.request_tab;
@@ -911,8 +908,7 @@ impl TuiApp {
         match dest {
             NavDestination::Workspaces => {
                 if self.screen == Screen::Workspace || self.active_project.is_none() {
-                    self.screen = Screen::ProjectSelector;
-                    self.project_selected = 0;
+                    self.show_workspaces_screen();
                 } else {
                     self.screen = Screen::Workspace;
                 }
@@ -978,7 +974,7 @@ impl TuiApp {
             let right_edge = layout.header.x + layout.header.width;
             if col >= layout.header.x + 16 && col < layout.header.x + 44 {
                 // Workspace switcher
-                self.screen = Screen::ProjectSelector;
+                self.show_workspaces_screen();
                 return Some(Vec::new());
             }
             if col >= right_edge.saturating_sub(24) && col < right_edge.saturating_sub(8) {
@@ -1118,6 +1114,11 @@ impl TuiApp {
 
     /// Remove all temporary Scratchpad drafts for the active workspace (both in memory and on disk).
     pub fn clear_active_drafts(&mut self) {
+        self.remove_active_drafts();
+        self.set_status("Cleared all temporary scratchpad drafts", false);
+    }
+
+    pub(crate) fn remove_active_drafts(&mut self) {
         let scratch_ids: Vec<String> = self
             .workspace
             .as_ref()
@@ -1133,9 +1134,7 @@ impl TuiApp {
 
         self.scratchpad_snippets.clear();
         if let Some(proj) = &self.active_project {
-            for id in &scratch_ids {
-                self.overrides.reset_request(&proj.id, &self.active_env, id);
-            }
+            self.overrides.forget_document(&proj.id, "[Scratchpad]");
             let _ = clear_workspace_drafts(&self.ctx.paths, &proj.id);
         }
         let transport = self.effective_config.transport.value;
@@ -1161,7 +1160,6 @@ impl TuiApp {
                 self.inspected_response = None;
             }
         }
-        self.set_status("Cleared all temporary scratchpad drafts", false);
     }
 
     pub fn tab_display_meta(&self, request_id: &str) -> (String, String) {

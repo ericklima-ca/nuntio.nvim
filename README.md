@@ -697,7 +697,7 @@ Defaults provide explicit **Normal**, **Insert**, and **Jump** modes with Vim-fr
 | `[` `]` / `{` `}` | Resize sidebar width / adjust Request–Response split (mouse drag-resize, hover-scroll, and clickable chrome/tabs/rows also supported) |
 | `C` | Copy selected request as a POSIX-quoted `curl` command (secrets redacted by default unless `v` revealed) |
 | `E` | Open Environment Manager & variable provenance inspector (`v` temporary secret reveal, `a`/`d`/`X` session overrides; includes `# @env-json-key`/`# @env-header-key` exported vars) |
-| `p` | Open Welcome & Workspaces Hub (`P` Personal workspace, `a` register project, `d` remove without deleting files, `.` open CWD) |
+| `p` | Open Welcome & Workspaces Hub (`j`/`k` + `Enter` open any listed workspace: local, opened this session, or registered; `P` Personal workspace, `a` register project, `d` remove without deleting files, `.` open CWD) |
 | `H` | Open paginated persistent SQLite Execution History (`Enter` inspect read-only, `D` diff) |
 | `S` | Open Settings & configuration provenance (`T` cycle theme live, `t` switch HTTP transport `Native ↔ Curl` explicitly) |
 | `f` / `X` | Open **inline live `jq>` filter bar** pinned above the response (live debounced filtering, `Tab` JSON key autocomplete, `↑`/`↓` saved & recent filters, `PgUp`/`PgDn` scroll response while typing, `Ctrl-s` save, `Enter` keep, `Esc` cancel) / clear filter |
@@ -706,6 +706,8 @@ Defaults provide explicit **Normal**, **Insert**, and **Jump** modes with Vim-fr
 | `y` / `x` / `*` / `R` | Contextual copy / export raw bytes / toggle favorite / async refresh workspace from disk |
 | `a` / `u` / `U` | Add parameter/header/assertion/override / reset tab draft / reset all unsaved drafts |
 | `?` / `Esc` / `q` | Searchable **Keyboard Shortcuts** palette / close overlay or view / quit (persists sanitized `[Scratchpad]` drafts under `~/.local/state/nuntio/drafts/` when `[tui] restore_drafts = true`; prompts if requests are active) |
+
+Unsaved drafts belong to the workspace they were written in. Opening another workspace while you have some asks whether to keep them there (default), bring them along, or put them in a new local workspace. Drafts you keep are restored, with their tabs, when you return.
 
 Request Composer tabs: `Params | Auth | Headers | Body | Tests | Variables | Preview | Source` (`Auth` projects `None` / `Bearer` / `Basic` / `API Key` over standard HTTP headers; `Tests` manages `# @assert` rules directly; `Body` provides structured multipart upload rows, file-include preview, and syntax-highlighted payloads; `Preview` renders non-mutating `<dynamic: $uuid>` / `<chain: ...>` placeholders and masked headers; `Source` renders syntax-highlighted `.http`/`.rest` source).
 Response Workbench tabs: `Body | Headers | Stats | Tests | History | Events` (prominent status pill, timing, payload size, and pass/fail test badges sit in a dedicated status bar outside panel borders).

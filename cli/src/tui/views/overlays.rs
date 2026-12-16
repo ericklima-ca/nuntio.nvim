@@ -1,5 +1,5 @@
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, List, ListItem, Paragraph, Wrap};
@@ -15,6 +15,7 @@ use crate::tui::registry::{
     PaletteDisplayRow, build_palette_display_rows, help_sections, palette_categories,
     resolve_palette_actions,
 };
+use crate::tui::switcher::DraftChoice;
 use crate::tui::views::{format_bytes, format_duration_clock, panel_block};
 
 pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: &Overlay) {
@@ -2685,10 +2686,118 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
             frame.render_widget(Paragraph::new(lines), inner);
         }
 
-        Overlay::CreatePersonalWorkspace { name, error } => {
+        Overlay::ConfirmSwitchWorkspace {
+            target,
+            draft_count,
+            choices,
+            selected,
+        } => {
+            let from = app
+                .active_project
+                .as_ref()
+                .map(|p| sanitize_terminal_inline(&p.name))
+                .unwrap_or_default();
+            let to = sanitize_terminal_inline(&target.name());
+            let them = if *draft_count == 1 { "it" } else { "them" };
+            let restores_drafts = app.effective_config.restore_drafts.value;
+            let describe = |choice: DraftChoice| match choice {
+                DraftChoice::Keep if restores_drafts => (
+                    format!("Keep {them} in {from}"),
+                    format!(
+                        "Opens {to} separately. Return to {from} to pick up where you left off."
+                    ),
+                ),
+                DraftChoice::Keep => (
+                    format!("Keep {them} in {from}"),
+                    format!("Opens {to} separately. Kept until you quit (restore_drafts is off)."),
+                ),
+                DraftChoice::Bring => (
+                    format!("Bring {them} to {to}"),
+                    format!("Moves {them} out of {from}. Still unsaved until you press Ctrl+S."),
+                ),
+                DraftChoice::NewWorkspace => (
+                    format!("Put {them} in a new workspace…"),
+                    format!("You name the workspace, then {to} opens."),
+                ),
+                DraftChoice::Cancel => ("Cancel".to_string(), format!("Stay in {from}.")),
+            };
+
+            // Borders, heading, blank, choices, blank, two-line description, footer
+            let modal = fixed_modal_rect(76, choices.len() as u16 + 8, area);
+            frame.render_widget(Clear, modal);
+            let block = panel_block(format!("OPEN {to}"), true, theme);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "  {from} has {}.",
+                        if *draft_count == 1 {
+                            "1 unsaved draft".to_string()
+                        } else {
+                            format!("{draft_count} unsaved drafts")
+                        }
+                    ),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+            ];
+            for (idx, choice) in choices.iter().enumerate() {
+                let (marker, style) = if idx == *selected {
+                    (
+                        "▸",
+                        Style::default()
+                            .fg(theme.selection_foreground)
+                            .bg(theme.selection_background)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    (" ", Style::default().fg(theme.foreground))
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(" {marker} {} ", describe(*choice).0),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            let [list_area, description_area, footer_area] = Layout::vertical([
+                Constraint::Length(lines.len() as u16),
+                Constraint::Length(2),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+            frame.render_widget(Paragraph::new(lines), list_area);
+            if let Some(choice) = choices.get(*selected) {
+                frame.render_widget(
+                    Paragraph::new(describe(*choice).1)
+                        .style(Style::default().fg(theme.secondary_foreground))
+                        .wrap(Wrap { trim: true }),
+                    description_area.inner(Margin::new(2, 0)),
+                );
+            }
+            frame.render_widget(
+                Paragraph::new("  ↑/↓ choose · Enter confirm · Esc cancel")
+                    .style(Style::default().fg(theme.muted)),
+                footer_area,
+            );
+        }
+
+        Overlay::CreatePersonalWorkspace {
+            name,
+            error,
+            then_open,
+        } => {
             let modal = fixed_modal_rect(64, 9, area);
             frame.render_widget(Clear, modal);
-            let block = panel_block("NEW PERSONAL LOCAL WORKSPACE", true, theme);
+            let title = if then_open.is_some() {
+                "NEW WORKSPACE FOR YOUR DRAFTS"
+            } else {
+                "NEW PERSONAL LOCAL WORKSPACE"
+            };
+            let block = panel_block(title, true, theme);
             let inner = block.inner(modal);
             frame.render_widget(block, modal);
 
@@ -2712,8 +2821,15 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                     Style::default().fg(theme.error),
                 )));
             } else {
+                let hint = match then_open {
+                    Some(target) => format!(
+                        "  Enter move drafts & open {} · Esc back",
+                        sanitize_terminal_inline(&target.name())
+                    ),
+                    None => "  Enter create & open · Esc cancel".to_string(),
+                };
                 lines.push(Line::from(Span::styled(
-                    "  Enter create & open · Esc cancel",
+                    hint,
                     Style::default().fg(theme.muted),
                 )));
             }

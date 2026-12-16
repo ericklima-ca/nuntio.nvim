@@ -14,6 +14,7 @@ use crate::tui::body_editor::BodyEditorState;
 use crate::tui::composer::AuthSchemeKind;
 use crate::tui::diff::ResponseDiff;
 use crate::tui::file_picker::FilePickerState;
+use crate::tui::switcher::{DraftChoice, WorkspaceTarget};
 
 /// Explicit interaction mode governing keyboard event routing (ADR 0010).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -518,6 +519,16 @@ pub enum Overlay {
     CreatePersonalWorkspace {
         name: String,
         error: Option<String>,
+        /// When set, the new workspace receives the active workspace's drafts and this one is
+        /// opened afterwards. Otherwise the new workspace itself is opened.
+        then_open: Option<WorkspaceTarget>,
+    },
+    /// Leaving a workspace that has unsaved drafts. No choice discards anything.
+    ConfirmSwitchWorkspace {
+        target: WorkspaceTarget,
+        draft_count: usize,
+        choices: &'static [DraftChoice],
+        selected: usize,
     },
 }
 
