@@ -1915,6 +1915,7 @@ impl TuiApp {
             .get_scope(&proj.id, &self.active_env);
 
         match resolve_env_with_provenance(
+            &proj.root_path,
             &req_dir,
             &self.active_env,
             self.project_config.as_ref(),
@@ -5360,6 +5361,7 @@ impl TuiApp {
         let mut prepared = match prepare_execution_with_context(
             &proj.id,
             Some(proj.name.clone()),
+            &proj.root_path,
             &doc,
             &req,
             &self.active_env,
@@ -5473,6 +5475,7 @@ impl TuiApp {
         let mut prepared = match prepare_execution_with_context(
             &proj.id,
             Some(proj.name.clone()),
+            &proj.root_path,
             &doc,
             &req,
             &self.active_env,
@@ -8590,7 +8593,12 @@ impl TuiApp {
             self.session_var_overrides
                 .get_scope(&p.id, &self.active_env)
         });
+        let workspace_root = self
+            .active_project
+            .as_ref()
+            .map_or(&request_dir, |p| &p.root_path);
         let inspected = match resolve_env_with_provenance(
+            workspace_root,
             &request_dir,
             &self.active_env,
             self.project_config.as_ref(),

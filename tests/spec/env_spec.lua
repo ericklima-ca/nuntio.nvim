@@ -86,6 +86,37 @@ describe("Environment Resolver", function()
     pcall(vim.fn.delete, alt_dir, "rf")
   end)
 
+  it("ignores env files above the project", function()
+    for _, marker in ipairs({ ".git", "nuntio.toml", "none" }) do
+      local outside = vim.fn.tempname()
+      local project = vim.fs.joinpath(outside, "project")
+      local requests = vim.fs.joinpath(project, "api")
+      vim.fn.mkdir(requests, "p")
+      if marker == ".git" then
+        vim.fn.mkdir(vim.fs.joinpath(project, marker))
+      elseif marker == "nuntio.toml" then
+        Utils.write_file(vim.fs.joinpath(project, marker), "")
+      end
+      Utils.write_file(vim.fs.joinpath(outside, ".env"), "ABOVE=leaked\n")
+      Utils.write_file(
+        vim.fs.joinpath(outside, "http-client.env.json"),
+        '{"$shared":{"$default_headers":{"X-Above":"leaked"}},"above_env":{}}'
+      )
+      Utils.write_file(vim.fs.joinpath(project, ".env"), "PROJECT=yes\n")
+      Utils.write_file(vim.fs.joinpath(requests, ".env"), "REQUESTS=yes\n")
+
+      local vars, headers = Env.resolve(requests, 11)
+      assert_eq(vars["REQUESTS"], "yes", marker)
+      -- Without a marker there is no telling where the project starts
+      assert_eq(vars["PROJECT"], marker ~= "none" and "yes" or nil, marker)
+      assert_eq(vars["ABOVE"], nil, marker)
+      assert_eq(headers["X-Above"], nil, marker)
+      assert_true(not vim.tbl_contains(Env.list_available_envs(requests), "above_env"), marker)
+
+      pcall(vim.fn.delete, outside, "rf")
+    end
+  end)
+
   -- Clean up
   pcall(vim.fn.delete, test_dir, "rf")
 end)

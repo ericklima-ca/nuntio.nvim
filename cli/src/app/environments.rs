@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::app::config::{EffectiveConfig, ProjectConfig};
 use crate::app::paths::{AppPaths, canonicalize_best_effort, display_compact_path};
 use crate::document::{ParsedDocument, RequestBlock};
-use crate::env::{EnvHeader, ResolvedEnv, parse_dotenv};
+use crate::env::{EnvHeader, ResolvedEnv, env_search_dirs, parse_dotenv};
 use crate::error::NuntioError;
 use crate::redact::{is_sensitive_name, looks_like_credential};
 
@@ -317,13 +317,6 @@ impl SessionVarOverrides {
     }
 }
 
-fn ancestor_dirs_outermost_first(start_dir: &Path) -> Vec<PathBuf> {
-    let canonical = canonicalize_best_effort(start_dir);
-    let mut dirs: Vec<PathBuf> = canonical.ancestors().map(Path::to_path_buf).collect();
-    dirs.reverse();
-    dirs
-}
-
 /// Discover available environment profiles across `start_dir` (and its ancestors up to `workspace_root`),
 /// `nuntio.toml`, and `effective_config`.
 pub fn discover_profiles(
@@ -503,8 +496,10 @@ fn upsert_header(headers: &mut Vec<EnvHeader>, name: String, value: String, sour
 
 /// Resolve environment variables with full layer-by-layer provenance, optional explicit
 /// global environment groups, optional document/block variables, and scoped session overrides.
+/// Environment files are searched from `workspace_root` down to `start_dir`, never above.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_env_with_provenance(
+    workspace_root: &Path,
     start_dir: &Path,
     profile: &str,
     project_cfg: Option<&ProjectConfig>,
@@ -566,7 +561,10 @@ pub fn resolve_env_with_provenance(
         }
     }
 
-    let dirs = ancestor_dirs_outermost_first(start_dir);
+    let dirs = env_search_dirs(
+        &canonicalize_best_effort(workspace_root),
+        &canonicalize_best_effort(start_dir),
+    );
 
     // 3. Dotenv files (outermost -> closest)
     let dotenv_specs = [
@@ -771,6 +769,42 @@ mod tests {
     use crate::app::config::GlobalConfig;
 
     #[test]
+    fn env_files_above_the_workspace_are_ignored() {
+        let outside = tempfile::tempdir().unwrap();
+        let workspace = outside.path().join("workspace");
+        let requests = workspace.join("api");
+        fs::create_dir_all(&requests).unwrap();
+        // The opened folder is the limit, even inside a larger repository
+        fs::create_dir(outside.path().join(".git")).unwrap();
+        fs::write(outside.path().join(".env"), "ABOVE=leaked\n").unwrap();
+        fs::write(
+            outside.path().join("http-client.env.json"),
+            r#"{"$shared":{"$default_headers":{"X-Above":"leaked"}}}"#,
+        )
+        .unwrap();
+        fs::write(workspace.join(".env"), "WORKSPACE=yes\nCLOSEST=workspace\n").unwrap();
+        fs::write(requests.join(".env"), "CLOSEST=requests\n").unwrap();
+
+        let env = resolve_env_with_provenance(
+            &workspace,
+            &requests,
+            "dev",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&BTreeMap::new()),
+        )
+        .unwrap();
+
+        let names: Vec<&str> = env.variables.keys().map(String::as_str).collect();
+        assert_eq!(names, ["CLOSEST", "WORKSPACE"]);
+        assert_eq!(env.variables["CLOSEST"].display_value(false), "requests");
+        assert!(env.default_headers.is_empty());
+    }
+
+    #[test]
     fn tracks_provenance_shadowing_private_masking_and_global_group_opt_in() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -806,6 +840,7 @@ mod tests {
 
         // Without project opt-in, global group is NOT injected!
         let without_opt_in = resolve_env_with_provenance(
+            root,
             root,
             "dev",
             None,
@@ -846,6 +881,7 @@ mod tests {
         )
         .unwrap();
         let with_opt_in = resolve_env_with_provenance(
+            root,
             root,
             "dev",
             Some(&proj),

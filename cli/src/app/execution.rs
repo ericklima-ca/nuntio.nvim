@@ -234,6 +234,7 @@ pub struct PreparedExecution {
 pub fn prepare_execution(
     project_id: &str,
     project_name: Option<String>,
+    workspace_root: &std::path::Path,
     doc: &WorkspaceDocument,
     req: &WorkspaceRequest,
     env_name: &str,
@@ -248,6 +249,7 @@ pub fn prepare_execution(
     prepare_execution_with_context(
         project_id,
         project_name,
+        workspace_root,
         doc,
         req,
         env_name,
@@ -267,6 +269,7 @@ pub fn prepare_execution(
 pub fn prepare_execution_with_context(
     project_id: &str,
     project_name: Option<String>,
+    workspace_root: &std::path::Path,
     doc: &WorkspaceDocument,
     req: &WorkspaceRequest,
     env_name: &str,
@@ -296,6 +299,7 @@ pub fn prepare_execution_with_context(
     }
 
     let inspected = resolve_env_with_provenance(
+        workspace_root,
         &request_dir,
         env_name,
         project_cfg,

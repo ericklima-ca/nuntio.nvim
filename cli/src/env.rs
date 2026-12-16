@@ -85,8 +85,29 @@ pub fn parse_dotenv(content: &str) -> Vec<(String, String)> {
     entries
 }
 
-fn ancestor_dirs_outermost_first(start_dir: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = start_dir.ancestors().map(|p| p.to_path_buf()).collect();
+/// Entries that mark the top folder of a project. `.git` is a file in worktrees and submodules.
+const PROJECT_MARKERS: [&str; 2] = [".git", "nuntio.toml"];
+
+/// Top folder of the project `start_dir` belongs to, or `start_dir` itself outside any project.
+fn project_root(start_dir: &Path) -> &Path {
+    start_dir
+        .ancestors()
+        .find(|dir| PROJECT_MARKERS.iter().any(|m| dir.join(m).exists()))
+        .unwrap_or(start_dir)
+}
+
+/// Folders searched for environment files, from `root` down to `start_dir` so closer files win.
+/// Folders above `root` are never searched: their variables and default headers (which may hold
+/// credentials) belong to something else.
+pub fn env_search_dirs(root: &Path, start_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = start_dir
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .map(Path::to_path_buf)
+        .collect();
+    if dirs.is_empty() {
+        dirs.push(start_dir.to_path_buf());
+    }
     dirs.reverse();
     dirs
 }
@@ -131,6 +152,9 @@ fn apply_json_section(
 /// Resolve environment variables and default headers starting from `start_dir`
 /// (the directory containing the `.http` request file).
 ///
+/// Files are searched from the top of the project (the nearest folder containing `.git` or
+/// `nuntio.toml`) down to `start_dir`. Outside any project, only `start_dir` is searched.
+///
 /// Layering order (later wins):
 /// 1. OS environment variables.
 /// 2. Dotenv files (outermost dir -> `start_dir`):
@@ -170,7 +194,7 @@ pub fn resolve_env(
             .join(start_dir)
     };
     let canonical_dir = fs::canonicalize(&abs_dir).unwrap_or(abs_dir);
-    let dirs = ancestor_dirs_outermost_first(&canonical_dir);
+    let dirs = env_search_dirs(project_root(&canonical_dir), &canonical_dir);
 
     // 2. Dotenv files
     let dotenv_names = [
