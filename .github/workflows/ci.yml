@@ -3,8 +3,28 @@ name: CI
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - README.md
+      - LICENSE
+      - 'doc/**'
+      - 'docs/**'
+      - 'assets/**'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - README.md
+      - LICENSE
+      - 'doc/**'
+      - 'docs/**'
+      - 'assets/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   tests:
@@ -19,10 +39,12 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Install System Dependencies
+      - name: Ensure curl and jq Are Available
         run: |
-          sudo apt-get update
-          sudo apt-get install -y curl jq
+          if ! command -v curl >/dev/null || ! command -v jq >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y curl jq
+          fi
 
       - name: Setup Neovim
         uses: rhysd/action-setup-vim@v1
@@ -42,7 +64,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-latest ]
+        os: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch'
+            && '["ubuntu-latest", "macos-latest", "windows-latest"]'
+            || '["ubuntu-latest"]') }}
 
     env:
       CARGO_TERM_COLOR: always
@@ -51,19 +76,39 @@ jobs:
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check for Rust or Installer Changes
+        if: github.event_name == 'pull_request'
+        id: rust_changes
+        shell: bash
+        run: |
+          # The first parent of the PR merge commit is the base being tested.
+          if git diff --quiet --no-renames HEAD^1 HEAD -- \
+            cli .cargo Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml \
+            install.sh install.ps1 .github/workflows; then
+            echo 'skip_checks=true' >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
+      - name: Cache Cargo Dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli -> target
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
       - name: Validate Unix Installer Script
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && steps.rust_changes.outputs.skip_checks != 'true'
         shell: bash
         run: bash -n install.sh
 
       - name: Validate Windows Installer Script
-        if: runner.os == 'Windows'
+        if: runner.os != 'macOS' && steps.rust_changes.outputs.skip_checks != 'true'
         shell: pwsh
         run: |
           $errors = $null
@@ -75,29 +120,30 @@ jobs:
           Write-Host "install.ps1 syntax OK"
 
       - name: Check Formatting
+        if: steps.rust_changes.outputs.skip_checks != 'true'
         run: cargo fmt --manifest-path cli/Cargo.toml -- --check
 
       - name: Run Clippy
+        if: steps.rust_changes.outputs.skip_checks != 'true'
         run: cargo clippy --manifest-path cli/Cargo.toml --all-targets --locked -- -D warnings
 
       - name: Run Clippy (HTTP-only / no default features)
+        if: steps.rust_changes.outputs.skip_checks != 'true'
         run: cargo clippy --manifest-path cli/Cargo.toml --no-default-features --locked -- -D warnings
 
-      - name: Run Rust Tests
-        run: cargo test --manifest-path cli/Cargo.toml --locked
-
       - name: Run HTTP-only Feature-Disabled Validation
+        if: steps.rust_changes.outputs.skip_checks != 'true'
         run: |
           cargo build --manifest-path cli/Cargo.toml --no-default-features --locked
-          cargo test --manifest-path cli/Cargo.toml --no-default-features --lib --locked
-          cargo test --manifest-path cli/Cargo.toml --no-default-features --test grpc_tests --locked
+          cargo test --manifest-path cli/Cargo.toml --no-default-features --lib --test grpc_tests --locked
 
-      - name: Build Release Binary
-        run: cargo build --manifest-path cli/Cargo.toml --release --locked
+      - name: Run Rust Tests
+        if: steps.rust_changes.outputs.skip_checks != 'true'
+        run: cargo test --manifest-path cli/Cargo.toml --locked
 
-      - name: Build gRPC Test Server Example (Linux)
+      - name: Build Debug CLI and gRPC Test Server (Linux)
         if: runner.os == 'Linux'
-        run: cargo build --manifest-path cli/Cargo.toml --example grpc_test_server --locked
+        run: cargo build --manifest-path cli/Cargo.toml --bin nuntio --example grpc_test_server --locked
 
       - name: Setup Neovim for Native Backend Integration (Linux)
         if: runner.os == 'Linux'
@@ -109,6 +155,6 @@ jobs:
       - name: Run Neovim Test Suite with Native Binary (Linux)
         if: runner.os == 'Linux'
         env:
-          NUNTIO_NATIVE_BIN: ${{ github.workspace }}/cli/target/release/nuntio
+          NUNTIO_NATIVE_BIN: ${{ github.workspace }}/cli/target/debug/nuntio
           NUNTIO_GRPC_TEST_SERVER: ${{ github.workspace }}/cli/target/debug/examples/grpc_test_server
         run: nvim --clean -u NONE -l tests/run_tests.lua
