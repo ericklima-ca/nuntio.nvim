@@ -68,6 +68,122 @@ fn build_test_app(
     (app, history, paths)
 }
 
+#[test]
+fn scratchpad_request_presets_fill_drafts_and_can_opt_in_to_bearer_auth() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, _, _) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            workspace_slug: Some("personal".to_string()),
+            ..Default::default()
+        },
+    );
+    app.handle_key(key(KeyCode::Char('N')));
+    assert!(render_to_string(&app, 120, 32).contains("Preset: < Blank >"));
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::Right));
+    let chat_screen = render_to_string(&app, 120, 32);
+    assert!(chat_screen.contains("Chat Completions"));
+    assert!(chat_screen.contains("Bearer auth: Off"));
+    app.handle_key(key(KeyCode::Enter));
+
+    assert_eq!(app.request_tab, RequestTab::Body);
+    let chat = app.effective_selected_block().unwrap();
+    assert_eq!(chat.method, "POST");
+    assert_eq!(chat.url, "{{openaiBaseUrl}}/v1/chat/completions");
+    assert_eq!(chat.header("content-type"), Some("application/json"));
+    assert_eq!(chat.header("authorization"), None);
+    let body: serde_json::Value = serde_json::from_str(&chat.body).unwrap();
+    assert_eq!(body["model"], "{{openaiModel}}");
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"], "Write your prompt here.");
+
+    app.handle_key(key(KeyCode::Char('N')));
+    type_str(&mut app, "local.test/custom/v1/responses");
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::Left));
+    app.handle_key(key(KeyCode::Tab));
+    app.handle_key(key(KeyCode::Char(' ')));
+    app.handle_key(key(KeyCode::Enter));
+
+    let responses = app.effective_selected_block().unwrap();
+    assert_eq!(responses.method, "POST");
+    assert_eq!(responses.url, "https://local.test/custom/v1/responses");
+    assert_eq!(
+        responses.header("authorization"),
+        Some("Bearer {{openaiToken}}")
+    );
+    let body: serde_json::Value = serde_json::from_str(&responses.body).unwrap();
+    assert_eq!(body["model"], "{{openaiModel}}");
+    assert_eq!(body["input"], "Write your prompt here.");
+
+    app.handle_key(key(KeyCode::Char('N')));
+    type_str(&mut app, "local.test/other");
+    app.handle_key(key(KeyCode::Enter));
+    let blank = app.effective_selected_block().unwrap();
+    assert_eq!(blank.method, "GET");
+    assert_eq!(blank.url, "https://local.test/other");
+    assert!(blank.body.is_empty());
+}
+
+#[test]
+fn filling_an_existing_body_uses_the_body_editor_apply_and_cancel() {
+    let app_dir = TempDir::new().unwrap();
+    let (mut app, _, _) = build_test_app(
+        &app_dir,
+        TuiLaunchOptions {
+            workspace_slug: Some("personal".to_string()),
+            ..Default::default()
+        },
+    );
+    for (url, field) in [
+        ("https://local.test/v1/responses/?x=1#fragment", "input"),
+        ("https://local.test/chat/completions", "messages"),
+    ] {
+        app.handle_key(key(KeyCode::Char('N')));
+        app.handle_key(ctrl('t'));
+        type_str(&mut app, &format!("curl -X POST '{url}' -H 'X-Keep: yes'"));
+        app.handle_key(key(KeyCode::Enter));
+        app.request_tab = RequestTab::Body;
+
+        assert!(render_to_string(&app, 120, 32).contains("B Fill body from preset"));
+        app.handle_key(key(KeyCode::Char('B')));
+        let Some(Overlay::BodyEditor(editor)) = &app.overlay else {
+            panic!("expected seeded Body Editor");
+        };
+        let body: serde_json::Value = serde_json::from_str(&editor.text()).unwrap();
+        assert!(body.get(field).is_some());
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.effective_selected_block().unwrap().body.is_empty());
+
+        app.handle_key(key(KeyCode::Char('B')));
+        app.handle_key(ctrl('s'));
+        let updated = app.effective_selected_block().unwrap();
+        assert_eq!(updated.url, url);
+        assert_eq!(updated.header("X-Keep"), Some("yes"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&updated.body).unwrap(),
+            body
+        );
+        app.handle_key(key(KeyCode::Char('B')));
+        assert!(app.overlay.is_none(), "a populated body cannot be replaced");
+    }
+
+    for source in [
+        "GET https://local.test/v1/responses",
+        "POST https://local.test/other?x=/v1/responses",
+        "POST https://local.test/v1/responses/123",
+        "POST https://local.test/v1/responses\n\n< ./payload.json",
+    ] {
+        app.add_scratchpad_snippet(format!("### Ineligible\n{source}"));
+        app.request_tab = RequestTab::Body;
+        app.handle_key(key(KeyCode::Char('B')));
+        assert!(app.overlay.is_none(), "unexpected preset for {source}");
+    }
+}
+
 async fn drive_effects(app: &mut TuiApp, service: &ExecutionService, initial_effects: Vec<Effect>) {
     let (tx, mut rx) = mpsc::channel::<ExecutionEvent>(64);
     let mut queue = VecDeque::from(initial_effects);

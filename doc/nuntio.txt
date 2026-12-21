@@ -460,7 +460,24 @@ accented and multibyte text never shifts cursor columns or edit ranges.
 
 REQUEST SNIPPETS:                                    *nuntio-lsp-snippets*
 At the start of a request (outside headers and bodies): `req:bearer`,
-`req:json`, `req:paginated`, `req:login`, `req:upload`, and `req:form`.
+`req:json`, `req:paginated`, `req:login`, `req:upload`, `req:form`, and
+`req:grpc`.
+
+OPENAI-COMPATIBLE REQUEST PRESETS:             *nuntio-request-presets*
+Complete `req:chat-completions` for POST /v1/chat/completions with a
+messages array, or `req:responses` for POST /v1/responses with text input.
+Set `{{openaiBaseUrl}}` to the server base URL before /v1 and set
+`{{openaiModel}}` to a model available on that server. Uncomment the
+Authorization header and set `{{openaiToken}}` for servers using bearer auth.
+
+For an existing matching POST, invoke completion on a blank body line after
+the header separator and choose "Fill Chat Completions body" or "Fill Responses
+body". The completion inserts JSON at the cursor and preserves the URL and
+headers.
+
+In the standalone TUI, press N and choose a Preset in Quick Builder. Turn on
+Bearer auth if needed. To fill an existing empty body, press B in the Body tab,
+then Ctrl-s to apply in the Body Editor or Esc to cancel.
 
 ==============================================================================
 11. DOCUMENT FORMATTER                                     *nuntio-formatter*

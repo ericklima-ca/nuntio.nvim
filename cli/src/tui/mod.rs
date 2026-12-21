@@ -13,6 +13,7 @@ pub mod layout;
 pub mod live_jq;
 pub mod registry;
 pub mod render;
+mod request_presets;
 pub mod switcher;
 pub mod syntax;
 pub mod tabs;

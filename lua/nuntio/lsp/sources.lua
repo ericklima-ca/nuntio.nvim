@@ -379,6 +379,18 @@ M.request_snippets = {
   },
 }
 
+local RequestPresets = require("nuntio.lsp.request_presets")
+for _, preset in ipairs(RequestPresets.list()) do
+  table.insert(M.request_snippets, {
+    name = "req:" .. preset.id,
+    detail = preset.label,
+    doc = "Create a " .. preset.label .. " request with an editable JSON body.",
+    template = "POST <<1:{{openaiBaseUrl}}>>" .. preset.path
+      .. "\n# Authorization: Bearer <<2:{{openaiToken}}>>"
+      .. "\nContent-Type: application/json\n\n" .. RequestPresets.body_template(preset, 3) .. "\n",
+  })
+end
+
 --- Built-in Dynamic Variables
 M.dynamic_vars = {
   {

@@ -3639,6 +3639,15 @@ impl TuiApp {
                     self.open_in_tui_body_editor();
                     Some(Vec::new())
                 }
+                KeyCode::Char('B')
+                    if self.focused_panel == Panel::Request
+                        && self.effective_request_tab() == RequestTab::Body =>
+                {
+                    let block = self.effective_selected_block()?;
+                    let preset = super::request_presets::body_preset(&block)?;
+                    self.show_body_editor(&preset.body, Some("application/json"), 0);
+                    Some(Vec::new())
+                }
                 KeyCode::Char('Y')
                     if self.focused_panel == Panel::Response && self.response_tree_mode =>
                 {
@@ -4257,6 +4266,8 @@ impl TuiApp {
                 self.overlay = Some(Overlay::NewRequest {
                     curl_mode: false,
                     method_idx: 0,
+                    preset_idx: 0,
+                    bearer_auth: false,
                     url: "https://".to_string(),
                     name: String::new(),
                     curl_input: String::new(),
@@ -7633,6 +7644,8 @@ impl TuiApp {
             Overlay::NewRequest {
                 mut curl_mode,
                 mut method_idx,
+                mut preset_idx,
+                mut bearer_auth,
                 mut url,
                 mut name,
                 mut curl_input,
@@ -7640,80 +7653,69 @@ impl TuiApp {
                 mut error,
             } => {
                 let methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+                let presets = super::request_presets::request_presets();
+                let preset = preset_idx
+                    .checked_sub(1)
+                    .and_then(|index| presets.get(index));
+                let field_count = if curl_mode {
+                    2
+                } else if preset.is_some() {
+                    5
+                } else {
+                    4
+                };
                 let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
                 if ctrl && matches!(ev.code, KeyCode::Char('t') | KeyCode::Char('T')) {
                     curl_mode = !curl_mode;
                     focused_field = if curl_mode { 0 } else { 1 };
                     error = None;
-                    self.overlay = Some(Overlay::NewRequest {
-                        curl_mode,
-                        method_idx,
-                        url,
-                        name,
-                        curl_input,
-                        focused_field,
-                        error,
-                    });
-                    return Vec::new();
-                }
-                match ev.code {
-                    KeyCode::Esc => Vec::new(),
-                    KeyCode::Tab | KeyCode::Down => {
-                        let max_fields = if curl_mode { 2 } else { 3 };
-                        focused_field = (focused_field + 1) % max_fields;
-                        self.overlay = Some(Overlay::NewRequest {
-                            curl_mode,
-                            method_idx,
-                            url,
-                            name,
-                            curl_input,
-                            focused_field,
-                            error,
-                        });
-                        Vec::new()
-                    }
-                    KeyCode::BackTab | KeyCode::Up => {
-                        let max_fields = if curl_mode { 2 } else { 3 };
-                        focused_field = (focused_field + max_fields - 1) % max_fields;
-                        self.overlay = Some(Overlay::NewRequest {
-                            curl_mode,
-                            method_idx,
-                            url,
-                            name,
-                            curl_input,
-                            focused_field,
-                            error,
-                        });
-                        Vec::new()
-                    }
-                    KeyCode::Left if !curl_mode && focused_field == 0 => {
-                        method_idx = (method_idx + methods.len() - 1) % methods.len();
-                        self.overlay = Some(Overlay::NewRequest {
-                            curl_mode,
-                            method_idx,
-                            url,
-                            name,
-                            curl_input,
-                            focused_field,
-                            error,
-                        });
-                        Vec::new()
-                    }
-                    KeyCode::Right if !curl_mode && focused_field == 0 => {
-                        method_idx = (method_idx + 1) % methods.len();
-                        self.overlay = Some(Overlay::NewRequest {
-                            curl_mode,
-                            method_idx,
-                            url,
-                            name,
-                            curl_input,
-                            focused_field,
-                            error,
-                        });
-                        Vec::new()
-                    }
-                    KeyCode::Enter => {
-                        if curl_mode {
+                } else {
+                    match ev.code {
+                        KeyCode::Esc => return Vec::new(),
+                        KeyCode::Tab | KeyCode::Down => {
+                            focused_field = (focused_field + 1) % field_count;
+                        }
+                        KeyCode::BackTab | KeyCode::Up => {
+                            focused_field = (focused_field + field_count - 1) % field_count;
+                        }
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                            if !curl_mode && focused_field == 0 && preset.is_none() && !ctrl =>
+                        {
+                            let step = if ev.code == KeyCode::Left {
+                                methods.len() - 1
+                            } else {
+                                1
+                            };
+                            method_idx = (method_idx + step) % methods.len();
+                        }
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                            if !curl_mode && focused_field == 3 && !ctrl =>
+                        {
+                            let previous_url =
+                                preset.map_or_else(|| "https://".to_string(), |p| p.default_url());
+                            let step = if ev.code == KeyCode::Left {
+                                presets.len()
+                            } else {
+                                1
+                            };
+                            preset_idx = (preset_idx + step) % (presets.len() + 1);
+                            if url.trim().is_empty() || url == previous_url {
+                                url = preset_idx.checked_sub(1).map_or_else(
+                                    || "https://".to_string(),
+                                    |index| presets[index].default_url(),
+                                );
+                            }
+                            if preset_idx == 0 {
+                                bearer_auth = false;
+                            }
+                            error = None;
+                        }
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                            if !curl_mode && focused_field == 4 && !ctrl =>
+                        {
+                            bearer_auth = !bearer_auth;
+                        }
+                        KeyCode::Enter if curl_mode => {
                             match crate::curl_import::parse_curl_command(&curl_input) {
                                 Ok(parsed) => {
                                     let title = if name.trim().is_empty() {
@@ -7721,122 +7723,86 @@ impl TuiApp {
                                     } else {
                                         name.trim().to_string()
                                     };
-                                    let snippet = parsed.to_http_snippet(Some(&title));
-                                    self.add_scratchpad_snippet(snippet);
-                                    Vec::new()
+                                    self.add_scratchpad_snippet(
+                                        parsed.to_http_snippet(Some(&title)),
+                                    );
+                                    return Vec::new();
                                 }
-                                Err(e) => {
-                                    error = Some(e);
-                                    self.overlay = Some(Overlay::NewRequest {
-                                        curl_mode,
-                                        method_idx,
-                                        url,
-                                        name,
-                                        curl_input,
-                                        focused_field,
-                                        error,
-                                    });
-                                    Vec::new()
-                                }
+                                Err(e) => error = Some(e),
                             }
-                        } else {
+                        }
+                        KeyCode::Enter => {
                             let clean_url = url.trim();
-                            if clean_url.is_empty()
-                                || clean_url == "https://"
-                                || clean_url == "http://"
-                            {
+                            if clean_url.is_empty() || matches!(clean_url, "https://" | "http://") {
                                 error = Some(
                                     "Enter a request URL (e.g. https://api.example.com/items)"
                                         .to_string(),
                                 );
-                                self.overlay = Some(Overlay::NewRequest {
-                                    curl_mode,
-                                    method_idx,
-                                    url,
-                                    name,
-                                    curl_input,
-                                    focused_field,
-                                    error,
-                                });
+                            } else {
+                                let method = if preset.is_some() {
+                                    "POST"
+                                } else {
+                                    methods[method_idx]
+                                };
+                                let title = if !name.trim().is_empty() {
+                                    name.trim().to_string()
+                                } else if let Some(preset) = preset {
+                                    preset.label.clone()
+                                } else {
+                                    format!("Scratchpad #{}", self.scratchpad_snippets.len() + 1)
+                                };
+                                let mut snippet = format!(
+                                    "### {title}\n{method} {clean_url}\nAccept: application/json"
+                                );
+                                if let Some(preset) = preset {
+                                    if bearer_auth {
+                                        snippet.push_str("\nAuthorization: Bearer {{openaiToken}}");
+                                    }
+                                    snippet.push_str("\nContent-Type: application/json\n\n");
+                                    snippet.push_str(&preset.body);
+                                } else if matches!(method, "POST" | "PUT" | "PATCH") {
+                                    snippet
+                                        .push_str("\nContent-Type: application/json\n\n{\n  \n}");
+                                }
+                                self.add_scratchpad_snippet(snippet);
+                                if preset.is_some() {
+                                    self.screen = Screen::Workspace;
+                                    self.request_tab = RequestTab::Body;
+                                }
                                 return Vec::new();
                             }
-                            let method = methods[method_idx % methods.len()];
-                            let title = if name.trim().is_empty() {
-                                format!("Scratchpad #{}", self.scratchpad_snippets.len() + 1)
-                            } else {
-                                name.trim().to_string()
+                        }
+                        KeyCode::Backspace | KeyCode::Char(_) if !ctrl => {
+                            let field = match (curl_mode, focused_field) {
+                                (true, 0) => Some(&mut curl_input),
+                                (true, 1) | (false, 2) => Some(&mut name),
+                                (false, 1) => Some(&mut url),
+                                _ => None,
                             };
-                            let mut snippet = format!(
-                                "### {title}\n{method} {clean_url}\nAccept: application/json"
-                            );
-                            if matches!(method, "POST" | "PUT" | "PATCH") {
-                                snippet.push_str("\nContent-Type: application/json\n\n{\n  \n}");
+                            if let Some(field) = field {
+                                if let KeyCode::Char(c) = ev.code {
+                                    field.push(c);
+                                } else {
+                                    field.pop();
+                                }
                             }
-                            self.add_scratchpad_snippet(snippet);
-                            Vec::new()
+                            error = None;
                         }
-                    }
-                    KeyCode::Backspace => {
-                        if curl_mode {
-                            if focused_field == 0 {
-                                curl_input.pop();
-                            } else {
-                                name.pop();
-                            }
-                        } else if focused_field == 1 {
-                            url.pop();
-                        } else if focused_field == 2 {
-                            name.pop();
-                        }
-                        self.overlay = Some(Overlay::NewRequest {
-                            curl_mode,
-                            method_idx,
-                            url,
-                            name,
-                            curl_input,
-                            focused_field,
-                            error: None,
-                        });
-                        Vec::new()
-                    }
-                    KeyCode::Char(c) if !ctrl => {
-                        if curl_mode {
-                            if focused_field == 0 {
-                                curl_input.push(c);
-                            } else {
-                                name.push(c);
-                            }
-                        } else if focused_field == 0 && c == ' ' {
-                            method_idx = (method_idx + 1) % methods.len();
-                        } else if focused_field == 1 {
-                            url.push(c);
-                        } else if focused_field == 2 {
-                            name.push(c);
-                        }
-                        self.overlay = Some(Overlay::NewRequest {
-                            curl_mode,
-                            method_idx,
-                            url,
-                            name,
-                            curl_input,
-                            focused_field,
-                            error: None,
-                        });
-                        Vec::new()
-                    }
-                    _ => {
-                        self.overlay = Some(Overlay::NewRequest {
-                            curl_mode,
-                            method_idx,
-                            url,
-                            name,
-                            curl_input,
-                            focused_field,
-                            error,
-                        });
-                        Vec::new()
+                        _ => {}
                     }
                 }
+                self.overlay = Some(Overlay::NewRequest {
+                    curl_mode,
+                    method_idx,
+                    preset_idx,
+                    bearer_auth,
+                    url,
+                    name,
+                    curl_input,
+                    focused_field,
+                    error,
+                });
+                Vec::new()
             }
             Overlay::ExportResponse {
                 mut path,
@@ -8391,7 +8357,11 @@ impl TuiApp {
         } else {
             eff.body.clone()
         };
-        let mut editor = BodyEditorState::new(&initial, eff.header("content-type"));
+        self.show_body_editor(&initial, eff.header("content-type"), line_index);
+    }
+
+    fn show_body_editor(&mut self, body: &str, content_type: Option<&str>, line_index: usize) {
+        let mut editor = BodyEditorState::new(body, content_type);
         editor.cursor_row = line_index.min(editor.lines.len().saturating_sub(1));
         editor.cursor_col = editor.line_char_len(editor.cursor_row);
         let (vh, vw) = self.body_editor_viewport_dims();

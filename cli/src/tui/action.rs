@@ -488,6 +488,8 @@ pub enum Overlay {
         /// `false` = Quick Request (Method + URL + Name), `true` = Paste cURL command
         curl_mode: bool,
         method_idx: usize,
+        preset_idx: usize,
+        bearer_auth: bool,
         url: String,
         name: String,
         curl_input: String,

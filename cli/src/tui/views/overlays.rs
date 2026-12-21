@@ -2234,6 +2234,8 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
         Overlay::NewRequest {
             curl_mode,
             method_idx,
+            preset_idx,
+            bearer_auth,
             url,
             name,
             curl_input,
@@ -2241,7 +2243,10 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
             error,
         } => {
             let methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-            let modal = fixed_modal_rect(78, if *curl_mode { 14 } else { 13 }, area);
+            let preset = preset_idx
+                .checked_sub(1)
+                .and_then(|index| crate::tui::request_presets::request_presets().get(index));
+            let modal = fixed_modal_rect(78, 14, area);
             frame.render_widget(Clear, modal);
             let title = if *curl_mode {
                 "NEW SCRATCHPAD REQUEST · [Paste cURL] (in-memory only)"
@@ -2347,7 +2352,11 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                     }
                 }
             } else {
-                let method = methods[*method_idx % methods.len()];
+                let method = if preset.is_some() {
+                    "POST"
+                } else {
+                    methods[*method_idx]
+                };
                 lines.push(Line::from(vec![
                     Span::styled(
                         if *focused_field == 0 { "> " } else { "  " },
@@ -2360,7 +2369,14 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                             .fg(theme.method_color(method))
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled("  (Left/Right to change)", Style::default().fg(theme.muted)),
+                    Span::styled(
+                        if preset.is_some() {
+                            ""
+                        } else {
+                            "  (Left/Right to change)"
+                        },
+                        Style::default().fg(theme.muted),
+                    ),
                 ]));
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -2392,6 +2408,33 @@ pub fn render_overlay(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, overlay: 
                         Style::default().fg(theme.foreground),
                     ),
                 ]));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if *focused_field == 3 { "> " } else { "  " },
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled("Preset: ", Style::default().fg(theme.syntax_key)),
+                    Span::raw(format!(
+                        "< {} >",
+                        preset.map_or("Blank", |preset| &preset.label)
+                    )),
+                    Span::styled("  (Left/Right to change)", Style::default().fg(theme.muted)),
+                ]));
+                if preset.is_some() {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            if *focused_field == 4 { "> " } else { "  " },
+                            Style::default().fg(theme.accent),
+                        ),
+                        Span::styled("Bearer auth: ", Style::default().fg(theme.syntax_key)),
+                        Span::raw(if *bearer_auth {
+                            "On · {{openaiToken}}"
+                        } else {
+                            "Off"
+                        }),
+                        Span::styled("  (Space to toggle)", Style::default().fg(theme.muted)),
+                    ]));
+                }
             }
 
             lines.push(Line::from(""));

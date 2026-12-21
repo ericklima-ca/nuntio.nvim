@@ -51,6 +51,81 @@ local function edit_text(item)
   return item.textEdit and item.textEdit.newText or item.insertText
 end
 
+describe("Editor intelligence: request presets", function()
+  local function accept(buf, item)
+    local range = item.textEdit.range
+    vim.api.nvim_buf_set_text(buf, range.start.line, range.start.character,
+      range["end"].line, range["end"].character, { "" })
+    vim.api.nvim_buf_call(buf, function()
+      vim.api.nvim_win_set_cursor(0, { range.start.line + 1, range.start.character })
+      vim.snippet.expand(item.textEdit.newText)
+      vim.snippet.stop()
+    end)
+    return Document.parse_document(vim.api.nvim_buf_get_lines(buf, 0, -1, false))[1]
+  end
+
+  it("completes explicit req: prefixes and creates both request presets", function()
+    local cases = {
+      { id = "chat-completions", url = "/v1/chat/completions", body_key = "messages" },
+      { id = "responses", url = "/v1/responses", body_key = "input" },
+    }
+    for _, case in ipairs(cases) do
+      local buf = new_buf({ "req:" })
+      local item = complete(buf, 0)["req:" .. case.id]
+      assert_not_nil(item)
+      assert_equal(item.insertTextFormat, 2)
+      assert_equal(item.textEdit.range["end"].character, 4)
+      local request = accept(buf, item)
+      assert_equal(request.method, "POST")
+      assert_equal(request.url, "{{openaiBaseUrl}}" .. case.url)
+      assert_equal(request.headers["Content-Type"], "application/json")
+      assert_nil(request.headers.Authorization)
+      assert_not_nil(vim.fn.join(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+        :find("# Authorization: Bearer {{openaiToken}}", 1, true))
+      local body = vim.json.decode(request.body)
+      assert_equal(body.model, "{{openaiModel}}")
+      assert_not_nil(body[case.body_key])
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end
+  end)
+
+  it("fills an empty body without editing the URL or headers", function()
+    local cases = {
+      { "{{baseUrl}}/chat/completions/?x=1#fragment", "Chat Completions", "messages" },
+      { "https://local.test/proxy/v1/responses?x=1", "Responses", "input" },
+      { "{{baseUrl}}/responses", "Responses", "input" },
+    }
+    for _, case in ipairs(cases) do
+      local buf = new_buf({ "POST " .. case[1], "X-Keep: yes", "", "  ", "### Next", "GET https://local.test" })
+      assert_nil(complete(buf, 2)["Fill " .. case[2] .. " body"], "preserve header separator")
+      local item = complete(buf, 3)["Fill " .. case[2] .. " body"]
+      assert_not_nil(item)
+      local request = accept(buf, item)
+      assert_equal(request.url, case[1])
+      assert_equal(request.headers["X-Keep"], "yes")
+      assert_not_nil(vim.json.decode(request.body)[case[3]])
+      assert_equal(vim.api.nvim_buf_get_lines(buf, -3, -2, false)[1], "### Next")
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end
+  end)
+
+  it("suppresses body presets outside eligible empty bodies", function()
+    local cases = {
+      { "GET https://local.test/v1/responses", "", "" },
+      { "POST https://local.test/v1/responses/123", "", "" },
+      { "POST https://local.test/another/responses", "", "" },
+      { "POST https://local.test/other?next=/v1/responses", "", "" },
+      { "POST https://local.test/v1/responses", "", "", "{}" },
+      { "POST https://local.test/v1/responses", "", "", "< ./payload.json" },
+    }
+    for _, lines in ipairs(cases) do
+      local buf = new_buf(lines)
+      assert_nil(complete(buf, 2)["Fill Responses body"])
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end
+  end)
+end)
+
 describe("Editor intelligence: response-aware assertion completion", function()
   Store.clear_history()
   local buf = new_buf({

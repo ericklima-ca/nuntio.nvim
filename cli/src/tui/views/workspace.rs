@@ -2236,19 +2236,26 @@ fn render_body_tab(
 
     // 3. Empty body prompt
     if eff_block.body.trim().is_empty() {
+        let mut lines = vec![
+            Line::from(Span::styled(
+                "  Empty request body.",
+                Style::default().fg(theme.muted),
+            )),
+            Line::from(Span::styled(
+                "  Press Enter / i / Ctrl-e to open the in-TUI Body Editor, or `f` to attach a file.",
+                Style::default().fg(theme.muted),
+            )),
+        ];
+        if let Some(preset) = crate::tui::request_presets::body_preset(eff_block) {
+            lines.push(Line::from(Span::styled(
+                format!("  B Fill body from preset ({})", preset.label),
+                Style::default().fg(theme.accent),
+            )));
+        }
         frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "  Empty request body.",
-                    Style::default().fg(theme.muted),
-                )),
-                Line::from(Span::styled(
-                    "  Press Enter / i / Ctrl-e to open the in-TUI Body Editor, or `f` to attach a file.",
-                    Style::default().fg(theme.muted),
-                )),
-            ])
-            .style(Style::default().bg(theme.canvas))
-            .wrap(Wrap { trim: false }),
+            Paragraph::new(lines)
+                .style(Style::default().bg(theme.canvas))
+                .wrap(Wrap { trim: false }),
             area,
         );
         return;

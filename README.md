@@ -40,7 +40,7 @@
   - Autocompletion (methods, RFC headers, MIME types, dynamic `$vars`, active environment variables, directives, and chained response fields).
   - **Response-aware completion**: `# @assert` subjects, JSONPath properties with types and value previews, response headers, type-appropriate operators, and observed values; `{{name.response.body.$.…}}` and `{{name.response.headers.…}}` navigate the referenced request's actual latest response. Responses are matched by strict semantic request identity only, never by a historical guess, and sensitive values are masked.
   - **Header & query intelligence**: common header values (`Cache-Control`, `Accept-Encoding`, `Prefer`, …), custom headers and values discovered in the workspace's open `.http` buffers, and query parameter names/values from documents and sent requests. Values are scoped to the same workspace and resolved API origin, list headers complete one member at a time, and only fully templated credentials (`Bearer {{token}}`) are ever suggested.
-  - **Request snippets**: `req:bearer`, `req:json`, `req:paginated`, `req:login`, `req:upload`, `req:form`, `req:grpc`.
+  - **Request snippets**: `req:bearer`, `req:json`, `req:paginated`, `req:login`, `req:upload`, `req:form`, `req:grpc`, `req:chat-completions`, `req:responses`.
   - Hover tooltips (live variable values, source environment files, and RFC header docs).
   - Real-time diagnostics (duplicate request names, undefined or ambiguous request references, repeated singleton headers, JSON bodies without `Content-Type`, missing body files, undefined variables, empty URLs, malformed assertions, and load directives), with quick fixes to add `Content-Type: application/json` or remove a duplicate header.
   - Document symbols, request-name definitions/rename actions, and LSP document formatting (`gq` / `:Nuntio format`).
@@ -392,6 +392,15 @@ Discover, browse, and validate against OpenAPI 3.x and Swagger 2.0 specification
 - **Schema-aware LSP**: Endpoint path completion, query/header parameter completion, JSON request-body property & enum completion, rich Markdown hover docs on endpoints and body fields, and non-intrusive schema diagnostics (deprecated notices, missing required params/fields, type & enum validation).
 - **Zero mandatory dependencies**: JSON specs parse natively; YAML specs use `yq`, `python3` (PyYAML), or `ruby` when available and fall back to a built-in pure-Lua YAML parser.
 
+### OpenAI-compatible request presets
+
+- **Chat Completions** (`req:chat-completions`) starts a `POST /v1/chat/completions` request with a `messages` array and an editable user prompt.
+- **Responses** (`req:responses`) starts a `POST /v1/responses` request with editable text `input`.
+
+Set `{{openaiBaseUrl}}` to the server base URL before `/v1` and `{{openaiModel}}` to a model available on that server. For bearer auth, set `{{openaiToken}}` and uncomment the header in Neovim or turn on **Bearer auth** in the TUI preset form.
+
+In Neovim, complete the snippet at the start of a request, or invoke completion on a blank body line of a matching `POST` to fill just the JSON. In the TUI, choose a **Preset** in **Quick Builder** (`N`), or press `B` in the **Body** tab of a matching request with an empty body. Press `Ctrl-s` in the Body Editor to apply the JSON to the draft, or `Esc` to cancel.
+
 ### Interactive JSON Explorer (`gJ`, `gp`, `:Nuntio explore`, `:Nuntio json_tree`)
 
 Inspect and act on JSON fields directly from both **Body** and **All** views:
@@ -692,7 +701,7 @@ Defaults provide explicit **Normal**, **Insert**, and **Jump** modes with Vim-fr
 | `A` | Open Active Requests / Streams drawer (`Enter` inspect, `c` cancel selected, `C` cancel all active) |
 | `e` | Open request source at exact line in external editor (`config.general.editor` → `$VISUAL` → `$EDITOR`) |
 | `Ctrl-e` | Open **in-TUI syntax-highlighted multi-line Body Editor** (`Ctrl-s` apply draft body, `Ctrl-f` format JSON, `Ctrl-o` pick file, `Ctrl-z`/`y` undo/redo, `F2`/`Alt-s` cycle syntax) |
-| `N` | New scratchpad request or **Paste cURL** import (`Ctrl-t` toggles Quick Builder / Paste cURL; parsed strictly as data) |
+| `N` | New scratchpad request with optional presets, or **Paste cURL** import (`Ctrl-t` switches modes) |
 | `J` | Open **Workspace & Environment-Isolated Cookie Jar Inspector** (`v` reveal/mask values, `/` filter, `d` delete, `D` clear isolated jar, `r` reload) |
 | `L` (or `r` on `# @load`/`# @scenario`) | Launch **embedded Load Benchmark TUI** (`# @load` / `# @data` / `# @scenario` / `# @load-mix`): edit temporary options in the Request **`Load`** tab (`Enter`/`u`), confirm, and inspect live progress, throughput, latency/TTFB percentiles, histogram, `Scenarios` & `Errors` tabs right in the Response panel (`c` cancel, `y` copy, `x` export JSON) |
 | `O` | Open **OpenAPI / Swagger Explorer** (auto-discovers workspace specs or prompts for a local path / `http(s)://` URL; persisted per workspace with offline cache under `~/.cache/nuntio/openapi/`; `Enter` generates draft request, `Ctrl-y` copies `.http`, `Ctrl-r` refreshes, `Ctrl-l` loads another file/URL) |

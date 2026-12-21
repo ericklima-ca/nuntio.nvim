@@ -1,0 +1,17 @@
+[
+  {
+    "id": "chat-completions",
+    "label": "Chat Completions",
+    "path": "/v1/chat/completions",
+    "path_suffix": "/chat/completions",
+    "body": "{\n  \"model\": \"{{openaiModel}}\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Write your prompt here.\"\n    }\n  ]\n}"
+  },
+  {
+    "id": "responses",
+    "label": "Responses",
+    "path": "/v1/responses",
+    "path_suffix": "/v1/responses",
+    "root_alias": "/responses",
+    "body": "{\n  \"model\": \"{{openaiModel}}\",\n  \"input\": \"Write your prompt here.\"\n}"
+  }
+]

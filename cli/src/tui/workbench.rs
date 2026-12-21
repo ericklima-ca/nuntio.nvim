@@ -243,6 +243,8 @@ impl TuiApp {
         self.overlay = Some(Overlay::NewRequest {
             curl_mode: true,
             method_idx: 0,
+            preset_idx: 0,
+            bearer_auth: false,
             url: "https://".to_string(),
             name: String::new(),
             curl_input: String::new(),

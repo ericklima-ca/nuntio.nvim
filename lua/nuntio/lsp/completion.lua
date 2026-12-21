@@ -4,6 +4,7 @@ local GrpcCompletion = require("nuntio.lsp.grpc_completion")
 local OpenApi = require("nuntio.openapi")
 local OpenApiSpec = require("nuntio.openapi.spec")
 local RequestIndex = require("nuntio.parser.request_index")
+local RequestPresets = require("nuntio.lsp.request_presets")
 local ResponseCompletion = require("nuntio.lsp.response_completion")
 local Sources = require("nuntio.lsp.sources")
 local Store = require("nuntio.store")
@@ -38,8 +39,8 @@ end
 
 --- Completion item replacing `[start_col, end_col)` on line `lnum`
 ---@return table
-local function make_edit_item(label, kind, detail, doc, new_text, lnum, start_col, end_col, sort_text)
-  local item = make_completion_item(label, kind, detail, doc, new_text)
+local function make_edit_item(label, kind, detail, doc, new_text, lnum, start_col, end_col, sort_text, is_snippet)
+  local item = make_completion_item(label, kind, detail, doc, new_text, is_snippet)
   item.insertText = nil
   item.filterText = new_text
   item.sortText = sort_text
@@ -402,6 +403,37 @@ function M.get_completions(bufnr, lnum, col)
   end
   local in_headers, in_body, is_method_line = ctx.in_headers, ctx.in_body, ctx.is_method_line
   local req_method, req_url = ctx.method, ctx.url
+
+  local snippet_prefix = prefix:match("^%s*(req:[%w%-]*)$")
+  if snippet_prefix and not in_headers and not in_body and line:match("^%s*req:[%w%-]*$") then
+    for _, sn in ipairs(Sources.request_snippets) do
+      if vim.startswith(sn.name, snippet_prefix) then
+        local item = make_edit_item(sn.name, Sources.kinds.Snippet, sn.detail, sn.doc,
+          Sources.to_snippet(sn.template), lnum, #prefix - #snippet_prefix, #line, nil, true)
+        item.filterText = sn.name
+        table.insert(items, item)
+      end
+    end
+    return { isIncomplete = false, items = items }
+  end
+
+  if line:match("^%s*$") then
+    local block = Document.get_block_at_line(blocks, lnum + 1)
+    local preset = RequestPresets.match_body(block)
+    if preset and lnum + 1 >= block.start_line and lnum + 1 <= block.end_line then
+      -- The separator must be above the edit so accepting it keeps the request headers intact.
+      for i = block.icon_line + 1, lnum do
+        if lines[i]:match("^%s*$") then
+          local label = "Fill " .. preset.label .. " body"
+          local item = make_edit_item(label, Sources.kinds.Snippet, "Request body preset", nil,
+            Sources.to_snippet(RequestPresets.body_template(preset, 1)), lnum, 0, #line, nil, true)
+          item.filterText = label
+          return { isIncomplete = false, items = { item } }
+        end
+      end
+    end
+  end
+
   local origin_cache
   local function current_origin()
     if origin_cache == nil then origin_cache = UsageIndex.current_origin(bufnr, lines, lnum) or false end
